@@ -3,7 +3,7 @@ import { PROFILES, outputs, inputs, slug, genFiles, secretsMap, genHASync, profi
 import { buildFromWizard, ROOM_PRESETS } from './model.js';
 import { server, api, follow } from './api.js';
 
-export const REPO_URL = 'https://github.com/OWNER/konfigurator-boneio-ha';
+export const REPO_URL = 'https://github.com/Dawid268/konfigurator-boneio-ha';
 const BONEIO = PROFILES.filter((p) => p.vendor === 'boneIO' || p.id.startsWith('boneio'));
 const cap = (profile) => { const c = { profile, gpioOut: ['GPIO16', 'GPIO17', 'GPIO18', 'GPIO19'], gpioIn: ['GPIO25', 'GPIO26', 'GPIO27', 'GPIO32'] }; return { out: outputs(c).length, in: inputs(c).length }; };
 const room = (name, o = {}) => ({ name, lights: 1, sockets: 0, covers: 0, buttons: 1, ...o });

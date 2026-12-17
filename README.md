@@ -45,7 +45,7 @@ Przełącznik trybu jest w górnym pasku. Oba tryby pracują na tym samym projek
 ## Instalacja jako dodatek do Home Assistant (zalecane)
 
 1. W Home Assistant: **Ustawienia → Dodatki → Sklep z dodatkami**, menu **⋮ → Repozytoria**.
-2. Dodaj adres tego repozytorium z GitHub (np. `https://github.com/<twoje-konto>/konfigurator-boneio-ha`).
+2. Dodaj adres: `https://github.com/Dawid268/konfigurator-boneio-ha`
 3. Zainstaluj **Konfigurator boneIO**, uruchom go i włącz „Pokaż na pasku bocznym”.
 4. Otwórz panel **boneIO** w pasku bocznym.
 

@@ -2,7 +2,7 @@ name: Konfigurator boneIO
 version: "0.1.0"
 slug: konfigurator_boneio
 description: Jedno miejsce do konfiguracji sterowników boneIO — ESPHome i Home Assistant ustawiane automatycznie
-url: https://github.com/OWNER/konfigurator-boneio-ha
+url: https://github.com/Dawid268/konfigurator-boneio-ha
 arch:
   - aarch64
   - amd64
