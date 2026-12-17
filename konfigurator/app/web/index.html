@@ -1,0 +1,44 @@
+<!DOCTYPE html>
+<html lang="pl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Konfigurator instalacji</title>
+<meta name="claude:search" content="Konfigurator domowej instalacji elektrycznej: opisujesz sterowniki, obwody, przyciski i reguły w jednym miejscu, a narzędzie generuje gotowe pliki YAML ESPHome i automatyzacje Home Assistant. Widok rozdzielnicy z kolorowymi zaciskami, tabele obwodów i przycisków, edytor reguł z klocków w stylu Blockly oraz eksport plików do skopiowania. Przypomina oprogramowanie do konfiguracji systemów automatyki budynkowej.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Barlow:wght@400;500;600;700&family=Barlow+Semi+Condensed:wght@500;600;700&family=JetBrains+Mono:wght@400;500&display=swap">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="top">
+  <div class="brand">
+    <svg viewBox="0 0 32 32" aria-hidden="true"><rect x="3" y="4" width="26" height="24" rx="3" fill="var(--mod)"/><g fill="var(--light)"><rect x="7" y="8" width="4" height="5" rx="1"/><rect x="14" y="8" width="4" height="5" rx="1" fill="var(--cover)"/><rect x="21" y="8" width="4" height="5" rx="1" fill="var(--switch)"/></g><g fill="var(--btn)"><circle cx="9" cy="22" r="2"/><circle cx="16" cy="22" r="2"/><circle cx="23" cy="22" r="2"/></g></svg>
+    <div><strong>Konfigurator instalacji</strong><input id="pname" aria-label="Nazwa projektu" spellcheck="false"></div>
+  </div>
+  <div class="stats" id="stats"></div>
+  <div class="menu">
+    <button class="btn ghost" data-act="dlg-import">Wczytaj</button>
+    <button class="btn ghost" data-act="copy-json">Kopiuj projekt</button>
+    <button class="btn ghost" data-act="dlg-new">Nowy</button>
+  </div>
+</header>
+<nav class="tabs scroll" id="tabs">
+  <a href="#start">Start</a><a href="#sterowniki">Rozdzielnica</a><a href="#obwody" class="adv">Obwody</a><a href="#przyciski">Przyciski</a>
+  <a href="#logika" class="adv">Logika</a><a href="#pokoje">Pokoje</a><a href="#wdrozenie">Wdrożenie</a><a href="#eksport" class="adv">Eksport</a><a href="#ustawienia" class="adv">Ustawienia</a>
+</nav>
+<main id="main"><p class="loading">Ładowanie konfiguratora…</p></main>
+<section id="logic" class="view-logic" hidden>
+  <div class="logic-grid">
+    <div class="bk-wrap"><div id="bk"></div></div>
+    <aside class="rules" id="rules"></aside>
+  </div>
+</section>
+<div id="drawer" class="drawer" hidden></div>
+<dialog id="dlg"></dialog>
+<div id="toast" class="toast" role="status" aria-live="polite"></div>
+<script src="vendor/blockly/blockly_compressed.js"></script>
+<script src="vendor/blockly/blocks_compressed.js"></script>
+<script src="vendor/blockly/pl.js"></script>
+<script type="module" src="js/app.js"></script>
+</body>
+</html>

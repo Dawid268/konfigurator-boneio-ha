@@ -1,0 +1,10 @@
+node_modules/
+__pycache__/
+*.pyc
+.pytest_cache/
+build/
+out*/
+.esphome/
+secrets.yaml
+projekt.json
+.venv/
