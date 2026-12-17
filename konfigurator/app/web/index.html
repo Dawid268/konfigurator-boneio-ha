@@ -5,8 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Konfigurator instalacji</title>
 <meta name="claude:search" content="Konfigurator domowej instalacji elektrycznej: opisujesz sterowniki, obwody, przyciski i reguły w jednym miejscu, a narzędzie generuje gotowe pliki YAML ESPHome i automatyzacje Home Assistant. Widok rozdzielnicy z kolorowymi zaciskami, tabele obwodów i przycisków, edytor reguł z klocków w stylu Blockly oraz eksport plików do skopiowania. Przypomina oprogramowanie do konfiguracji systemów automatyki budynkowej.">
-<link rel="preconnect" href="https://fonts.googleapis.com">
-<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Barlow:wght@400;500;600;700&family=Barlow+Semi+Condensed:wght@500;600;700&family=JetBrains+Mono:wght@400;500&display=swap">
+<link rel="stylesheet" href="fonts/fonts.css">
 <link rel="stylesheet" href="style.css">
 </head>
 <body>
@@ -17,9 +16,13 @@
   </div>
   <div class="stats" id="stats"></div>
   <div class="menu">
-    <button class="btn ghost" data-act="dlg-import">Wczytaj</button>
-    <button class="btn ghost" data-act="copy-json">Kopiuj projekt</button>
-    <button class="btn ghost" data-act="dlg-new">Nowy</button>
+    <details class="pmenu"><summary class="btn ghost">Projekt</summary>
+      <div class="pm-list" role="menu">
+        <button role="menuitem" data-act="dlg-new">Nowy projekt…</button>
+        <button role="menuitem" data-act="dlg-import">Wczytaj z pliku lub tekstu…</button>
+        <button role="menuitem" data-act="s-download">Pobierz plik projektu</button>
+        <button role="menuitem" data-act="copy-json">Kopiuj projekt do schowka</button>
+      </div></details>
   </div>
 </header>
 <nav class="tabs scroll" id="tabs">

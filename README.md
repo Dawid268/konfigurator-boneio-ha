@@ -12,6 +12,21 @@ Opisujesz dom (pokoje, światła, rolety, przyciski), a konfigurator:
 Każdy obwód trafia do HA jako osobne urządzenie we właściwym pokoju („Salon · Sufit”), a nie jako „boneIO Light 07”.
 Przyciski działają lokalnie na sterowniku, także gdy HA nie działa.
 
+### Programowanie wejść i wyjść
+
+- **Kliknij zacisk** na rysunku rozdzielnicy, żeby go opisać. Wolne wyjście pyta tylko o jedno: światło, gniazdo czy roleta.
+- **Łącz przez wskazanie:** przy przycisku kliknij ikonę celownika i wskaż wyjście na rozdzielnicy (także na innym sterowniku).
+  Działa też w drugą stronę: przy obwodzie „Przypisz przycisk” i wskaż wejście. Wolne wejście od razu staje się przyciskiem.
+- **Albo wybierz z listy:** lista akcji z wyszukiwaniem, pogrupowana po pokojach (najpierw pokój przycisku), z gotowymi
+  „Zgaś pokój / piętro / cały dom”. Klawiatura: strzałki, Enter, Esc.
+- **Widać połączenia:** po najechaniu lub zaznaczeniu zacisku podświetlają się zaciski z nim połączone, z ikoną gestu
+  (klik, podwójne, przytrzymanie). Przy obwodzie widać listę przycisków, które nim sterują, z przyciskiem „Odłącz”.
+- Po zaciskach chodzisz strzałkami, każdą zmianę cofa Ctrl+Z.
+
+| Przycisk i jego połączenia | Wybór akcji | Wskazywanie na rozdzielnicy |
+|---|---|---|
+| ![](docs/przycisk.png) | ![](docs/wybor-akcji.png) | ![](docs/wskazywanie.png) |
+
 | Start (kreator) | Wdrożenie |
 |---|---|
 | ![Start](docs/start.png) | ![Wdrożenie](docs/wdrozenie.png) |
@@ -79,6 +94,7 @@ Serwer domyślnie słucha tylko na `127.0.0.1` i nie ma własnego logowania — 
 |---|---|---|
 | Pliki ESPHome: przykładowy dom, wszystkie profile (32x10 v0.7 i v0.5–0.6, 8x10A Gen2, Input24 Gen2, dowolne ESP32), projekt z kreatora, własny YAML | `tools/check-esphome.sh` → `esphome config` (ESPHome 2026.11.2) | przechodzą |
 | Generator i kreator | `node tools/unit.mjs` | 9 testów OK |
+| Pliki po połączeniach wyklikanych w GUI (wskazywanie, także między sterownikami, lista akcji) | Playwright → `esphome config` | przechodzą |
 | Backend: zapis, kopie, ochrona ścieżek, zadania ESPHome, synchronizacja i dodawanie do HA | `pytest` z atrapą Home Assistant | 12 testów OK |
 | Cały przepływ w przeglądarce: kreator → zapis → `esphome config` → dodanie do HA → synchronizacja | Playwright + atrapa HA + prawdziwe ESPHome | działa |
 | Kompilacja, wgranie na sprzęt, prawdziwy Home Assistant, obraz Dockera dodatku | — | **nie sprawdzone** |

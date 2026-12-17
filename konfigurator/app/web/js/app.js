@@ -5,16 +5,18 @@ import { sampleProject, emptyProject } from './model.js';
 import { defineBlocks, TOOLBOX, compileWorkspace, irToState, triggerText } from './blocks.js';
 import { server, detect, api } from './api.js';
 import * as W from './wdrozenie.js';
+import { icon, describe, linkMap, GESTURES, GESTURE_SHORT, openPicker, closePicker, pickerOpen } from './io.js';
 
 const KEY = 'konfigurator.project.v1';
 const VIEWS = ['start', 'sterowniki', 'obwody', 'przyciski', 'logika', 'pokoje', 'wdrozenie', 'eksport', 'ustawienia'];
 const MODE_KEY = 'konfigurator.mode';
-const ui = { view: 'sterowniki', ctrl: null, sel: null, file: null, fCtrl: '', fArea: '', q: '', unused: false, rule: null };
+const ui = { pick: null, focus: null, view: 'sterowniki', ctrl: null, sel: null, file: null, fCtrl: '', fArea: '', q: '', unused: false, rule: null };
 let P; let ws = null; let loadingWs = false; let blockProblems = []; const hist = [];
 const $ = (s) => document.querySelector(s);
 const h = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const TCOL = { light: 'var(--light)', switch: 'var(--switch)', cover: 'var(--cover)', button: 'var(--btn)', contact: 'var(--contact)' };
 const KIND = { button: 'przycisk', contact: 'czujnik', unused: 'nieużywane' };
+const TYPE_NAME = { light: 'Światło', switch: 'Gniazdo / urządzenie', cover: 'Roleta' };
 const PLACE = { local: ['local', 'lokalnie'], ha: ['ha', 'przez HA'], ha_first: ['ha_first', 'HA, awaryjnie lokalnie'] };
 const short = (ctrl) => ctrl?.name.split(' ').pop() || '';
 const chLabel = (ch) => ch.replace('out_', 'OUT ').replace('in_', 'IN ');
@@ -82,18 +84,6 @@ function areaOptions(sel, empty = '— bez pokoju —') {
   return `<option value="">${empty}</option>` + P.floors.map((f) => `<optgroup label="${h(f.name)}">${P.areas.filter((a) => a.floor === f.id)
     .map((a) => `<option value="${h(a.id)}"${a.id === sel ? ' selected' : ''}>${h(a.name)}</option>`).join('')}</optgroup>`).join('');
 }
-function actionOptions(inp, click, sel) {
-  const o = (v, label) => `<option value="${h(v)}"${v === sel ? ' selected' : ''}>${h(label)}</option>`;
-  const other = (c) => (c.ctrl !== inp.ctrl ? ` · ${short(ctrlById(P, c.ctrl))}` : '');
-  const sw = P.circuits.filter((c) => c.type !== 'cover'); const cv = P.circuits.filter((c) => c.type === 'cover');
-  let s = o('', '— nic —') + o('ha', 'Tylko zdarzenie do HA');
-  s += `<optgroup label="Przełącz">${sw.map((c) => o(`toggle:${c.id}`, `${circuitLabel(P, c)}${other(c)}`)).join('')}</optgroup>`;
-  s += `<optgroup label="Rolety">${cv.map((c) => o(`cover_up:${c.id}`, `▲ ${circuitLabel(P, c)}${other(c)}`) + o(`cover_down:${c.id}`, `▼ ${circuitLabel(P, c)}${other(c)}`)
-    + (click === 'single' ? o(`cover_up_hold:${c.id}`, `▲ trzymaj: ${circuitLabel(P, c)}`) + o(`cover_down_hold:${c.id}`, `▼ trzymaj: ${circuitLabel(P, c)}`) : '')).join('')}</optgroup>`;
-  s += `<optgroup label="Wyłącz światła">${o('scope:light:all:', 'Cały dom')}${P.floors.map((f) => o(`scope:light:floor:${f.id}`, `Piętro: ${f.name}`)).join('')}${P.areas.map((a) => o(`scope:light:area:${a.id}`, `Pokój: ${a.name}`)).join('')}</optgroup>`;
-  if (sel && !s.includes(`value="${h(sel)}" selected`)) s += o(sel, `(nieznane: ${sel})`);
-  return s;
-}
 const rulesCache = () => allRules(P);
 function placeTag(rules, inp, click) {
   if (!inp?.[click]) return '';
@@ -128,56 +118,91 @@ function render() {
   if (ui.view === 'start') W.discover(ctx);
   if (ui.view === 'wdrozenie') W.onDeployShown(ctx);
   renderDrawer();
+  if (ui.focus) { const f = document.querySelector(ui.focus); ui.focus = null; f?.focus(); f?.select?.(); }
 }
 
 function vCabinet() {
   const ctrl = ctrlById(P, ui.ctrl);
   const list = P.controllers.map((c) => `<button class="ctrl-card" data-act="pick-ctrl" data-id="${h(c.id)}" aria-pressed="${c.id === ui.ctrl}">
-    <b>${h(c.name)}</b><span>${h(profileOf(c).short)} · ${h(c.node)}<br>${P.circuits.filter((x) => x.ctrl === c.id).length} obwodów · ${P.inputs.filter((x) => x.ctrl === c.id && x.kind !== 'unused').length} wejść</span></button>`).join('');
-  const head = `<h1>Rozdzielnica</h1><p class="lede">Kliknij zacisk, żeby przypisać obwód albo przycisk. Każda zmiana od razu trafia do plików ESPHome i planu dla Home Assistant w zakładce Eksport.</p>`;
-  if (!ctrl) return `${head}<div class="card"><p>Brak sterowników w projekcie.</p><button class="btn primary" data-act="dlg-ctrl">Dodaj sterownik</button></div>`;
-  return `${head}<div class="cab"><div class="ctrl-list">${list}<button class="btn" data-act="dlg-ctrl">+ Dodaj sterownik</button></div><div>${module(ctrl)}</div></div>`;
+    <b>${h(c.name)}</b><span>${h(profileOf(c).short)} · ${h(c.node)}</span><span class="cc-n">${P.circuits.filter((x) => x.ctrl === c.id).length} obwodów · ${P.inputs.filter((x) => x.ctrl === c.id && x.kind !== 'unused').length} wejść</span></button>`).join('');
+  const head = `<div class="vhead"><div><h1>Rozdzielnica</h1><p class="lede">Kliknij zacisk, żeby go opisać. Przyciski łączysz z wyjściami, wskazując je na rozdzielnicy — po najechaniu widać, co z czym jest połączone.</p></div></div>`;
+  if (!ctrl) return `${head}<div class="blank card">${icon('button', 'big')}<h2>Nie ma jeszcze sterowników</h2><p>Opisz dom w zakładce Start albo dodaj sterownik ręcznie.</p><div class="row"><a class="btn primary" href="#start">Przejdź do Start</a><button class="btn" data-act="dlg-ctrl">Dodaj sterownik</button></div></div>`;
+  return `${head}<div class="cab"><div class="ctrl-list">${list}<button class="btn ghost add" data-act="dlg-ctrl">${icon('plus')}Dodaj sterownik</button></div><div>${pickBar()}${module(ctrl)}</div></div>`;
+}
+const circAt = (ctrl, outId) => P.circuits.find((x) => x.ctrl === ctrl.id && (x.out === outId || x.out2 === outId));
+function pickBar() {
+  const pk = ui.pick; if (!pk) return '';
+  let text; let choices = '';
+  if (pk.want === 'out') {
+    const inp = inputRec(pk.key, false);
+    if (pk.cover) {
+      const c = circuitById(P, pk.cover);
+      text = `Co ma robić roleta <b>${h(c.name)}</b>?`;
+      const opts = pk.gesture === 'single' ? ['cover_up_hold', 'cover_down_hold', 'cover_up', 'cover_down'] : ['cover_up', 'cover_down'];
+      choices = `<div class="pk-choices">${opts.map((k) => { const d = describe(P, `${k}:${c.id}`); return `<button class="btn small" data-act="pick-cover" data-v="${k}:${h(c.id)}">${icon(d.dir)}${h(d.text.split(': ')[1])}</button>`; }).join('')}</div>`;
+    } else text = `Kliknij wyjście, które ma reagować na <b>${h(GESTURES.find((g) => g[0] === pk.gesture)[1].toLowerCase())}</b> przycisku <b>${h(inp?.name || pk.key)}</b>. Wyjście może być też na innym sterowniku.`;
+  } else {
+    const d = describe(P, pk.value);
+    text = `Kliknij wejście, do którego podłączony jest przycisk dla <b>${h(d.text)}</b>. Wolne wejście stanie się nowym przyciskiem.`;
+  }
+  return `<div class="pickbar" role="status">${icon('point')}<span class="pk-t">${text}</span>${choices}<button class="btn small ghost" data-act="pick-cancel">Anuluj <kbd>Esc</kbd></button></div>`;
 }
 function module(ctrl) {
-  const prof = profileOf(ctrl); const outs = outputs(ctrl); const sel = ui.sel;
-  const term = (kind, id, cls, col, no, nm, ar, g = '') => `<button class="term ${cls}" style="--c:${col}" data-act="sel" data-kind="${kind}" data-id="${id}" aria-pressed="${sel?.kind === kind && sel.id === id}">
-    <span class="no">${h(no)}</span><span class="nm">${h(nm)}</span><span class="ar">${h(ar)}</span>${g}</button>`;
+  const prof = profileOf(ctrl); const outs = outputs(ctrl); const sel = ui.sel; const pk = ui.pick;
+  const L = linkMap(P);
+  const add = (m, k, g) => m.set(k, [...(m.get(k) || []), g]);
+  const hiOut = new Map(); const hiIn = new Map();
+  if (!pk && sel?.kind === 'in') for (const l of L.links[`${ctrl.id}:${sel.id}`] || []) add(hiOut, l.cid, l.gesture);
+  if (!pk && sel?.kind === 'out') { const c = circAt(ctrl, sel.id); for (const l of (c && L.back[c.id]) || []) add(hiIn, l.key, l.gesture); }
+  const want = pk?.cover ? null : pk?.want;
+  const badge = (gs) => (gs?.length ? `<span class="lk" title="połączone">${gs.map((g) => icon(g)).join('')}</span>` : '');
+  const term = ({ kind, id, cls = '', type = '', no, nm, ar = '', extra = '', cid = '', ikey = '', links = '', hi }) => {
+    const target = want && want === kind; const dim = pk && !target;
+    return `<button class="term ${cls}${hi ? ' linked' : ''}${target ? ' target' : ''}${dim ? ' dim' : ''}" data-type="${type}" data-act="${pk ? 'pick-target' : 'sel'}" data-kind="${kind}" data-id="${id}"
+      ${cid ? `data-cid="${h(cid)}"` : ''} ${ikey ? `data-ikey="${h(ikey)}"` : ''} ${links ? `data-links="${h(links)}"` : ''} aria-pressed="${!pk && sel?.kind === kind && sel.id === id}"${dim ? ' tabindex="-1" aria-disabled="true"' : ''}>
+      <span class="no"><i class="wire"></i>${h(no)}${badge(hi)}</span><span class="nm">${h(nm)}</span><span class="ar">${h(ar)}</span>${extra}</button>`;
+  };
+  const outLinks = (c) => (c ? (L.back[c.id] || []).map((l) => l.key).join(' ') : '');
   let outHtml = '';
   for (let i = 0; i < outs.length; i++) {
-    const o = outs[i];
-    const c = P.circuits.find((x) => x.ctrl === ctrl.id && (x.out === o.id || x.out2 === o.id));
+    const o = outs[i]; const c = circAt(ctrl, o.id);
+    const common = { kind: 'out', id: c ? c.out : o.id, cid: c?.id, links: outLinks(c), hi: c && hiOut.get(c.id), ar: c ? areaById(P, c.area)?.name || 'bez pokoju' : '' };
     if (prof.pairs && pairMode(ctrl, pairOf(o.id)) === 'cover') {
       if (i % 2) continue;
-      outHtml += term('out', o.id, `span2${c ? '' : ' free'}`, c ? TCOL.cover : '', `${o.label} + ${outs[i + 1].label} · roleta`, c ? c.name : 'wolna roleta', c ? areaById(P, c.area)?.name || '—' : '');
+      outHtml += term({ ...common, id: o.id, cls: `span2${c ? '' : ' free'}`, type: c ? 'cover' : '', no: `${o.label} + ${outs[i + 1].label}`, nm: c ? c.name : 'wolna para na roletę', extra: c ? `<span class="tp">${icon('cover')}${icon('up', 'dir')}${icon('down', 'dir')}</span>` : '' });
       continue;
     }
-    if (c && c.out2 === o.id) { outHtml += term('out', c.out, '', TCOL.cover, `${o.label} · ▼`, c.name, areaById(P, c.area)?.name || '—'); continue; }
-    outHtml += term('out', o.id, c ? '' : 'free', c ? TCOL[c.type] : '', `${o.label}${c?.type === 'cover' ? ' · ▲' : ''}`, c ? c.name : 'wolne', c ? areaById(P, c.area)?.name || '—' : '');
+    if (c && c.out2 === o.id) { outHtml += term({ ...common, type: 'cover', no: o.label, nm: c.name, extra: `<span class="tp">${icon('cover')}${icon('down', 'dir')}</span>` }); continue; }
+    outHtml += term({ ...common, id: o.id, cls: c ? '' : 'free', type: c?.type || '', no: o.label, nm: c ? c.name : 'wolne', extra: c ? `<span class="tp">${icon(c.type)}${c.type === 'cover' ? icon('up', 'dir') : ''}</span>` : '' });
   }
-  const pairs = prof.pairs ? `<div class="pairbar" role="group" aria-label="Pary wyjść w trybie rolety"><span class="rail-label" style="margin:6px 6px 0 0">Pary w trybie rolety:</span>${
-    Array.from({ length: 16 }, (_, k) => k + 1).map((p) => `<button data-act="pair" data-p="${p}" aria-pressed="${pairMode(ctrl, p) === 'cover'}" title="OUT ${2 * p - 1} + ${2 * p}">${2 * p - 1}+${2 * p}</button>`).join('')}</div>` : '';
+  const pairs = prof.pairs ? `<div class="pairbar" role="group" aria-label="Pary wyjść w trybie rolety"><span class="rail-label">Pary na rolety</span>${
+    Array.from({ length: 16 }, (_, k) => k + 1).map((p) => `<button data-act="pair" data-p="${p}" aria-pressed="${pairMode(ctrl, p) === 'cover'}" title="OUT ${2 * p - 1} + ${2 * p}: ${pairMode(ctrl, p) === 'cover' ? 'roleta' : 'dwa osobne wyjścia'}">${2 * p - 1}+${2 * p}</button>`).join('')}</div>` : '';
   const ins = inputs(ctrl).map((io) => {
-    const inp = P.inputs.find((x) => x.ctrl === ctrl.id && x.ch === io.id);
-    if (!inp || inp.kind === 'unused') return term('in', io.id, 'free', '', io.label, 'wolne', '');
-    const g = inp.kind === 'button' ? `<span class="g">${['single', 'double', 'hold'].filter((k) => inp[k]).map((k) => `<i>${k === 'hold' ? '⏵' : CLICK[k]}</i>`).join('')}</span>` : '<span class="g"><i>czujnik</i></span>';
-    return term('in', io.id, '', TCOL[inp.kind], io.label, inp.name, areaById(P, inp.area)?.name || '—', g);
+    const inp = P.inputs.find((x) => x.ctrl === ctrl.id && x.ch === io.id); const key = `${ctrl.id}:${io.id}`;
+    const base = { kind: 'in', id: io.id, no: io.label, ikey: key, hi: hiIn.get(key) };
+    if (!inp || inp.kind === 'unused') return term({ ...base, cls: 'free', nm: 'wolne' });
+    const g = inp.kind === 'button' ? `<span class="g">${GESTURES.filter(([k]) => inp[k]).map(([k]) => `<i title="${h(describe(P, inp[k]).text)}">${icon(k)}</i>`).join('')}</span>` : `<span class="g"><i>${icon('contact')}</i></span>`;
+    return term({ ...base, type: inp.kind, nm: inp.name, ar: areaById(P, inp.area)?.name || 'bez pokoju', extra: g, links: (L.links[key] || []).map((l) => l.cid).join(' ') });
   }).join('');
-  return `<div class="module"><div class="mod-head"><h2>${h(ctrl.name)}</h2><span class="meta">${h(prof.label)} · węzeł ${h(ctrl.node)}</span>
-    <span class="grow"></span><button class="btn small" data-act="sel" data-kind="ctrl" data-id="${h(ctrl.id)}">Ustawienia</button></div>
-    <div class="rail-label">WYJŚCIA</div>${outs.length ? `<div class="terms">${outHtml}${pairs}</div>` : '<p class="meta">Ta płyta nie ma wyjść przekaźnikowych.</p>'}
-    <div class="rail-label">WEJŚCIA</div><div class="terms">${ins}</div>
-    <div class="legend"><span style="--c:var(--light)">światło</span><span style="--c:var(--switch)">gniazdo</span><span style="--c:var(--cover)">roleta</span><span style="--c:var(--btn)">przycisk</span><span style="--c:var(--contact)">czujnik</span><span>1× 2× ⏵ = kliknięcie, podwójne, przytrzymanie</span></div></div>`;
+  return `<div class="module${pk ? ' picking' : ''}"><div class="mod-head"><h2>${h(ctrl.name)}</h2><span class="meta">${h(prof.label)} · ${h(ctrl.node)}</span>
+    <span class="grow"></span><button class="btn small" data-act="sel" data-kind="ctrl" data-id="${h(ctrl.id)}">Ustawienia sterownika</button></div>
+    <div class="rail-label">Wyjścia</div>${outs.length ? `<div class="terms">${outHtml}</div>${pairs}` : '<p class="meta">Ta płyta nie ma wyjść przekaźnikowych.</p>'}
+    <div class="rail-label">Wejścia</div><div class="terms">${ins}</div>
+    <div class="legend"><span data-type="light">${icon('light')}światło</span><span data-type="switch">${icon('switch')}gniazdo</span><span data-type="cover">${icon('cover')}roleta</span><span data-type="button">${icon('button')}przycisk</span><span data-type="contact">${icon('contact')}czujnik</span>
+      <span class="lg-g">${icon('single')}klik ${icon('double')}2× klik ${icon('hold')}przytrzymanie</span></div></div>`;
 }
 
 function renderDrawer() {
   const d = $('#drawer'); const s = ui.sel;
+  document.body.classList.toggle('has-drawer', !!(s && ui.view === 'sterowniki'));
+  document.body.classList.toggle('picking', !!ui.pick);
   if (!s || ui.view !== 'sterowniki') { d.hidden = true; return; }
-  const ctrl = ctrlById(P, ui.ctrl); if (!ctrl) { d.hidden = true; return; }
+  const ctrl = ctrlById(P, ui.ctrl); if (!ctrl) { d.hidden = true; document.body.classList.remove('has-drawer'); return; }
   d.hidden = false;
-  const close = '<button class="btn small x" data-act="close">Zamknij</button>';
+  const close = `<button class="btn icon ghost x" data-act="close" aria-label="Zamknij panel" title="Zamknij (Esc)">${icon('x')}</button>`;
   if (s.kind === 'ctrl') {
     const prof = profileOf(ctrl);
-    d.innerHTML = `<h2>Ustawienia sterownika ${close}</h2>
+    d.innerHTML = `<header class="dh"><h2>Ustawienia sterownika</h2>${close}</header>
       <label class="f"><span>Nazwa</span><input type="text" data-ctrl="name" value="${h(ctrl.name)}"></label>
       <label class="f"><span>Nazwa węzła (sieć, ESPHome)</span><input type="text" data-ctrl="node" value="${h(ctrl.node)}"></label>
       <label class="f"><span>Płyta</span><input type="text" value="${h(prof.label)}" disabled></label>
@@ -193,20 +218,35 @@ function renderDrawer() {
   }
   if (s.kind === 'out') {
     const prof = profileOf(ctrl); const o = outputs(ctrl).find((x) => x.id === s.id);
-    const c = P.circuits.find((x) => x.ctrl === ctrl.id && (x.out === s.id || x.out2 === s.id));
+    const c = circAt(ctrl, s.id);
     const coverPair = prof.pairs && pairMode(ctrl, pairOf(s.id)) === 'cover';
     if (!c) {
-      d.innerHTML = `<h2>${h(o?.label || s.id)} ${close}</h2><p class="hint">${coverPair ? 'Para wyjść w trybie rolety — bez przypisanej rolety.' : 'Wolne wyjście.'}</p>
-        <button class="btn primary" data-act="new-circuit">${coverPair ? 'Dodaj roletę' : 'Dodaj obwód'}</button>`;
+      const types = coverPair ? ['cover'] : prof.pairs ? ['light', 'switch'] : ['light', 'switch', 'cover'];
+      const desc = { light: 'oświetlenie', switch: 'gniazdo, wentylator, pompa…', cover: coverPair ? 'dwa wyjścia: góra i dół' : 'wybierzesz drugie wyjście' };
+      d.innerHTML = `<header class="dh"><h2>${h(coverPair ? `${o?.label} + OUT ${String(Number(s.id.split('_')[1]) + 1).padStart(2, '0')}` : o?.label || s.id)}</h2>${close}</header>
+        <p class="dsub">Wolne wyjście. Co jest do niego podłączone?</p>
+        <div class="choose">${types.map((t) => `<button data-act="new-circuit" data-t="${t}" data-type="${t}">${icon(t)}<b>${TYPE_NAME[t]}</b><small>${desc[t]}</small></button>`).join('')}</div>
+        ${prof.pairs && !coverPair ? '<p class="hint">Roletę dodasz, włączając parę wyjść w trybie rolety pod zaciskami.</p>' : ''}`;
       return;
     }
     const types = coverPair ? ['cover'] : prof.pairs ? ['light', 'switch'] : ['light', 'switch', 'cover'];
     const free = outputs(ctrl).filter((x) => x.id !== c.out && !P.circuits.some((y) => y.ctrl === ctrl.id && y.id !== c.id && (y.out === x.id || y.out2 === x.id)));
-    d.innerHTML = `<h2><span class="dot" style="--c:${TCOL[c.type]}"></span>${h(c.name)} ${close}</h2>
-      <p class="hint">${h(ctrl.name)} · ${h(chLabel(c.out))}${c.type === 'cover' ? ` + ${h(chLabel(c.out2 || ''))}` : ''} · identyfikator ${h(c.id)}</p>
-      <div class="f"><span>Rodzaj</span><div class="seg">${types.map((t) => `<button data-act="ctype" data-t="${t}" aria-pressed="${c.type === t}">${TYPE[t]}</button>`).join('')}</div></div>
-      <label class="f"><span>Nazwa (bez nazwy pokoju)</span><input type="text" data-c="name" value="${h(c.name)}"></label>
-      <label class="f"><span>Pomieszczenie</span><select data-c="area">${areaOptions(c.area)}</select></label>
+    const L = linkMap(P); const by = L.back[c.id] || [];
+    const ctlRows = by.map((l) => { const i = inputRec(l.key, false); const ic = ctrlById(P, i.ctrl);
+      return `<li><button class="lnk" data-act="goto-in" data-key="${h(l.key)}">${icon('button')}<span><b>${h(i.name)}</b><small>${h(GESTURE_SHORT[l.gesture])} · ${h(short(ic))} ${h(chLabel(i.ch))}${ic.id !== c.ctrl ? ' · inny sterownik, przez HA' : ''}</small></span></button>
+        <button class="btn icon ghost" data-act="unlink" data-key="${h(l.key)}" data-g="${l.gesture}" aria-label="Odłącz ${h(i.name)}" title="Odłącz">${icon('x')}</button></li>`; }).join('');
+    const addBtns = c.type === 'cover'
+      ? `<button class="btn small" data-act="pick-in" data-v="cover_up_hold:${h(c.id)}">${icon('plus')}Przycisk ${icon('up')}</button><button class="btn small" data-act="pick-in" data-v="cover_down_hold:${h(c.id)}">${icon('plus')}Przycisk ${icon('down')}</button>`
+      : `<button class="btn small" data-act="pick-in" data-v="toggle:${h(c.id)}">${icon('plus')}Przypisz przycisk</button>`;
+    d.innerHTML = `<header class="dh"><span class="dico" data-type="${c.type}">${icon(c.type)}</span><h2>${h(c.name)}</h2>${close}</header>
+      <p class="dsub">${h(ctrl.name)} · ${h(chLabel(c.out))}${c.type === 'cover' ? ` + ${h(chLabel(c.out2 || '—'))}` : ''}</p>
+      <div class="f2"><label class="f"><span>Nazwa</span><input type="text" data-c="name" value="${h(c.name)}" placeholder="np. Sufit"></label>
+      <label class="f"><span>Pokój</span><select data-c="area">${areaOptions(c.area)}</select></label></div>
+      ${types.length > 1 ? `<div class="f"><span>Rodzaj</span><div class="seg">${types.map((t) => `<button data-act="ctype" data-t="${t}" aria-pressed="${c.type === t}">${icon(t)}${TYPE_NAME[t]}</button>`).join('')}</div></div>` : ''}
+      <section class="dsec"><h3>Sterowanie z przycisków</h3>
+        ${by.length ? `<ul class="lnks">${ctlRows}</ul>` : '<p class="hint">Żaden przycisk jeszcze tym nie steruje.</p>'}
+        <div class="row">${addBtns}</div></section>
+      <details class="dsec"><summary>Szczegóły instalacji</summary>
       <div class="f2"><label class="f"><span>Etykiety</span><input type="text" data-c="labels" value="${h((c.labels || []).join(', '))}"></label>
       <label class="f"><span>Zabezpieczenie</span><input type="text" data-c="fuse" value="${h(c.fuse || '')}" placeholder="np. F12"></label></div>
       ${c.type === 'cover' ? `<div class="f2"><label class="f"><span>Czas otwierania (s)</span><input type="number" min="1" step="0.5" data-c="open_s" value="${h(c.open_s || '')}"></label>
@@ -214,23 +254,37 @@ function renderDrawer() {
         <label class="f"><span>Rodzaj osłony</span><select data-c="deviceClass">${[['shutter', 'roleta zewnętrzna'], ['blind', 'żaluzja'], ['curtain', 'zasłona'], ['awning', 'markiza'], ['garage', 'brama garażowa'], ['gate', 'brama wjazdowa']].map(([v, l]) => `<option value="${v}"${(c.deviceClass || 'shutter') === v ? ' selected' : ''}>${l}</option>`).join('')}</select></label>
         ${prof.pairs ? '' : `<label class="f"><span>Wyjście „w dół”</span><select data-c="out2"><option value="">—</option>${free.map((x) => `<option value="${x.id}"${x.id === c.out2 ? ' selected' : ''}>${x.label}</option>`).join('')}</select></label>`}`
     : `<label class="f"><span>Po restarcie sterownika</span><select data-c="restore">${[['RESTORE_DEFAULT_OFF', 'ostatni stan (domyślnie wył.)'], ['ALWAYS_OFF', 'zawsze wyłączone'], ['RESTORE_DEFAULT_ON', 'ostatni stan (domyślnie wł.)']].map(([v, l]) => `<option value="${v}"${(c.restore || 'RESTORE_DEFAULT_OFF') === v ? ' selected' : ''}>${l}</option>`).join('')}</select></label>`}
-      <p class="hint">Sterowany z: ${h(P.inputs.filter((i) => ['single', 'double', 'hold'].some((k) => (i[k] || '').split(':')[1] === c.id)).map((i) => `${i.name} (${short(ctrlById(P, i.ctrl))} ${chLabel(i.ch)})`).join(', ') || 'żaden przycisk')}</p>
-      <button class="btn danger" data-act="del-circuit">Usuń obwód</button>`;
+      <p class="hint">Identyfikator w ESPHome: <code>${h(c.id)}</code></p>
+      <button class="btn danger small" data-act="del-circuit">Usuń obwód</button></details>`;
     return;
   }
   const io = inputs(ctrl).find((x) => x.id === s.id);
   const inp = P.inputs.find((x) => x.ctrl === ctrl.id && x.ch === s.id) || { ctrl: ctrl.id, ch: s.id, kind: 'unused' };
+  const key = `${ctrl.id}:${s.id}`;
+  if (inp.kind === 'unused') {
+    d.innerHTML = `<header class="dh"><h2>${h(io?.label || s.id)}</h2>${close}</header><p class="dsub">${h(ctrl.name)} · wolne wejście. Co jest do niego podłączone?</p>
+      <div class="choose"><button data-act="ikind" data-k="button" data-type="button">${icon('button')}<b>Przycisk</b><small>łącznik w ścianie, klawisz</small></button>
+      <button data-act="ikind" data-k="contact" data-type="contact">${icon('contact')}<b>Czujnik</b><small>kontaktron, ruch, zalanie</small></button></div>
+      <p class="hint">Nieużywane wejście trafia do HA jako wyłączona encja diagnostyczna.</p>`;
+    return;
+  }
   const rules = rulesCache();
-  d.innerHTML = `<h2>${h(io?.label || s.id)} ${close}</h2>
-    <div class="f"><span>Co jest podłączone</span><div class="seg">${['button', 'contact', 'unused'].map((k) => `<button data-act="ikind" data-k="${k}" aria-pressed="${inp.kind === k}">${KIND[k]}</button>`).join('')}</div></div>
-    ${inp.kind === 'unused' ? '<p class="hint">Wejście pojawi się w HA jako wyłączona encja diagnostyczna.</p>' : `
-    <label class="f"><span>Nazwa</span><input type="text" data-i="name" value="${h(inp.name || '')}"></label>
-    <label class="f"><span>Pomieszczenie</span><select data-i="area">${areaOptions(inp.area)}</select></label>
-    ${inp.kind === 'contact' ? `<label class="f"><span>Rodzaj czujnika</span><select data-i="deviceClass">${[['opening', 'otwarcie'], ['door', 'drzwi'], ['window', 'okno'], ['garage_door', 'brama garażowa'], ['motion', 'ruch'], ['moisture', 'zalanie'], ['smoke', 'dym']].map(([v, l]) => `<option value="${v}"${(inp.deviceClass || 'opening') === v ? ' selected' : ''}>${l}</option>`).join('')}</select></label>` : `
-    ${['single', 'double', 'hold'].map((k) => `<label class="f"><span>${k === 'single' ? 'Kliknięcie' : k === 'double' ? 'Podwójne kliknięcie' : 'Przytrzymanie'} ${placeTag(rules, inp, k)}</span><select data-i="${k}">${actionOptions(inp, k, inp[k] || '')}</select></label>`).join('')}
-    <div class="f"><span>Gdy Home Assistant działa</span><div class="seg"><button data-act="imode" data-m="local" aria-pressed="${inp.mode !== 'ha_first'}">sterownik działa sam</button><button data-act="imode" data-m="ha_first" aria-pressed="${inp.mode === 'ha_first'}">decyduje HA</button></div></div>
-    <p class="hint">„Decyduje HA”: przycisk wysyła zdarzenie, a sterownik przełącza wyjście sam tylko wtedy, gdy HA jest niedostępny.</p>
-    <label class="check"><input type="checkbox" data-i="toHA"${inp.toHA !== false ? ' checked' : ''}> Wysyłaj kliknięcia do HA jako encję zdarzeń</label>`}`}`;
+  const gest = inp.kind === 'button' ? `<section class="dsec"><h3>Co robi przycisk</h3><div class="gests">${GESTURES.map(([g, label]) => { const v = inp[g] || ''; const dd = describe(P, v);
+    return `<div class="gest"><div class="gl">${icon(g)}<span>${label}</span>${placeTag(rules, inp, g)}</div>
+      <div class="gv"><button class="act${v ? '' : ' empty'}" data-act="pick-action" data-key="${h(key)}" data-g="${g}" aria-haspopup="dialog" aria-label="${label}: ${h(dd.text)}. Zmień">
+        <span class="pk-ic" data-type="${dd.icon}">${icon(dd.icon)}${dd.dir ? icon(dd.dir, 'dir') : ''}</span><span class="pk-tx"><b>${h(v ? dd.text : 'Nic — wybierz akcję')}</b>${v && dd.sub ? `<small>${h(dd.sub)}</small>` : ''}</span>${icon('chevron', 'chev')}</button>
+      <button class="btn icon" data-act="pick-point" data-key="${h(key)}" data-g="${g}" title="Wskaż wyjście na rozdzielnicy" aria-label="${label}: wskaż wyjście na rozdzielnicy">${icon('point')}</button></div></div>`; }).join('')}</div></section>
+    <details class="dsec"><summary>Gdy Home Assistant działa</summary>
+      <div class="seg"><button data-act="imode" data-m="local" aria-pressed="${inp.mode !== 'ha_first'}">sterownik działa sam</button><button data-act="imode" data-m="ha_first" aria-pressed="${inp.mode === 'ha_first'}">decyduje HA</button></div>
+      <p class="hint">„Decyduje HA”: przycisk wysyła zdarzenie, a sterownik przełącza wyjście sam tylko wtedy, gdy HA jest niedostępny.</p>
+      <label class="check"><input type="checkbox" data-i="toHA"${inp.toHA !== false ? ' checked' : ''}> Wysyłaj kliknięcia do HA jako encję zdarzeń</label></details>` : '';
+  d.innerHTML = `<header class="dh"><span class="dico" data-type="${inp.kind}">${icon(inp.kind)}</span><h2>${h(inp.name || io?.label)}</h2>${close}</header>
+    <p class="dsub">${h(ctrl.name)} · ${h(io?.label || s.id)}</p>
+    <div class="f2"><label class="f"><span>Nazwa</span><input type="text" data-i="name" value="${h(inp.name || '')}"></label>
+    <label class="f"><span>Pokój</span><select data-i="area">${areaOptions(inp.area)}</select></label></div>
+    ${inp.kind === 'contact' ? `<label class="f"><span>Rodzaj czujnika</span><select data-i="deviceClass">${[['opening', 'otwarcie'], ['door', 'drzwi'], ['window', 'okno'], ['garage_door', 'brama garażowa'], ['motion', 'ruch'], ['moisture', 'zalanie'], ['smoke', 'dym']].map(([v, l]) => `<option value="${v}"${(inp.deviceClass || 'opening') === v ? ' selected' : ''}>${l}</option>`).join('')}</select></label>` : ''}
+    ${gest}
+    <details class="dsec"><summary>Rodzaj wejścia</summary><div class="seg">${['button', 'contact', 'unused'].map((k) => `<button data-act="ikind" data-k="${k}" aria-pressed="${inp.kind === k}">${KIND[k]}</button>`).join('')}</div></details>`;
 }
 
 function vCircuits() {
@@ -261,11 +315,14 @@ function vInputs() {
       rows.push({ ctrl, io, inp: inp || { ctrl: ctrl.id, ch: io.id, kind: 'unused' } });
     }
   }
-  const sel = (r, k) => (r.inp.kind === 'button' ? `<select data-iid="${h(r.ctrl.id)}:${h(r.io.id)}" data-k="${k}">${actionOptions(r.inp, k, r.inp[k] || '')}</select>${placeTag(rules, r.inp, k)}` : '');
+  const sel = (r, k) => { if (r.inp.kind !== 'button') return ''; const v = r.inp[k] || ''; const dd = describe(P, v);
+    if (!v) return `<button class="act sm empty" data-act="pick-action" data-key="${h(r.ctrl.id)}:${h(r.io.id)}" data-g="${k}" aria-haspopup="dialog" aria-label="${h(GESTURES.find((g) => g[0] === k)[1])}: nic. Dodaj akcję">${icon('plus')}<span>dodaj</span></button>`;
+    return `<button class="act sm${v ? '' : ' empty'}" data-act="pick-action" data-key="${h(r.ctrl.id)}:${h(r.io.id)}" data-g="${k}" aria-haspopup="dialog" aria-label="${h(GESTURES.find((g) => g[0] === k)[1])}: ${h(dd.text)}. Zmień">
+      <span class="pk-ic" data-type="${dd.icon}">${icon(dd.icon)}${dd.dir ? icon(dd.dir, 'dir') : ''}</span><span class="pk-tx"><b>${h(v ? dd.text : 'nic')}</b>${v && dd.sub ? `<small>${h(dd.sub)}</small>` : ''}</span></button>${placeTag(rules, r.inp, k)}`; };
   return `<h1>Przyciski i wejścia</h1><p class="lede">Macierz: które wejście co robi przy kliknięciu, podwójnym kliknięciu i przytrzymaniu. Zielone reguły działają na sterowniku bez Home Assistant; żółte obejmują kilka sterowników i idą przez HA.</p>
   <div class="filters"><select data-ui="fCtrl"><option value="">Wszystkie sterowniki</option>${P.controllers.map((c) => `<option value="${h(c.id)}"${ui.fCtrl === c.id ? ' selected' : ''}>${h(c.name)}</option>`).join('')}</select>
   <label class="check"><input type="checkbox" data-ui="unused"${ui.unused ? ' checked' : ''}> pokaż wolne wejścia</label></div>
-  <div class="card scroll"><table class="stack"><thead><tr><th>Wejście</th><th>Nazwa</th><th>Pokój</th><th>Rodzaj</th><th>Kliknięcie</th><th>Podwójne</th><th>Przytrzymanie</th><th>Gdy HA działa</th></tr></thead><tbody>
+  <div class="card scroll"><table class="stack"><thead><tr><th>Wejście</th><th>Nazwa</th><th>Pokój</th><th>Rodzaj</th><th>${icon('single')} Kliknięcie</th><th>${icon('double')} Podwójne</th><th>${icon('hold')} Przytrzymanie</th><th>Gdy HA działa</th></tr></thead><tbody>
   ${rows.map((r) => `<tr><td style="white-space:nowrap"><span class="dot" style="--c:${TCOL[r.inp.kind] || 'var(--line)'}"></span>${h(short(r.ctrl))} · ${h(r.io.label)}</td>
     <td><input type="text" data-iid="${h(r.ctrl.id)}:${h(r.io.id)}" data-k="name" value="${h(r.inp.name || '')}" placeholder="${h(r.io.label)}"></td>
     <td><select data-iid="${h(r.ctrl.id)}:${h(r.io.id)}" data-k="area">${areaOptions(r.inp.area)}</select></td>
@@ -413,6 +470,7 @@ function inputRec(key, create = true) {
 function onChange(e) {
   const t = e.target; const v = t.type === 'checkbox' ? t.checked : t.value;
   if (W.onChange(ctx, t)) return;
+  if (t.name === 'jf' && t.files?.[0]) { t.files[0].text().then((txt) => { t.form.querySelector('textarea[name=j]').value = txt; }); return; }
   if (t.id === 'pname') return mutate(() => { P.name = v || 'Projekt'; }, { render: false });
   if (t.dataset.ui) { ui[t.dataset.ui] = v; return render(); }
   const ctrl = ctrlById(P, ui.ctrl);
@@ -431,6 +489,68 @@ function onChange(e) {
   if (t.dataset.floor) return mutate(() => { const f = P.floors.find((x) => x.id === t.dataset.floor); f[t.dataset.k] = t.dataset.k === 'level' ? Number(v) : v; });
   if (t.dataset.area) return mutate(() => { areaById(P, t.dataset.area).name = v; });
 }
+// ---------- pointing at terminals ----------
+function startPick(pk) {
+  pk.origin = { ctrl: ui.ctrl, sel: ui.sel }; ui.pick = pk;
+  if (ui.view !== 'sterowniki') location.hash = '#sterowniki'; else render();
+  requestAnimationFrame(() => document.querySelector('.term.target')?.focus());
+}
+function endPick(msg) {
+  const o = ui.pick?.origin; ui.pick = null;
+  if (o) { ui.ctrl = o.ctrl; ui.sel = o.sel; }
+  render(); if (msg) toast(msg);
+  requestAnimationFrame(() => document.querySelector('.term[aria-pressed=true]')?.focus());
+}
+function finishPickOut(v) {
+  const { key, gesture } = ui.pick;
+  mutate(() => { inputRec(key)[gesture] = v; }, { render: false });
+  endPick(`Połączono: ${inputRec(key, false).name} → ${describe(P, v).text}`);
+}
+function pickTarget(b) {
+  const pk = ui.pick; const ctrl = ctrlById(P, ui.ctrl);
+  if (pk.want === 'out' && b.dataset.kind === 'out') {
+    let c = circAt(ctrl, b.dataset.id);
+    if (!c) { // a free output becomes a new light right away, named after the button's room
+      const inp = inputRec(pk.key, false);
+      if (profileOf(ctrl).pairs && pairMode(ctrl, pairOf(b.dataset.id)) === 'cover') return toast('To wolna para na roletę — najpierw dodaj roletę');
+      mutate(() => { c = newCircuit(ctrl, b.dataset.id, 'light'); c.name = 'Światło'; c.area = inp?.area || ''; }, { render: false });
+    }
+    if (c.type === 'cover') { pk.cover = c.id; return render(); }
+    return finishPickOut(`toggle:${c.id}`);
+  }
+  if (pk.want === 'in' && b.dataset.kind === 'in') {
+    const key = `${ctrl.id}:${b.dataset.id}`; const target = circuitById(P, pk.value.split(':')[1]);
+    const ex = inputRec(key, false);
+    if (ex?.kind === 'contact') return toast('To wejście to czujnik — wybierz przycisk albo wolne wejście');
+    let slot = null;
+    mutate(() => {
+      const i = inputRec(key);
+      if (i.kind !== 'button' || !ex) { i.kind = 'button'; i.name = pk.value.startsWith('cover') ? `${target.name} ${pk.value.startsWith('cover_up') ? 'góra' : 'dół'}` : target.name; i.area = target.area; }
+      slot = ['single', 'double', 'hold'].find((g) => !i[g] || i[g] === pk.value);
+      if (slot) i[slot] = pk.value;
+    }, { render: false });
+    if (!slot) return endPick('Ten przycisk ma już zajęte kliknięcie, podwójne i przytrzymanie');
+    return endPick(`Połączono: ${inputRec(key, false).name} (${GESTURE_SHORT[slot]}) → ${describe(P, pk.value).text}`);
+  }
+}
+function moveFocus(from, key) {
+  const all = [...document.querySelectorAll('.term:not([aria-disabled=true])')]; const r = from.getBoundingClientRect();
+  const cx = r.left + r.width / 2; const cy = r.top + r.height / 2;
+  let best = null; let bd = Infinity;
+  for (const t of all) {
+    if (t === from) continue; const q = t.getBoundingClientRect(); const dx = q.left + q.width / 2 - cx; const dy = q.top + q.height / 2 - cy;
+    const ok = { ArrowRight: dx > 4 && Math.abs(dy) < r.height / 2, ArrowLeft: dx < -4 && Math.abs(dy) < r.height / 2, ArrowDown: dy > 4, ArrowUp: dy < -4 }[key];
+    if (!ok) continue; const dist = key.startsWith('ArrowUp') || key.startsWith('ArrowDown') ? Math.abs(dy) * 1000 + Math.abs(dx) : Math.abs(dx);
+    if (dist < bd) { bd = dist; best = t; }
+  }
+  best?.focus();
+}
+function peers(t, on) {
+  document.querySelectorAll('.term.peer').forEach((x) => x.classList.remove('peer'));
+  if (!on || !t?.dataset.links) return;
+  for (const id of t.dataset.links.split(' ')) document.querySelectorAll(`.term[data-cid="${CSS.escape(id)}"],.term[data-ikey="${CSS.escape(id)}"]`).forEach((x) => x.classList.add('peer'));
+}
+
 function onClick(e) {
   const b = e.target.closest('[data-act]'); if (!b) return;
   const a = b.dataset.act; const ctrl = ctrlById(P, ui.ctrl);
@@ -448,15 +568,29 @@ function onClick(e) {
       ctrl.pairs = { ...(ctrl.pairs || {}), [p]: now ? 'output' : 'cover' };
     });
     case 'new-circuit': return mutate(() => {
-      const coverPair = profileOf(ctrl).pairs && pairMode(ctrl, pairOf(ui.sel.id)) === 'cover';
-      newCircuit(ctrl, ui.sel.id, coverPair ? 'cover' : 'light');
+      const t = b.dataset.t || 'light'; const c = newCircuit(ctrl, ui.sel.id, t);
+      c.name = { light: 'Światło', switch: 'Gniazdo', cover: 'Roleta' }[t]; c.area = ctrl.area || '';
+      ui.sel = { kind: 'out', id: c.out }; ui.focus = '[data-c=name]';
     });
+    case 'pick-action': {
+      const key = b.dataset.key; const g = b.dataset.g; const inp = inputRec(key, false) || { area: '' };
+      return openPicker(b, { P, inp, gesture: g, current: inp[g] || '', canPoint: ui.view === 'sterowniki',
+        onPick: (v) => { mutate(() => { inputRec(key)[g] = v; }); toast(v ? `Ustawiono: ${describe(P, v).text}` : 'Usunięto akcję'); },
+        onPoint: () => startPick({ want: 'out', key, gesture: g }) });
+    }
+    case 'pick-point': return startPick({ want: 'out', key: b.dataset.key, gesture: b.dataset.g });
+    case 'pick-in': return startPick({ want: 'in', value: b.dataset.v });
+    case 'pick-cancel': return endPick();
+    case 'pick-cover': return finishPickOut(b.dataset.v);
+    case 'pick-target': return pickTarget(b);
+    case 'unlink': return mutate(() => { inputRec(b.dataset.key)[b.dataset.g] = ''; toast('Odłączono — „Cofnij” przywróci'); });
+    case 'goto-in': { const [c, ch] = b.dataset.key.split(':'); ui.ctrl = c; ui.sel = { kind: 'in', id: ch }; return render(); }
     case 'ctype': return mutate(() => {
       const c = P.circuits.find((x) => x.ctrl === ctrl.id && (x.out === ui.sel.id || x.out2 === ui.sel.id));
       c.type = b.dataset.t; if (c.type === 'cover') { c.open_s ||= 20; c.close_s ||= 20; } else delete c.out2;
     });
     case 'del-circuit': return mutate(() => { P.circuits = P.circuits.filter((x) => !(x.ctrl === ctrl.id && (x.out === ui.sel.id || x.out2 === ui.sel.id))); ui.sel = null; toast('Usunięto obwód — „Cofnij” przywróci'); });
-    case 'ikind': return mutate(() => { inputRec(`${ui.ctrl}:${ui.sel.id}`).kind = b.dataset.k; });
+    case 'ikind': return mutate(() => { const i = inputRec(`${ui.ctrl}:${ui.sel.id}`); if (i.kind === 'unused' || !i.name || /^IN \d+$/.test(i.name)) ui.focus = '[data-i=name]'; i.kind = b.dataset.k; });
     case 'imode': return mutate(() => { inputRec(`${ui.ctrl}:${ui.sel.id}`).mode = b.dataset.m; });
     case 'del-ctrl': return dialog(`<h2>Usunąć ${h(ctrl.name)}?</h2><p>Znikną też jego obwody i wejścia. Możesz to cofnąć.</p>`, () => {
       mutate(() => { P.circuits = P.circuits.filter((c) => c.ctrl !== ctrl.id); P.inputs = P.inputs.filter((i) => i.ctrl !== ctrl.id); P.controllers = P.controllers.filter((c) => c.id !== ctrl.id); ui.ctrl = P.controllers[0]?.id; ui.sel = null; });
@@ -469,7 +603,7 @@ function onClick(e) {
     case 'copy-json': return copy(JSON.stringify(P, null, 1), 'projekt (JSON)');
     case 'undo': return undo();
     case 'rule': { ui.rule = b.dataset.id; const blk = ws?.getBlockById(b.dataset.block); if (blk) { blk.select(); ws.centerOnBlock(blk.id); } return renderRules(); }
-    case 'dlg-import': return dialog(`<h2>Wczytaj projekt</h2><p class="hint">Wklej JSON skopiowany przyciskiem „Kopiuj projekt”.</p><textarea name="j" required></textarea>`, (fd) => {
+    case 'dlg-import': return dialog(`<h2>Wczytaj projekt</h2><label class="f"><span>Plik projektu (.json)</span><input type="file" name="jf" accept=".json,application/json"></label><p class="hint">albo wklej tekst skopiowany przyciskiem „Kopiuj projekt”:</p><textarea name="j" required></textarea>`, (fd) => {
       try { const np = JSON.parse(fd.get('j')); if (!Array.isArray(np.controllers)) throw new Error(); mutate(() => { P = np; normalise(); }); if (ws) loadWorkspace(); toast('Wczytano projekt'); } catch { return 'To nie jest prawidłowy projekt'; }
     });
     case 'dlg-new': return dialog(`<h2>Nowy projekt</h2><label class="check"><input type="radio" name="t" value="sample" checked> Przykładowy dom (2 sterowniki boneIO)</label><label class="check"><input type="radio" name="t" value="empty"> Pusty projekt</label><p class="hint">Obecny projekt możesz przywrócić przyciskiem „Cofnij”.</p>`, (fd) => {
@@ -504,7 +638,8 @@ function onSubmit(e) {
 (async () => {
   await detect();
   await load();
-  document.querySelector('.menu').insertAdjacentHTML('afterbegin', `<button class="btn ghost" id="mode" data-act="mode" aria-pressed="false"></button><button class="btn ghost" data-act="undo" title="Ctrl+Z">Cofnij</button>`);
+  document.querySelector('.menu').insertAdjacentHTML('afterbegin', `<button class="btn ghost" data-act="undo" title="Cofnij (Ctrl+Z)">${icon('undo')}Cofnij</button><button class="btn ghost" id="mode" data-act="mode" aria-pressed="false"></button>`);
+  document.addEventListener('click', (e) => { const m = document.querySelector('.pmenu[open]'); if (m && (!m.contains(e.target) || e.target.closest('[role=menuitem]'))) m.open = false; });
   let adv = false; try { adv = localStorage.getItem(MODE_KEY) === 'adv'; } catch { /* ignore */ }
   setMode(adv);
   if (server.on) document.body.classList.add('server');
@@ -513,9 +648,15 @@ function onSubmit(e) {
   document.addEventListener('submit', onSubmit);
   document.addEventListener('keydown', (e) => {
     if ((e.ctrlKey || e.metaKey) && e.key === 'z' && !e.target.closest('input,textarea,#bk')) { e.preventDefault(); undo(); }
-    if (e.key === 'Escape' && ui.sel && !$('#dlg').open) { ui.sel = null; render(); }
+    if (e.key === 'Escape' && pickerOpen()) { closePicker(); return; }
+    if (e.key === 'Escape' && ui.pick) { endPick(); return; }
+    if (e.key === 'Escape' && ui.sel && !$('#dlg').open) { const was = ui.sel; ui.sel = null; render(); document.querySelector(`.term[data-kind="${was.kind}"][data-id="${was.id}"]`)?.focus(); }
+    if (e.target.classList?.contains('term') && e.key.startsWith('Arrow')) { e.preventDefault(); moveFocus(e.target, e.key); }
   });
   window.addEventListener('hashchange', route);
+  document.addEventListener('pointerover', (e) => { const t = e.target.closest('.term'); if (t) peers(t, true); });
+  document.addEventListener('pointerout', (e) => { const t = e.target.closest('.term'); if (t && !t.contains(e.relatedTarget)) peers(t, false); });
+  document.addEventListener('focusin', (e) => { if (e.target.classList?.contains('term')) peers(e.target, true); });
   window.addEventListener('resize', () => { if (ws && ui.view === 'logika') Blockly.svgResize(ws); });
   stats(); route();
 })();
