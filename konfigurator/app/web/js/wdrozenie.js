@@ -19,7 +19,164 @@ function emptyWizard() {
   };
 }
 let W = emptyWizard();
-const D = { plan: null, log: [], busy: '', haDevices: null, haAreas: null, addErrors: [], aiPreview: null, yamlImport: null, aiStatus: undefined };
+const D = { plan: null, log: [], busy: '', haDevices: null, haAreas: null, addErrors: [], aiPreview: null, yamlImport: null, aiStatus: undefined, autoProposal: null };
+
+// Render a readable proposal for auto-setup
+function renderProposal(ctx, proposal) {
+  const { h } = ctx;
+  if (!proposal) return '';
+  
+  const lines = [];
+  
+  // Controllers
+  if (proposal.controllers?.length) {
+    lines.push(`<div style="margin-bottom:12px"><b>🔌 Sterowniki (${proposal.controllers.length}):</b><ul style="margin:4px 0;padding-left:20px">`);
+    for (const c of proposal.controllers) {
+      lines.push(`<li>${h(c.name)} <span class="meta">(${h(c.profile || 'boneIO')})</span></li>`);
+    }
+    lines.push('</ul></div>');
+  }
+  
+  // Rooms
+  if (proposal.areas?.length) {
+    lines.push(`<div style="margin-bottom:12px"><b>🏠 Pokoje (${proposal.areas.length}):</b><ul style="margin:4px 0;padding-left:20px">`);
+    for (const a of proposal.areas) {
+      const circuits = (proposal.circuits || []).filter(c => c.area === a.id);
+      const inputs = (proposal.inputs || []).filter(i => i.area === a.id);
+      lines.push(`<li>${h(a.name)} — ${circuits.length} obwodów, ${inputs.length} przycisków</li>`);
+    }
+    lines.push('</ul></div>');
+  }
+  
+  // Summary
+  const totalCircuits = (proposal.circuits || []).length;
+  const totalInputs = (proposal.inputs || []).length;
+  const totalRules = (proposal.ruleIR || []).length;
+  
+  lines.push(`<div style="display:flex;gap:16px;flex-wrap:wrap;margin-top:8px">`);
+  lines.push(`<span class="tag">${totalCircuits} obwodów</span>`);
+  lines.push(`<span class="tag">${totalInputs} przycisków</span>`);
+  if (totalRules) lines.push(`<span class="tag">${totalRules} reguł</span>`);
+  lines.push('</div>');
+  
+  return lines.join('');
+}
+
+// Generate automatic proposal from HA data
+function generateAutoProposal(found, haAreas) {
+  const proposal = {
+    schema: 1,
+    name: 'Mój dom',
+    floors: [],
+    areas: [],
+    controllers: [],
+    circuits: [],
+    inputs: [],
+    ruleIR: [],
+  };
+  
+  // Import controllers from HA
+  for (const d of (found || [])) {
+    const g = profileFromDevice(d);
+    if (!g?.profile) continue;
+    
+    const node = /\.local$/.test(d.host || '') ? d.host.replace(/\.local$/, '') : slug(d.title || d.name || 'boneio').replace(/_/g, '-');
+    proposal.controllers.push({
+      id: `ctrl_${proposal.controllers.length + 1}`,
+      name: d.name || d.title || `Sterownik ${proposal.controllers.length + 1}`,
+      node: node.slice(0, 31),
+      profile: g.profile,
+      pairs: g.pairs || {},
+      address: d.host || '',
+      haEntry: d.entry_id,
+    });
+  }
+  
+  // If no controllers found, add a default one
+  if (!proposal.controllers.length) {
+    proposal.controllers.push({
+      id: 'ctrl_1',
+      name: 'Rozdzielnica R1',
+      node: 'boneio-r1',
+      profile: 'boneio-gen1-v07',
+      pairs: {},
+    });
+  }
+  
+  // Import areas from HA
+  const defaultFloor = { id: 'parter', name: 'Parter', level: 0 };
+  proposal.floors.push(defaultFloor);
+  
+  for (const a of (haAreas || [])) {
+    proposal.areas.push({
+      id: slug(a.name || `area_${proposal.areas.length + 1}`),
+      name: a.name,
+      floor: defaultFloor.id,
+    });
+  }
+  
+  // If no areas from HA, add defaults
+  if (!proposal.areas.length) {
+    const defaultRooms = ['Salon', 'Kuchnia', 'Sypialnia', 'Łazienka', 'Hol'];
+    for (const name of defaultRooms) {
+      proposal.areas.push({
+        id: slug(name),
+        name,
+        floor: defaultFloor.id,
+      });
+    }
+  }
+  
+  // Generate circuits and inputs for each area
+  const ctrl = proposal.controllers[0];
+  let outNum = 1;
+  let inNum = 1;
+  
+  for (const area of proposal.areas) {
+    // 2 lights per room
+    for (let i = 0; i < 2; i++) {
+      proposal.circuits.push({
+        id: `c_${outNum}`,
+        name: i === 0 ? 'Sufit' : 'Kinkiet',
+        type: 'light',
+        ctrl: ctrl.id,
+        out: `out_${String(outNum).padStart(2, '0')}`,
+        area: area.id,
+        labels: ['oświetlenie'],
+      });
+      outNum++;
+    }
+    
+    // 2 buttons per room
+    for (let i = 0; i < 2; i++) {
+      const inp = {
+        id: `i_${inNum}`,
+        ch: `in_${String(inNum).padStart(2, '0')}`,
+        ctrl: ctrl.id,
+        name: i === 0 ? 'Przy drzwiach' : 'Przy łóżku',
+        kind: 'button',
+        area: area.id,
+        mode: 'local',
+      };
+      proposal.inputs.push(inp);
+      
+      // Add rule for button -> light
+      const targetLight = proposal.circuits.find(c => c.area === area.id && c.type === 'light');
+      if (targetLight) {
+        proposal.ruleIR.push({
+          id: `rule_${proposal.ruleIR.length + 1}`,
+          input: inp.id,
+          trigger: 'click',
+          action: 'toggle',
+          target: targetLight.id,
+        });
+      }
+      inNum++;
+    }
+  }
+  
+  return proposal;
+}
 
 // YAML parser for ESPHome/boneIO files
 // Supports: konfigurator-generated files, official boneIO format
@@ -242,24 +399,82 @@ export function vStart(ctx) {
   const noCtrlHint = !W.controllers.length ? '<p class="hint warn">Dodaj sterownik z Home Assistant (powyżej) lub ręcznie, żeby móc utworzyć projekt.</p>' : '';
   const haAreasBtn = server.on && D.haAreas?.length ? `<button class="btn small ghost" data-act="w-import-ha-areas">Importuj pokoje z HA (${D.haAreas.length})</button>` : '';
   
-  // Quick AI panel at the top - visible only if AI is configured
+  // Automatic setup panel - works WITHOUT AI
+  const hasHaData = server.on && (W.found?.length || D.haAreas?.length);
   const aiStatus = D.aiStatus;
-  const quickAiPanel = aiStatus?.available ? `<div class="card highlight" style="margin-bottom:24px;border-left:4px solid var(--accent)">
-    <h2 style="margin-top:0">🤖 Szybki start z AI</h2>
-    <p class="hint">Opisz swój dom po polsku — asystent AI automatycznie utworzy projekt z odpowiednimi pokojami, obwodami i sterownikami.</p>
-    <label class="f" style="margin:12px 0"><span>Opisz swój dom</span><textarea id="ai-quick" rows="3" placeholder="Np.: Dom parterowy, 4 pokoje (salon, sypialnia, kuchnia, łazienka). W salonie 3 światła i roleta. W każdym pokoju 2 przyciski."></textarea></label>
-    <div class="row wrap"><button class="btn primary" data-act="ai-quick-generate">Wygeneruj projekt z AI</button>
-      <span class="hint" style="margin-left:8px">lub opisz ręcznie poniżej</span></div>
-    ${D.aiPreview ? `<div class="ai-preview" style="margin-top:12px;padding:12px;background:var(--bg2);border-radius:8px"><h3 style="margin:0 0 8px">Podgląd zmian:</h3><pre style="white-space:pre-wrap;font-size:12px">${ctx.h(D.aiPreview)}</pre>
-      <div class="row wrap" style="margin-top:8px"><button class="btn primary" data-act="ai-apply">Zastosuj</button><button class="btn ghost" data-act="ai-cancel">Anuluj</button></div></div>` : ''}
-  </div>` : (server.on ? `<div class="card" style="margin-bottom:24px;opacity:0.8">
-    <h2 style="margin-top:0">🤖 Automatyczna konfiguracja</h2>
-    <p class="hint">Asystent AI może automatycznie utworzyć projekt na podstawie opisu. Skonfiguruj go w <a href="#ustawienia">Ustawieniach</a> (sekcja "Asystent AI").</p>
-    ${W.found?.length ? '<p class="hint">Znaleziono sterowniki w Home Assistant — możesz je dodać z panelu obok.</p>' : ''}
-  </div>` : '');
   
-  return `<h1>Start — opisz swój dom</h1><p class="lede">Wpisz pokoje i ile w każdym jest świateł, gniazd, rolet i przycisków. Konfigurator sam rozłoży obwody na wyjścia sterowników, podłączy przyciski i przygotuje wszystko dla ESPHome i Home Assistant. Szczegóły zmienisz później na rozdzielnicy.</p>
-  ${quickAiPanel}
+  // Build auto-setup panel content
+  let autoSetupHtml = '';
+  if (server.on) {
+    const foundCount = (W.found || []).length;
+    const areasCount = (D.haAreas || []).length;
+    const canAutoSetup = foundCount > 0 || areasCount > 0;
+    
+    autoSetupHtml = `<div class="card highlight" style="margin-bottom:24px;border-left:4px solid var(--accent);background:linear-gradient(135deg,var(--panel) 0%,var(--panel2) 100%)">
+      <h2 style="margin-top:0">⚡ Szybka konfiguracja</h2>
+      <p class="hint" style="margin-bottom:16px">Wykryj istniejące sterowniki i pokoje z Home Assistant, a konfigurator automatycznie przygotuje projekt.</p>
+      
+      <div class="auto-setup-status" style="display:grid;gap:12px;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));margin-bottom:16px">
+        <div class="status-item" style="padding:12px;background:var(--bg2);border-radius:8px">
+          <div style="font-weight:600;margin-bottom:4px">🔌 Sterowniki</div>
+          ${foundCount > 0 
+            ? `<span class="tag local">${foundCount} znaleziono</span>` 
+            : '<span class="meta">Brak w HA</span>'}
+        </div>
+        <div class="status-item" style="padding:12px;background:var(--bg2);border-radius:8px">
+          <div style="font-weight:600;margin-bottom:4px">🏠 Pokoje</div>
+          ${areasCount > 0 
+            ? `<span class="tag local">${areasCount} w HA</span>` 
+            : '<span class="meta">Brak w HA</span>'}
+        </div>
+        <div class="status-item" style="padding:12px;background:var(--bg2);border-radius:8px">
+          <div style="font-weight:600;margin-bottom:4px">🤖 Asystent AI</div>
+          ${aiStatus?.available 
+            ? '<span class="tag local">Dostępny</span>' 
+            : '<span class="meta">Nieskonfigurowany</span>'}
+        </div>
+      </div>
+      
+      ${canAutoSetup ? `
+        <button class="btn primary big" data-act="auto-setup" style="width:100%;margin-bottom:12px">
+          🚀 Automatyczna konfiguracja
+        </button>
+        <p class="hint">Importuje sterowniki i pokoje z HA, przypisuje standardowe obwody i przyciski. Możesz wszystko zmienić przed zatwierdzeniem.</p>
+      ` : `
+        <p class="hint" style="text-align:center;padding:12px;background:var(--bg2);border-radius:8px">
+          <b>Brak danych do importu.</b><br>
+          Dodaj sterowniki ESPHome do Home Assistant lub opisz dom ręcznie poniżej.
+        </p>
+      `}
+      
+      ${aiStatus?.available ? `
+        <div style="margin-top:16px;padding-top:16px;border-top:1px solid var(--border)">
+          <label class="f"><span>Lub opisz dom po polsku (AI)</span>
+            <textarea id="ai-quick" rows="2" placeholder="Np.: Dom parterowy, 4 pokoje, w każdym 2 światła i 2 przyciski." style="margin-top:4px"></textarea>
+          </label>
+          <button class="btn" data-act="ai-quick-generate" style="margin-top:8px">Wygeneruj z AI</button>
+        </div>
+      ` : ''}
+    </div>`;
+  }
+  
+  // Show proposal if available
+  const proposalHtml = D.autoProposal ? `<div class="card" style="margin-bottom:24px;border:2px solid var(--accent)">
+    <h2 style="margin-top:0">📋 Propozycja konfiguracji</h2>
+    <div style="background:var(--bg2);padding:12px;border-radius:8px;margin-bottom:12px">
+      ${renderProposal(ctx, D.autoProposal)}
+    </div>
+    <div class="row wrap" style="gap:8px">
+      <button class="btn primary" data-act="proposal-apply">✓ Zastosuj</button>
+      <button class="btn" data-act="proposal-edit">✏️ Edytuj</button>
+      <button class="btn ghost" data-act="proposal-cancel">✕ Anuluj</button>
+    </div>
+  </div>` : '';
+  
+  return `<h1>Start — opisz swój dom</h1>
+  <p class="lede">Konfigurator automatycznie rozłoży obwody na sterowniki, podłączy przyciski i przygotuje wszystko dla ESPHome i Home Assistant.</p>
+  ${autoSetupHtml}
+  ${proposalHtml}
   <div class="wz-grid"><div>
     <label class="f"><span>Nazwa domu</span><input type="text" data-wn value="${h(W.name)}"></label>
     ${floors}<div class="row wrap"><button class="btn" data-act="w-add-floor">+ Piętro</button>${haAreasBtn}</div></div>
@@ -530,6 +745,42 @@ export function onChange(ctx, t) {
 export function onClick(ctx, b) {
   const a = b.dataset.act; const run = (label, fn) => step(ctx, label, fn).catch((e) => { say(`Błąd: ${e.body || e.message}`); ctx.toast('Coś poszło nie tak — zobacz dziennik'); });
   switch (a) {
+    // Auto-setup actions
+    case 'auto-setup': {
+      D.autoProposal = generateAutoProposal(W.found, D.haAreas);
+      ctx.render();
+      ctx.toast('Propozycja gotowa — sprawdź i zatwierdź');
+      return true;
+    }
+    case 'proposal-apply': {
+      if (!D.autoProposal) return ctx.toast('Brak propozycji'), true;
+      ctx.ask(`<h2>Zastosować propozycję?</h2>
+        <p>Obecny projekt zostanie zastąpiony automatycznie wygenerowaną konfiguracją. Możesz to cofnąć przyciskiem „Cofnij".</p>
+        <p class="hint">Szczegóły możesz zmienić później na zakładkach Rozdzielnica i Przyciski.</p>`).then((ok) => {
+        if (ok && D.autoProposal) {
+          ctx.setProject(D.autoProposal);
+          D.autoProposal = null;
+          ctx.toast('Projekt utworzony');
+          location.hash = '#rozdzielnica';
+        }
+      });
+      return true;
+    }
+    case 'proposal-edit': {
+      if (!D.autoProposal) return ctx.toast('Brak propozycji'), true;
+      // Apply proposal and go to edit mode
+      ctx.setProject(D.autoProposal);
+      D.autoProposal = null;
+      ctx.toast('Projekt utworzony — możesz go teraz edytować');
+      location.hash = '#rozdzielnica';
+      return true;
+    }
+    case 'proposal-cancel': {
+      D.autoProposal = null;
+      ctx.render();
+      return true;
+    }
+    
     case 'w-add-room': { const n = b.dataset.n || 'Pokój'; W.floors[b.dataset.f].rooms.push(room(n, n === 'Garaż' ? { sockets: 1 } : {})); markInitialized(); break; }
     case 'w-del-room': W.floors[b.dataset.f].rooms.splice(b.dataset.r, 1); break;
     case 'w-add-floor': W.floors.push({ name: W.floors.length === 1 ? 'Piętro' : `Piętro ${W.floors.length}`, rooms: [] }); break;
@@ -767,14 +1018,27 @@ export function onClick(ctx, b) {
           ctx.toast(`Błąd AI: ${r.error}`);
           return;
         }
-        D.aiPreview = JSON.stringify(r.project, null, 2);
-        ctx.render();
+        // Store project object (not string) for consistency
+        D.aiPreview = { project: r.project, summary: r.summary };
+        
+        // Build readable preview
+        const p = r.project;
+        const preview = [
+          `<b>Nazwa:</b> ${ctx.h(p.name || 'Nowy projekt')}`,
+          `<b>Piętra:</b> ${(p.floors || []).map(f => ctx.h(f.name)).join(', ') || 'brak'}`,
+          `<b>Pokoje:</b> ${(p.areas || []).map(a => ctx.h(a.name)).join(', ') || 'brak'}`,
+          `<b>Sterowniki:</b> ${(p.controllers || []).length}`,
+          `<b>Obwody:</b> ${(p.circuits || []).length}`,
+          `<b>Wejścia:</b> ${(p.inputs || []).length}`,
+        ].join('<br>');
+        
         ctx.ask(`<h2>Podgląd projektu z AI</h2>
-          <p><b>${ctx.h(r.summary)}</b></p>
-          <details><summary>Szczegóły (JSON)</summary><pre class="code" style="max-height:300px;overflow:auto">${ctx.h(JSON.stringify(r.project, null, 2))}</pre></details>
+          <p>${ctx.h(r.summary)}</p>
+          <div style="background:var(--bg2);padding:12px;border-radius:8px;margin:12px 0">${preview}</div>
+          <details><summary>Szczegóły (JSON)</summary><pre class="code" style="max-height:200px;overflow:auto;font-size:11px">${ctx.h(JSON.stringify(p, null, 2))}</pre></details>
           <p class="hint">Możesz projekt zatwierdzić lub wrócić i zmodyfikować opis.</p>`).then((ok) => {
-          if (ok && r.project) {
-            ctx.setProject(r.project);
+          if (ok && D.aiPreview?.project) {
+            ctx.setProject(D.aiPreview.project);
             D.aiPreview = null;
             ctx.toast('Projekt utworzony przez AI');
             location.hash = '#rozdzielnica';
@@ -814,12 +1078,13 @@ export function onClick(ctx, b) {
     }
     case 'ai-apply': {
       if (!D.aiPreview) return ctx.toast('Brak podglądu do zastosowania'), true;
+      const projectToApply = D.aiPreview.project || D.aiPreview;
       ctx.ask(`<h2>Zastosować projekt z AI?</h2><p>Obecny projekt zostanie zastąpiony. Możesz to cofnąć przyciskiem „Cofnij".</p>`).then((ok) => {
-        if (ok && D.aiPreview) {
-          ctx.setProject(D.aiPreview);
+        if (ok && projectToApply) {
+          ctx.setProject(projectToApply);
           D.aiPreview = null;
           ctx.toast('Projekt zastosowany');
-          location.hash = '#sterowniki';
+          location.hash = '#rozdzielnica';
         }
       });
       return true;

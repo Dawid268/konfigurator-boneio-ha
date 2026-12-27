@@ -181,21 +181,76 @@ def get_ai_config(settings: dict | None = None, addon_options: dict | None = Non
 
 
 def strip_secrets(project: dict) -> dict:
-    """Remove all secrets from project before sending to AI.
+    """Remove all secrets and unnecessary data from project before sending to AI.
     
-    Returns a copy with keys removed.
+    Returns a minimal copy with only the data AI needs to understand the project.
+    Removes: keys, haEntry, extraYaml, ha_device_id, address, and other sensitive/unnecessary fields.
     """
     if not project:
         return project
     
-    safe = {k: v for k, v in project.items() if k != "keys"}
+    # Only include fields AI needs
+    safe = {
+        "schema": project.get("schema", 1),
+        "name": project.get("name", ""),
+        "floors": project.get("floors", []),
+        "areas": project.get("areas", []),
+        "settings": {
+            "timing": project.get("settings", {}).get("timing"),
+            "esphomeMin": project.get("settings", {}).get("esphomeMin"),
+        },
+    }
     
-    # Also remove any haEntry fields that might contain sensitive data
-    if "controllers" in safe:
+    # Strip controllers to essential fields only
+    if "controllers" in project:
         safe["controllers"] = [
-            {k: v for k, v in ctrl.items() if k not in ("haEntry",)}
-            for ctrl in safe["controllers"]
+            {
+                "id": ctrl.get("id"),
+                "name": ctrl.get("name"),
+                "node": ctrl.get("node"),
+                "profile": ctrl.get("profile"),
+                "area": ctrl.get("area"),
+                "pairs": ctrl.get("pairs"),
+            }
+            for ctrl in project["controllers"]
         ]
+    
+    # Strip circuits to essential fields
+    if "circuits" in project:
+        safe["circuits"] = [
+            {
+                "id": c.get("id"),
+                "name": c.get("name"),
+                "type": c.get("type"),
+                "ctrl": c.get("ctrl"),
+                "out": c.get("out"),
+                "out2": c.get("out2"),
+                "area": c.get("area"),
+                "labels": c.get("labels"),
+                "open_s": c.get("open_s"),
+                "close_s": c.get("close_s"),
+            }
+            for c in project["circuits"]
+        ]
+    
+    # Strip inputs to essential fields
+    if "inputs" in project:
+        safe["inputs"] = [
+            {
+                "id": inp.get("id"),
+                "ch": inp.get("ch"),
+                "ctrl": inp.get("ctrl"),
+                "name": inp.get("name"),
+                "kind": inp.get("kind"),
+                "area": inp.get("area"),
+                "mode": inp.get("mode"),
+            }
+            for inp in project["inputs"]
+        ]
+    
+    # Include ruleIR if present
+    if "ruleIR" in project:
+        safe["ruleIR"] = project["ruleIR"]
     
     return safe
 

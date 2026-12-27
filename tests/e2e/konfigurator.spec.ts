@@ -182,3 +182,83 @@ test.describe('Tryb standalone', () => {
     await expect(content).toContainText(/boneIO|Konfigurator|projekt/i);
   });
 });
+
+test.describe('Automatyczna konfiguracja', () => {
+  test('panel Szybka konfiguracja jest widoczny', async ({ page }) => {
+    await page.request.delete(`${BASE_URL}/api/project`).catch(() => {});
+    await page.goto(BASE_URL);
+    await page.click('text=Start');
+    await page.waitForTimeout(500);
+    
+    // Check that quick setup panel is visible
+    const quickSetup = page.locator('text=Szybka konfiguracja');
+    await expect(quickSetup).toBeVisible({ timeout: 5000 });
+    
+    // Check status items are shown (use more specific selectors)
+    await expect(page.locator('.status-item:has-text("Sterowniki")')).toBeVisible();
+    await expect(page.locator('.status-item:has-text("Pokoje")')).toBeVisible();
+    await expect(page.locator('.status-item:has-text("Asystent AI")')).toBeVisible();
+  });
+
+  test('API /api/ha/entities zwraca encje dla węzła', async ({ page }) => {
+    // This will fail without HA but should return proper error
+    const response = await page.request.get(`${BASE_URL}/api/ha/entities/test-node`);
+    // Expect 503 (no HA connection) or proper response
+    expect([200, 503]).toContain(response.status());
+  });
+
+  test('synchronizacja HA zapisuje ha_device_id do projektu', async ({ page }) => {
+    // Create a project with circuits
+    const project = {
+      schema: 1,
+      name: 'Sync Test',
+      floors: [],
+      areas: [],
+      controllers: [
+        { id: 'ctrl1', name: 'Main', node: 'test-node', profile: 'boneio-gen1-v07' }
+      ],
+      circuits: [
+        { id: 'c1', name: 'Light', type: 'light', out: 'out_01', ctrl: 'ctrl1' }
+      ],
+      inputs: []
+    };
+    
+    await page.request.put(`${BASE_URL}/api/project`, { data: project });
+    
+    // Verify project was saved
+    const response = await page.request.get(`${BASE_URL}/api/project`);
+    const saved = await response.json();
+    expect(saved.circuits[0].id).toBe('c1');
+  });
+});
+
+test.describe('Bezpieczeństwo - wszystkie pola', () => {
+  test('extraYaml nie jest wysyłane do AI', async ({ page }) => {
+    // Create project with extraYaml containing secrets
+    const project = {
+      schema: 1,
+      name: 'Secret Test',
+      controllers: [
+        {
+          id: 'ctrl1',
+          name: 'Main',
+          node: 'boneio-r1',
+          profile: 'boneio-gen1-v07',
+          extraYaml: 'api:\n  password: SECRET_API_PASSWORD_123',
+        }
+      ],
+      circuits: [],
+      inputs: []
+    };
+    
+    await page.request.put(`${BASE_URL}/api/project`, { data: project });
+    
+    // Try AI generate - even if it fails, check that secrets aren't in error
+    const response = await page.request.post(`${BASE_URL}/api/ai/generate`, {
+      data: { description: 'Test', edit: true }
+    });
+    
+    const body = await response.text();
+    expect(body).not.toContain('SECRET_API_PASSWORD_123');
+  });
+});

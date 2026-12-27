@@ -190,13 +190,20 @@ class HA:
                                 break
                     
                     # Now process all matched children and update areas
+                    # Also build a mapping to persist ha_device_id
+                    device_mappings: list[dict] = []
                     for child in c.get("children", []):
                         match = child.pop("_matched_device", None)
                         if not match:
                             continue
                         
-                        # Store the HA device_id for future stable matching
-                        child["ha_device_id"] = match["id"]
+                        # Record the mapping for persistence
+                        device_mappings.append({
+                            "circuit_id": child.get("circuit_id"),
+                            "input_id": child.get("input_id"),
+                            "ha_device_id": match["id"],
+                            "controller_id": c.get("id"),
+                        })
                         
                         child_area_id = areas.get(child.get("area") or "", {}).get("area_id")
                         upd: dict[str, Any] = {}
@@ -209,6 +216,10 @@ class HA:
                             await ws.call("config/device_registry/update", device_id=match["id"], **upd)
                             log.append(f"{c['name']} → {child['name']} ({child.get('area', 'bez pokoju')}): zaktualizowano pokój/etykiety")
                     log.append(f"{c['name']}: urządzenia sprawdzone")
+                    
+                    # Return mappings in log for server to persist
+                    if device_mappings:
+                        log.append(f"__MAPPINGS__:{json.dumps(device_mappings)}")
             finally:
                 await ws.close()
             log += await self.push_automations(s, payload.get("automations", ""))

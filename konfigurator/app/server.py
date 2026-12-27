@@ -644,7 +644,70 @@ def create_app(s: Settings, ingress_only: bool = False) -> web.Application:
     async def ha_sync(request: web.Request) -> web.Response:
         need_ha()
         try:
-            return web.json_response({"log": await ha.sync(await body(request))})
+            log = await ha.sync(await body(request))
+            
+            # Extract and persist device mappings from log
+            mappings_to_save = []
+            clean_log = []
+            for line in log:
+                if line.startswith("__MAPPINGS__:"):
+                    try:
+                        mappings_to_save.extend(json.loads(line[13:]))
+                    except (ValueError, TypeError):
+                        pass
+                else:
+                    clean_log.append(line)
+            
+            # Save mappings to project
+            if mappings_to_save and project_file.exists():
+                project = json.loads(project_file.read_text(encoding="utf-8"))
+                changed = False
+                for mapping in mappings_to_save:
+                    if mapping.get("circuit_id"):
+                        for c in project.get("circuits", []):
+                            if c.get("id") == mapping["circuit_id"]:
+                                c["ha_device_id"] = mapping["ha_device_id"]
+                                changed = True
+                    if mapping.get("input_id"):
+                        for inp in project.get("inputs", []):
+                            if inp.get("id") == mapping["input_id"]:
+                                inp["ha_device_id"] = mapping["ha_device_id"]
+                                changed = True
+                if changed:
+                    project_file.write_text(json.dumps(project, ensure_ascii=False, indent=1), encoding="utf-8")
+            
+            return web.json_response({"log": clean_log})
+        except HAError as e:
+            raise web.HTTPBadGateway(text=str(e)) from e
+
+    @routes.get("/api/ha/entities/{node}")
+    async def ha_entities(request: web.Request) -> web.Response:
+        """Get actual HA entities for a controller node."""
+        need_ha()
+        node = request.match_info["node"]
+        if not NODE.match(node):
+            raise web.HTTPBadRequest(text="Nieprawidłowa nazwa węzła")
+        
+        try:
+            async with aiohttp.ClientSession() as session:
+                # Get all states from HA
+                states = await ha.rest(session, "GET", "states")
+                
+                # Filter entities belonging to this node
+                node_prefix = node.replace("-", "_")
+                entities = []
+                for state in states:
+                    entity_id = state.get("entity_id", "")
+                    # Match by entity_id pattern or device association
+                    if node_prefix in entity_id.replace("-", "_"):
+                        entities.append({
+                            "entity_id": entity_id,
+                            "state": state.get("state"),
+                            "friendly_name": state.get("attributes", {}).get("friendly_name"),
+                            "device_class": state.get("attributes", {}).get("device_class"),
+                        })
+                
+                return web.json_response({"entities": entities})
         except HAError as e:
             raise web.HTTPBadGateway(text=str(e)) from e
 
@@ -778,12 +841,29 @@ def create_app(s: Settings, ingress_only: bool = False) -> web.Application:
                                if c.get("ctrl") == ctrl["id"] and (c.get("out") == output or c.get("out2") == output)), None)
                 
                 if circuit:
-                    # Build entity_id from circuit
-                    entity_type = "light" if circuit.get("type") == "light" else "switch" if circuit.get("type") == "switch" else "cover"
-                    entity_id = f"{entity_type}.{node.replace('-', '_')}_{circuit['id']}"
-                    
-                    # Call HA service
                     async with aiohttp.ClientSession() as session:
+                        # First, find the actual entity from HA states
+                        states = await ha.rest(session, "GET", "states")
+                        node_prefix = node.replace("-", "_")
+                        circuit_id = circuit["id"]
+                        
+                        # Look for entity matching this circuit
+                        entity_id = None
+                        entity_type = None
+                        for state in states:
+                            eid = state.get("entity_id", "")
+                            # Match by circuit ID in entity name
+                            if node_prefix in eid and circuit_id in eid:
+                                entity_id = eid
+                                entity_type = eid.split(".")[0]
+                                break
+                        
+                        # Fallback: construct entity_id if not found
+                        if not entity_id:
+                            entity_type = "light" if circuit.get("type") == "light" else "switch" if circuit.get("type") == "switch" else "cover"
+                            entity_id = f"{entity_type}.{node_prefix}_{circuit_id}"
+                        
+                        # Call HA service
                         if entity_type == "cover":
                             service = "open_cover" if action == "on" else "close_cover" if action == "off" else "stop_cover"
                             await ha.rest(session, "POST", f"services/cover/{service}", {"entity_id": entity_id})
@@ -856,12 +936,37 @@ def create_app(s: Settings, ingress_only: bool = False) -> web.Application:
                 "message": "Identyfikacja wymaga połączenia z Home Assistant. Użyj logów sterownika.",
             })
         
-        # Return info about how to identify - actual event watching would need WebSocket subscription
-        return web.json_response({
-            "success": True,
-            "message": "Naciśnij przycisk w ścianie. Nazwa wejścia pojawi się jako zdarzenie w HA.",
-            "event_type": f"esphome.{node.replace('-', '_')}_button",
-        })
+        # Get recent button events from HA for this node
+        try:
+            async with aiohttp.ClientSession() as session:
+                # Get binary_sensor states that might be inputs
+                states = await ha.rest(session, "GET", "states")
+                node_prefix = node.replace("-", "_")
+                
+                input_states = []
+                for state in states:
+                    eid = state.get("entity_id", "")
+                    if eid.startswith("binary_sensor.") and node_prefix in eid:
+                        # This is likely an input from this controller
+                        attrs = state.get("attributes", {})
+                        input_states.append({
+                            "entity_id": eid,
+                            "state": state.get("state"),
+                            "friendly_name": attrs.get("friendly_name"),
+                            "last_changed": state.get("last_changed"),
+                        })
+                
+                return web.json_response({
+                    "success": True,
+                    "message": "Naciśnij przycisk w ścianie. Obserwuj stan binary_sensor poniżej.",
+                    "inputs": input_states,
+                    "hint": "Wejście, które zmieni stan na 'on' po naciśnięciu, to szukany przycisk.",
+                })
+        except HAError as e:
+            return web.json_response({
+                "success": False,
+                "message": f"Błąd komunikacji z HA: {e}",
+            })
 
     @routes.get("/")
     async def index(_: web.Request) -> web.FileResponse:
