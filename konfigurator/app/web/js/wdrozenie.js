@@ -62,20 +62,83 @@ function renderProposal(ctx, proposal) {
   return lines.join('');
 }
 
-// Generate automatic proposal from HA data
-function generateAutoProposal(found, haAreas) {
+// Generate automatic proposal from HA data, existing ESPHome configs, and wizard data
+// This is the core of "Auto-setup without AI" - distributes circuits across controllers by capacity
+function generateAutoProposal(found, haAreas, existingProject = null, importedYaml = null) {
   const proposal = {
     schema: 1,
-    name: 'Mój dom',
+    name: existingProject?.name || 'Mój dom',
     floors: [],
     areas: [],
     controllers: [],
     circuits: [],
     inputs: [],
     ruleIR: [],
+    settings: existingProject?.settings || { esphomeMin: '2026.11.0', timezone: 'Europe/Warsaw', timing: { click: 0.4, gap: 0.3, hold: 0.7 } },
   };
   
-  // Import controllers from HA
+  // Helper: get controller capacity
+  const getCapacity = (ctrl) => {
+    const p = PROFILES.find(x => x.id === ctrl.profile);
+    if (!p) return { out: 32, in: 24 };
+    return { out: outputs({ profile: ctrl.profile }).length, in: inputs({ profile: ctrl.profile }).length };
+  };
+  
+  // Helper: count used outputs/inputs on a controller
+  const countUsed = (ctrlId) => {
+    const usedOut = proposal.circuits.filter(c => c.ctrl === ctrlId).reduce((n, c) => n + (c.type === 'cover' ? 2 : 1), 0);
+    const usedIn = proposal.inputs.filter(i => i.ctrl === ctrlId && i.kind !== 'unused').length;
+    return { out: usedOut, in: usedIn };
+  };
+  
+  // Helper: find next free output on any controller (distributes load)
+  const findFreeOutput = (preferCtrl, needsCover = false) => {
+    const tryOrder = preferCtrl 
+      ? [preferCtrl, ...proposal.controllers.filter(c => c.id !== preferCtrl.id)]
+      : proposal.controllers;
+    
+    for (const ctrl of tryOrder) {
+      const cap = getCapacity(ctrl);
+      const used = countUsed(ctrl.id);
+      const outs = outputs({ profile: ctrl.profile });
+      
+      if (needsCover && used.out + 2 <= cap.out) {
+        for (let i = 0; i < outs.length - 1; i += 2) {
+          const o1 = outs[i].id, o2 = outs[i + 1].id;
+          const inUse = proposal.circuits.some(c => c.ctrl === ctrl.id && (c.out === o1 || c.out === o2 || c.out2 === o1 || c.out2 === o2));
+          if (!inUse) return { ctrl, out: o1, out2: o2 };
+        }
+      } else if (!needsCover && used.out + 1 <= cap.out) {
+        for (const o of outs) {
+          const inUse = proposal.circuits.some(c => c.ctrl === ctrl.id && (c.out === o.id || c.out2 === o.id));
+          if (!inUse) return { ctrl, out: o.id };
+        }
+      }
+    }
+    return null;
+  };
+  
+  // Helper: find next free input on any controller
+  const findFreeInput = (preferCtrl) => {
+    const tryOrder = preferCtrl 
+      ? [preferCtrl, ...proposal.controllers.filter(c => c.id !== preferCtrl.id)]
+      : proposal.controllers;
+    
+    for (const ctrl of tryOrder) {
+      const cap = getCapacity(ctrl);
+      const used = countUsed(ctrl.id);
+      if (used.in + 1 <= cap.in) {
+        const ins = inputs({ profile: ctrl.profile });
+        for (const i of ins) {
+          const inUse = proposal.inputs.some(inp => inp.ctrl === ctrl.id && inp.ch === i.id);
+          if (!inUse) return { ctrl, ch: i.id };
+        }
+      }
+    }
+    return null;
+  };
+  
+  // Step 1: Import controllers from HA discovery
   for (const d of (found || [])) {
     const g = profileFromDevice(d);
     if (!g?.profile) continue;
@@ -89,89 +152,117 @@ function generateAutoProposal(found, haAreas) {
       pairs: g.pairs || {},
       address: d.host || '',
       haEntry: d.entry_id,
+      web: true,
     });
   }
   
-  // If no controllers found, add a default one
+  // Step 2: Import from existing project (preserve existing config)
+  if (existingProject?.controllers?.length) {
+    for (const ctrl of existingProject.controllers) {
+      const exists = proposal.controllers.some(c => c.haEntry === ctrl.haEntry || c.node === ctrl.node);
+      if (!exists) {
+        proposal.controllers.push({ ...ctrl, id: `ctrl_${proposal.controllers.length + 1}` });
+      }
+    }
+    for (const c of existingProject.circuits || []) {
+      const ctrlMatch = proposal.controllers.find(x => x.node === existingProject.controllers.find(y => y.id === c.ctrl)?.node);
+      if (ctrlMatch) proposal.circuits.push({ ...c, id: `${ctrlMatch.id}_${c.out}`, ctrl: ctrlMatch.id });
+    }
+    for (const i of existingProject.inputs || []) {
+      const ctrlMatch = proposal.controllers.find(x => x.node === existingProject.controllers.find(y => y.id === i.ctrl)?.node);
+      if (ctrlMatch) proposal.inputs.push({ ...i, ctrl: ctrlMatch.id });
+    }
+  }
+  
+  // Step 3: Import from parsed ESPHome YAML
+  if (importedYaml?.outputs?.length || importedYaml?.inputs?.length) {
+    let ctrl = proposal.controllers.find(c => c.node === importedYaml.node);
+    if (!ctrl && importedYaml.node) {
+      ctrl = { id: `ctrl_${proposal.controllers.length + 1}`, name: importedYaml.node, node: importedYaml.node, profile: importedYaml.profile || 'boneio-gen1-v07', pairs: {}, address: '', web: true };
+      proposal.controllers.push(ctrl);
+    }
+    if (ctrl) {
+      for (const out of importedYaml.outputs || []) {
+        if (!proposal.circuits.some(c => c.ctrl === ctrl.id && c.out === out.id)) {
+          proposal.circuits.push({ id: `${ctrl.id}_${out.id}`, ctrl: ctrl.id, out: out.id, type: out.type || 'light', name: out.name, area: out.area || '', labels: out.type === 'cover' ? ['rolety'] : ['oświetlenie'] });
+        }
+      }
+      for (const inp of importedYaml.inputs || []) {
+        if (!proposal.inputs.some(i => i.ctrl === ctrl.id && i.ch === inp.id)) {
+          proposal.inputs.push({ ctrl: ctrl.id, ch: inp.id, kind: 'button', name: inp.name, area: inp.area || '', mode: 'local', toHA: true, single: '', double: '', hold: '' });
+        }
+      }
+    }
+  }
+  
+  // Step 4: If no controllers found, add a default one
   if (!proposal.controllers.length) {
-    proposal.controllers.push({
-      id: 'ctrl_1',
-      name: 'Rozdzielnica R1',
-      node: 'boneio-r1',
-      profile: 'boneio-gen1-v07',
-      pairs: {},
-    });
+    proposal.controllers.push({ id: 'ctrl_1', name: 'Rozdzielnica R1', node: 'boneio-r1', profile: 'boneio-gen1-v07', pairs: {}, web: true, address: '' });
   }
   
-  // Import areas from HA
-  const defaultFloor = { id: 'parter', name: 'Parter', level: 0 };
-  proposal.floors.push(defaultFloor);
+  // Step 5: Import floors and areas from HA
+  const floorMap = new Map();
+  for (const a of (haAreas || [])) {
+    const floorId = a.floor_id ? slug(a.floor_id) : 'parter';
+    if (!floorMap.has(floorId)) floorMap.set(floorId, { id: floorId, name: a.floor_id || 'Parter', level: floorMap.size });
+  }
+  if (!floorMap.size) floorMap.set('parter', { id: 'parter', name: 'Parter', level: 0 });
+  proposal.floors = [...floorMap.values()];
+  
+  const existingAreas = new Set((proposal.circuits.map(c => c.area).concat(proposal.inputs.map(i => i.area))).filter(Boolean));
   
   for (const a of (haAreas || [])) {
-    proposal.areas.push({
-      id: slug(a.name || `area_${proposal.areas.length + 1}`),
-      name: a.name,
-      floor: defaultFloor.id,
-    });
-  }
-  
-  // If no areas from HA, add defaults
-  if (!proposal.areas.length) {
-    const defaultRooms = ['Salon', 'Kuchnia', 'Sypialnia', 'Łazienka', 'Hol'];
-    for (const name of defaultRooms) {
-      proposal.areas.push({
-        id: slug(name),
-        name,
-        floor: defaultFloor.id,
-      });
+    const areaId = slug(a.name || `area_${proposal.areas.length + 1}`);
+    if (!proposal.areas.some(x => x.id === areaId)) {
+      const floorId = a.floor_id ? slug(a.floor_id) : 'parter';
+      proposal.areas.push({ id: areaId, name: a.name, floor: floorId });
     }
   }
   
-  // Generate circuits and inputs for each area
-  const ctrl = proposal.controllers[0];
-  let outNum = 1;
-  let inNum = 1;
+  for (const areaId of existingAreas) {
+    if (!proposal.areas.some(a => a.id === areaId)) {
+      const existing = existingProject?.areas?.find(a => a.id === areaId);
+      proposal.areas.push(existing || { id: areaId, name: areaId, floor: 'parter' });
+    }
+  }
   
+  // Step 6: Generate STANDARD circuits only for empty areas (1 light, 1 button) - conservative
   for (const area of proposal.areas) {
-    // 2 lights per room
-    for (let i = 0; i < 2; i++) {
-      proposal.circuits.push({
-        id: `c_${outNum}`,
-        name: i === 0 ? 'Sufit' : 'Kinkiet',
-        type: 'light',
-        ctrl: ctrl.id,
-        out: `out_${String(outNum).padStart(2, '0')}`,
-        area: area.id,
-        labels: ['oświetlenie'],
-      });
-      outNum++;
-    }
+    const areaCircuits = proposal.circuits.filter(c => c.area === area.id);
+    const areaInputs = proposal.inputs.filter(i => i.area === area.id && i.kind !== 'unused');
     
-    // 2 buttons per room
-    for (let i = 0; i < 2; i++) {
-      const inp = {
-        id: `i_${inNum}`,
-        ch: `in_${String(inNum).padStart(2, '0')}`,
-        ctrl: ctrl.id,
-        name: i === 0 ? 'Przy drzwiach' : 'Przy łóżku',
-        kind: 'button',
-        area: area.id,
-        mode: 'local',
-      };
-      proposal.inputs.push(inp);
-      
-      // Add rule for button -> light
-      const targetLight = proposal.circuits.find(c => c.area === area.id && c.type === 'light');
-      if (targetLight) {
-        proposal.ruleIR.push({
-          id: `rule_${proposal.ruleIR.length + 1}`,
-          input: inp.id,
-          trigger: 'click',
-          action: 'toggle',
-          target: targetLight.id,
-        });
+    if (areaCircuits.length === 0) {
+      const slot = findFreeOutput(null, false);
+      if (slot) {
+        const circuitId = `${slot.ctrl.id}_${slot.out}`;
+        proposal.circuits.push({ id: circuitId, ctrl: slot.ctrl.id, out: slot.out, type: 'light', name: 'Sufit', area: area.id, labels: ['oświetlenie'] });
+        
+        if (areaInputs.length === 0) {
+          const inSlot = findFreeInput(slot.ctrl);
+          if (inSlot) proposal.inputs.push({ ctrl: inSlot.ctrl.id, ch: inSlot.ch, kind: 'button', name: area.name, area: area.id, mode: 'local', toHA: true, single: `toggle:${circuitId}`, double: '', hold: `scope:light:area:${area.id}` });
+        }
       }
-      inNum++;
+    } else if (areaInputs.length === 0 && areaCircuits.some(c => c.type === 'light')) {
+      const firstLight = areaCircuits.find(c => c.type === 'light');
+      if (firstLight) {
+        const ctrl = proposal.controllers.find(c => c.id === firstLight.ctrl);
+        const inSlot = findFreeInput(ctrl);
+        if (inSlot) {
+          const secondLight = areaCircuits.filter(c => c.type === 'light')[1];
+          proposal.inputs.push({ ctrl: inSlot.ctrl.id, ch: inSlot.ch, kind: 'button', name: area.name, area: area.id, mode: 'local', toHA: true, single: `toggle:${firstLight.id}`, double: secondLight ? `toggle:${secondLight.id}` : '', hold: `scope:light:area:${area.id}` });
+        }
+      }
+    }
+  }
+  
+  // Step 7: Wire up any unassigned inputs to lights in the same area
+  for (const inp of proposal.inputs) {
+    if (inp.kind !== 'button' || inp.single) continue;
+    const areaLights = proposal.circuits.filter(c => c.area === inp.area && c.type === 'light');
+    if (areaLights.length > 0) {
+      inp.single = `toggle:${areaLights[0].id}`;
+      if (areaLights.length > 1) inp.double = `toggle:${areaLights[1].id}`;
+      inp.hold = `scope:light:area:${inp.area}`;
     }
   }
   
@@ -747,7 +838,10 @@ export function onClick(ctx, b) {
   switch (a) {
     // Auto-setup actions
     case 'auto-setup': {
-      D.autoProposal = generateAutoProposal(W.found, D.haAreas);
+      // Pass existing project to preserve existing config and distribute properly
+      const existingProject = ctx.P().circuits.length > 0 ? ctx.P() : null;
+      D.autoProposal = generateAutoProposal(W.found, D.haAreas, existingProject, D.yamlImport);
+      D.yamlImport = null; // Clear after use
       ctx.render();
       ctx.toast('Propozycja gotowa — sprawdź i zatwierdź');
       return true;
@@ -768,11 +862,35 @@ export function onClick(ctx, b) {
     }
     case 'proposal-edit': {
       if (!D.autoProposal) return ctx.toast('Brak propozycji'), true;
-      // Apply proposal and go to edit mode
-      ctx.setProject(D.autoProposal);
-      D.autoProposal = null;
-      ctx.toast('Projekt utworzony — możesz go teraz edytować');
-      location.hash = '#rozdzielnica';
+      // Show detailed preview with edit options before applying
+      const p = D.autoProposal;
+      const circuitsTable = p.circuits.map(c => {
+        const area = p.areas.find(a => a.id === c.area);
+        const ctrl = p.controllers.find(x => x.id === c.ctrl);
+        return `<tr><td>${ctx.h(ctrl?.name || '-')}</td><td>${ctx.h(c.out)}</td><td>${ctx.h(c.type)}</td><td>${ctx.h(c.name)}</td><td>${ctx.h(area?.name || '-')}</td></tr>`;
+      }).join('');
+      const inputsTable = p.inputs.filter(i => i.kind !== 'unused').map(i => {
+        const area = p.areas.find(a => a.id === i.area);
+        const ctrl = p.controllers.find(x => x.id === i.ctrl);
+        return `<tr><td>${ctx.h(ctrl?.name || '-')}</td><td>${ctx.h(i.ch)}</td><td>${ctx.h(i.name)}</td><td>${ctx.h(area?.name || '-')}</td><td>${ctx.h(i.single ? 'tak' : '-')}</td></tr>`;
+      }).join('');
+      
+      ctx.ask(`<h2>Podgląd propozycji</h2>
+        <p class="hint">Sprawdź szczegóły przed zastosowaniem. Po zatwierdzeniu możesz dalej edytować projekt w zakładkach.</p>
+        <details open><summary><b>Obwody (${p.circuits.length})</b></summary>
+        <table class="tbl" style="font-size:12px;margin:8px 0"><thead><tr><th>Sterownik</th><th>Wyjście</th><th>Typ</th><th>Nazwa</th><th>Pokój</th></tr></thead>
+        <tbody>${circuitsTable || '<tr><td colspan="5">Brak obwodów</td></tr>'}</tbody></table></details>
+        <details><summary><b>Przyciski (${p.inputs.filter(i => i.kind !== 'unused').length})</b></summary>
+        <table class="tbl" style="font-size:12px;margin:8px 0"><thead><tr><th>Sterownik</th><th>Wejście</th><th>Nazwa</th><th>Pokój</th><th>Przypisany</th></tr></thead>
+        <tbody>${inputsTable || '<tr><td colspan="5">Brak przycisków</td></tr>'}</tbody></table></details>
+        <p class="hint" style="margin-top:12px">Obecny projekt zostanie zastąpiony. Możesz to cofnąć przyciskiem „Cofnij".</p>`).then((ok) => {
+        if (ok && D.autoProposal) {
+          ctx.setProject(D.autoProposal);
+          D.autoProposal = null;
+          ctx.toast('Projekt utworzony — możesz go teraz edytować');
+          location.hash = '#rozdzielnica';
+        }
+      });
       return true;
     }
     case 'proposal-cancel': {

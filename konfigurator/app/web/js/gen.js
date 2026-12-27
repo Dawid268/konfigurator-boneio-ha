@@ -500,9 +500,16 @@ export function genHASync(P) {
     labels: [...new Set(P.circuits.flatMap((c) => c.labels || []))],
     controllers: P.controllers.map((c) => ({
       node: c.node, name: c.name, entry: c.haEntry || null, area: areaName(c.area), address: c.address || `${c.node}.local`,
+      id: c.id,
       children: [
-        ...P.circuits.filter((x) => x.ctrl === c.id).map((x) => ({ name: x.name, area: areaName(x.area), labels: x.labels || [] })),
-        ...P.inputs.filter((i) => i.ctrl === c.id && (i.kind === 'button' || i.kind === 'contact')).map((i) => ({ name: i.name, area: areaName(i.area), labels: [] })),
+        ...P.circuits.filter((x) => x.ctrl === c.id).map((x) => ({ 
+          name: x.name, area: areaName(x.area), labels: x.labels || [],
+          circuit_id: x.id, ha_device_id: x.ha_device_id || null,
+        })),
+        ...P.inputs.filter((i) => i.ctrl === c.id && (i.kind === 'button' || i.kind === 'contact')).map((i) => ({ 
+          name: i.name, area: areaName(i.area), labels: [],
+          input_id: `${i.ctrl}:${i.ch}`, ha_device_id: i.ha_device_id || null,
+        })),
       ],
     })),
     automations: genHAAutomations(P),

@@ -8,9 +8,9 @@ import * as W from './wdrozenie.js';
 import { icon, describe, linkMap, GESTURES, GESTURE_SHORT, openPicker, closePicker, pickerOpen } from './io.js';
 
 const KEY = 'konfigurator.project.v1';
-const VIEWS = ['start', 'sterowniki', 'obwody', 'przyciski', 'logika', 'pokoje', 'wdrozenie', 'eksport', 'ustawienia'];
+const VIEWS = ['start', 'przeglad', 'sterowniki', 'obwody', 'przyciski', 'logika', 'pokoje', 'wdrozenie', 'eksport', 'ustawienia'];
 const MODE_KEY = 'konfigurator.mode';
-const ui = { pick: null, focus: null, view: 'sterowniki', ctrl: null, sel: null, file: null, fCtrl: '', fArea: '', q: '', unused: false, rule: null };
+const ui = { pick: null, focus: null, view: 'sterowniki', ctrl: null, sel: null, file: null, fCtrl: '', fArea: '', q: '', unused: false, rule: null, haStatus: null };
 let P; let ws = null; let loadingWs = false; let blockProblems = []; const hist = [];
 const $ = (s) => document.querySelector(s);
 const h = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -112,13 +112,132 @@ function render() {
   const logic = ui.view === 'logika';
   $('#logic').hidden = !logic;
   const m = $('#main'); m.classList.toggle('tight', logic);
-  m.innerHTML = { start: () => W.vStart(ctx), sterowniki: vCabinet, obwody: vCircuits, przyciski: vInputs, logika: vLogicHead, pokoje: vRooms,
+  m.innerHTML = { start: () => W.vStart(ctx), przeglad: vOverview, sterowniki: vCabinet, obwody: vCircuits, przyciski: vInputs, logika: vLogicHead, pokoje: vRooms,
     wdrozenie: () => W.vDeploy(ctx), eksport: vExport, ustawienia: () => W.vSettings(ctx) }[ui.view]();
   if (logic) showLogic();
   if (ui.view === 'start') W.discover(ctx);
   if (ui.view === 'wdrozenie') W.onDeployShown(ctx);
+  if (ui.view === 'przeglad') fetchHaStatus();
   renderDrawer();
   if (ui.focus) { const f = document.querySelector(ui.focus); ui.focus = null; f?.focus(); f?.select?.(); }
+}
+
+// Overview view - shows home status by room and controller
+function vOverview() {
+  const floors = P.floors.map(f => {
+    const areas = P.areas.filter(a => a.floor === f.id);
+    const areaCards = areas.map(a => {
+      const circuits = P.circuits.filter(c => c.area === a.id);
+      const inputs = P.inputs.filter(i => i.area === a.id && i.kind !== 'unused');
+      const lights = circuits.filter(c => c.type === 'light');
+      const covers = circuits.filter(c => c.type === 'cover');
+      const switches = circuits.filter(c => c.type === 'switch');
+      
+      const lightCount = lights.length;
+      const coverCount = covers.length;
+      const switchCount = switches.length;
+      const buttonCount = inputs.filter(i => i.kind === 'button').length;
+      
+      // Show live status if available
+      const getLiveStatus = (circuit) => {
+        if (!ui.haStatus?.states) return null;
+        const entity = ui.haStatus.states.find(s => 
+          s.entity_id.includes(circuit.id.replace(/_/g, '_')) || 
+          s.attributes?.friendly_name?.toLowerCase() === circuit.name.toLowerCase()
+        );
+        return entity?.state;
+      };
+      
+      const circuitRows = circuits.map(c => {
+        const state = getLiveStatus(c);
+        const stateClass = state === 'on' ? 'on' : state === 'off' ? 'off' : '';
+        return `<div class="ov-circuit ${stateClass}" data-type="${c.type}">
+          ${icon(c.type)}<span>${h(c.name)}</span>
+          ${state ? `<span class="ov-state ${stateClass}">${state === 'on' ? '●' : '○'}</span>` : ''}
+        </div>`;
+      }).join('');
+      
+      return `<div class="ov-area card">
+        <h3>${h(a.name)}</h3>
+        <div class="ov-stats">
+          ${lightCount ? `<span class="ov-stat" title="Światła">${icon('light')} ${lightCount}</span>` : ''}
+          ${coverCount ? `<span class="ov-stat" title="Rolety">${icon('cover')} ${coverCount}</span>` : ''}
+          ${switchCount ? `<span class="ov-stat" title="Gniazda">${icon('switch')} ${switchCount}</span>` : ''}
+          ${buttonCount ? `<span class="ov-stat" title="Przyciski">${icon('button')} ${buttonCount}</span>` : ''}
+        </div>
+        <div class="ov-circuits">${circuitRows || '<span class="meta">Brak obwodów</span>'}</div>
+      </div>`;
+    }).join('');
+    
+    return areas.length ? `<section class="ov-floor">
+      <h2>${h(f.name)}</h2>
+      <div class="ov-areas">${areaCards}</div>
+    </section>` : '';
+  }).join('');
+  
+  // Controller status
+  const ctrlCards = P.controllers.map(c => {
+    const circuitCount = P.circuits.filter(x => x.ctrl === c.id).length;
+    const inputCount = P.inputs.filter(x => x.ctrl === c.id && x.kind !== 'unused').length;
+    const prof = profileOf(c);
+    const cap = { out: outputs(c).length, in: inputs(c).length };
+    const online = ui.haStatus?.controllers?.[c.node];
+    
+    return `<div class="ov-ctrl card">
+      <div class="ov-ctrl-head">
+        <span class="ov-ctrl-status ${online === true ? 'online' : online === false ? 'offline' : ''}"></span>
+        <b>${h(c.name)}</b>
+      </div>
+      <div class="meta">${h(prof.short)} · ${h(c.node)}</div>
+      <div class="ov-ctrl-stats">
+        <span>${circuitCount}/${cap.out} wyjść</span>
+        <span>${inputCount}/${cap.in} wejść</span>
+      </div>
+      ${c.address ? `<div class="meta"><a href="http://${h(c.address || c.node + '.local')}" target="_blank">Panel WWW</a></div>` : ''}
+    </div>`;
+  }).join('');
+  
+  const hasHa = server.on && server.ha;
+  const statusHint = hasHa 
+    ? (ui.haStatus ? `<span class="tag local">Home Assistant połączony</span>` : '<span class="meta">Ładowanie statusu...</span>')
+    : '<span class="meta">Home Assistant niedostępny — status offline</span>';
+  
+  return `<h1>Przegląd domu</h1>
+    <p class="lede">Podgląd konfiguracji z podziałem na pomieszczenia i sterowniki. ${statusHint}</p>
+    ${hasHa ? `<div class="row" style="margin-bottom:16px"><button class="btn small" data-act="refresh-status">🔄 Odśwież status</button></div>` : ''}
+    <div class="ov-grid">
+      <div class="ov-main">${floors || '<p class="hint">Brak pięter i pokoi. Opisz dom w zakładce Start.</p>'}</div>
+      <aside class="ov-side">
+        <h2>Sterowniki</h2>
+        ${ctrlCards || '<p class="hint">Brak sterowników</p>'}
+        <div class="ov-summary card" style="margin-top:16px">
+          <h3>Podsumowanie</h3>
+          <div class="ov-stats">
+            <div>${P.circuits.length} obwodów</div>
+            <div>${P.inputs.filter(i => i.kind !== 'unused').length} wejść</div>
+            <div>${P.areas.length} pokoi</div>
+            <div>${P.controllers.length} sterowników</div>
+          </div>
+        </div>
+      </aside>
+    </div>`;
+}
+
+async function fetchHaStatus() {
+  if (!server.on || !server.ha) return;
+  try {
+    const states = await api.get('api/ha/states');
+    const controllers = {};
+    for (const c of P.controllers) {
+      const prefix = c.node.replace(/-/g, '_');
+      const hasEntity = states.some(s => s.entity_id.includes(prefix));
+      controllers[c.node] = hasEntity;
+    }
+    ui.haStatus = { states, controllers };
+    render();
+  } catch (e) {
+    ui.haStatus = null;
+  }
 }
 
 function vCabinet() {
@@ -602,6 +721,7 @@ function onClick(e) {
     case 'copy-file': { const f = FILES().find((x) => x.id === ui.file); return copy(f.get(), f.name); }
     case 'copy-json': return copy(JSON.stringify(P, null, 1), 'projekt (JSON)');
     case 'undo': return undo();
+    case 'refresh-status': ui.haStatus = null; render(); return fetchHaStatus();
     case 'rule': { ui.rule = b.dataset.id; const blk = ws?.getBlockById(b.dataset.block); if (blk) { blk.select(); ws.centerOnBlock(blk.id); } return renderRules(); }
     case 'dlg-import': return dialog(`<h2>Wczytaj projekt</h2><label class="f"><span>Plik projektu (.json)</span><input type="file" name="jf" accept=".json,application/json"></label><p class="hint">albo wklej tekst skopiowany przyciskiem „Kopiuj projekt”:</p><textarea name="j" required></textarea>`, (fd) => {
       try { const np = JSON.parse(fd.get('j')); if (!Array.isArray(np.controllers)) throw new Error(); mutate(() => { P = np; normalise(); }); if (ws) loadWorkspace(); toast('Wczytano projekt'); } catch { return 'To nie jest prawidłowy projekt'; }

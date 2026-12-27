@@ -185,6 +185,8 @@ def strip_secrets(project: dict) -> dict:
     
     Returns a minimal copy with only the data AI needs to understand the project.
     Removes: keys, haEntry, extraYaml, ha_device_id, address, and other sensitive/unnecessary fields.
+    
+    IMPORTANT: Preserves button actions (single/double/hold) since AI may modify them.
     """
     if not project:
         return project
@@ -198,10 +200,11 @@ def strip_secrets(project: dict) -> dict:
         "settings": {
             "timing": project.get("settings", {}).get("timing"),
             "esphomeMin": project.get("settings", {}).get("esphomeMin"),
+            "timezone": project.get("settings", {}).get("timezone"),
         },
     }
     
-    # Strip controllers to essential fields only
+    # Strip controllers to essential fields only (no secrets: haEntry, extraYaml, address)
     if "controllers" in project:
         safe["controllers"] = [
             {
@@ -211,11 +214,12 @@ def strip_secrets(project: dict) -> dict:
                 "profile": ctrl.get("profile"),
                 "area": ctrl.get("area"),
                 "pairs": ctrl.get("pairs"),
+                "web": ctrl.get("web"),
             }
             for ctrl in project["controllers"]
         ]
     
-    # Strip circuits to essential fields
+    # Strip circuits to essential fields (no secrets: ha_device_id)
     if "circuits" in project:
         safe["circuits"] = [
             {
@@ -227,13 +231,16 @@ def strip_secrets(project: dict) -> dict:
                 "out2": c.get("out2"),
                 "area": c.get("area"),
                 "labels": c.get("labels"),
+                "fuse": c.get("fuse"),
                 "open_s": c.get("open_s"),
                 "close_s": c.get("close_s"),
+                "deviceClass": c.get("deviceClass"),
+                "restore": c.get("restore"),
             }
             for c in project["circuits"]
         ]
     
-    # Strip inputs to essential fields
+    # Strip inputs - INCLUDE button actions (single/double/hold) but NOT ha_device_id
     if "inputs" in project:
         safe["inputs"] = [
             {
@@ -244,6 +251,11 @@ def strip_secrets(project: dict) -> dict:
                 "kind": inp.get("kind"),
                 "area": inp.get("area"),
                 "mode": inp.get("mode"),
+                "toHA": inp.get("toHA"),
+                "single": inp.get("single"),
+                "double": inp.get("double"),
+                "hold": inp.get("hold"),
+                "deviceClass": inp.get("deviceClass"),
             }
             for inp in project["inputs"]
         ]
@@ -256,10 +268,14 @@ def strip_secrets(project: dict) -> dict:
 
 
 def restore_secrets(new_project: dict, old_project: dict | None) -> dict:
-    """Restore secrets from old project to new project.
+    """Restore secrets and sensitive fields from old project to new project.
     
-    - Preserves 'keys' dict from old project
-    - Preserves haEntry for controllers that match by id
+    Restores:
+    - 'keys' dict (API keys)
+    - haEntry, extraYaml, address for matching controllers
+    - ha_device_id for matching circuits and inputs
+    
+    This ensures AI edits don't lose data that was stripped before sending.
     """
     if not old_project:
         return new_project
@@ -268,7 +284,7 @@ def restore_secrets(new_project: dict, old_project: dict | None) -> dict:
     if "keys" in old_project:
         new_project["keys"] = old_project["keys"]
     
-    # Restore haEntry for matching controllers (by id first, then by node)
+    # Restore controller secrets (haEntry, extraYaml, address)
     if "controllers" in new_project and "controllers" in old_project:
         old_by_id = {c.get("id"): c for c in old_project.get("controllers", []) if c.get("id")}
         old_by_node = {c.get("node"): c for c in old_project.get("controllers", []) if c.get("node")}
@@ -277,8 +293,31 @@ def restore_secrets(new_project: dict, old_project: dict | None) -> dict:
             old_ctrl = old_by_id.get(ctrl.get("id"))
             if not old_ctrl and ctrl.get("node"):
                 old_ctrl = old_by_node.get(ctrl["node"])
-            if old_ctrl and "haEntry" in old_ctrl:
-                ctrl["haEntry"] = old_ctrl["haEntry"]
+            if old_ctrl:
+                # Restore sensitive/stripped fields
+                if "haEntry" in old_ctrl:
+                    ctrl["haEntry"] = old_ctrl["haEntry"]
+                if "extraYaml" in old_ctrl:
+                    ctrl["extraYaml"] = old_ctrl["extraYaml"]
+                if "address" in old_ctrl:
+                    ctrl["address"] = old_ctrl["address"]
+    
+    # Restore circuit ha_device_id
+    if "circuits" in new_project and "circuits" in old_project:
+        old_by_id = {c.get("id"): c for c in old_project.get("circuits", []) if c.get("id")}
+        for circuit in new_project["circuits"]:
+            old_circuit = old_by_id.get(circuit.get("id"))
+            if old_circuit and "ha_device_id" in old_circuit:
+                circuit["ha_device_id"] = old_circuit["ha_device_id"]
+    
+    # Restore input ha_device_id
+    if "inputs" in new_project and "inputs" in old_project:
+        old_by_key = {f"{i.get('ctrl')}:{i.get('ch')}": i for i in old_project.get("inputs", [])}
+        for inp in new_project["inputs"]:
+            key = f"{inp.get('ctrl')}:{inp.get('ch')}"
+            old_inp = old_by_key.get(key)
+            if old_inp and "ha_device_id" in old_inp:
+                inp["ha_device_id"] = old_inp["ha_device_id"]
     
     return new_project
 

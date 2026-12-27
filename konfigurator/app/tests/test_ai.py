@@ -3,8 +3,11 @@ import json
 import pytest
 from ..ai import strip_secrets, restore_secrets, _normalize_project, get_ai_config
 
-# Fields that should NEVER be sent to AI
+# Fields that should NEVER be sent to AI (security-sensitive)
 FORBIDDEN_FIELDS = ['keys', 'haEntry', 'extraYaml', 'ha_device_id', 'address']
+
+# Fields that MUST be preserved through strip+restore cycle
+PRESERVED_FIELDS = ['single', 'double', 'hold', 'toHA', 'fuse', 'deviceClass', 'restore']
 
 
 class TestSecretStripping:
@@ -88,6 +91,32 @@ class TestSecretStripping:
         project = {"name": "Test", "keys": {"key": "value"}}
         safe = strip_secrets(project)
         assert "keys" not in safe
+    
+    def test_strip_preserves_button_actions(self):
+        """Button actions (single/double/hold) should be preserved for AI editing."""
+        project = {
+            "name": "Test",
+            "inputs": [
+                {
+                    "ctrl": "ctrl1",
+                    "ch": "in_01",
+                    "kind": "button",
+                    "name": "Living Room",
+                    "single": "toggle:c1",
+                    "double": "toggle:c2",
+                    "hold": "scope:light:area:living",
+                    "toHA": True,
+                    "ha_device_id": "secret-device-id",  # This should be stripped
+                }
+            ]
+        }
+        safe = strip_secrets(project)
+        inp = safe["inputs"][0]
+        assert inp["single"] == "toggle:c1"
+        assert inp["double"] == "toggle:c2"
+        assert inp["hold"] == "scope:light:area:living"
+        assert inp["toHA"] is True
+        assert "ha_device_id" not in inp  # Security field still stripped
     
     def test_strip_removes_extra_yaml(self):
         """extraYaml may contain secrets and should be stripped."""
@@ -193,6 +222,48 @@ class TestSecretRestoration:
         
         assert len(restored["controllers"]) == 1
         assert restored["controllers"][0]["haEntry"] == "entry1"
+    
+    def test_restore_extraYaml_and_address(self):
+        """extraYaml and address should be restored from original project."""
+        original = {
+            "controllers": [
+                {
+                    "id": "ctrl1",
+                    "name": "Main",
+                    "node": "boneio-r1",
+                    "extraYaml": "sensor:\n  - platform: custom",
+                    "address": "192.168.1.50",
+                    "haEntry": "entry-id"
+                }
+            ]
+        }
+        ai_result = {
+            "controllers": [
+                {"id": "ctrl1", "name": "Main Renamed", "node": "boneio-r1"}
+            ]
+        }
+        
+        restored = restore_secrets(ai_result, original)
+        
+        assert restored["controllers"][0]["extraYaml"] == "sensor:\n  - platform: custom"
+        assert restored["controllers"][0]["address"] == "192.168.1.50"
+        assert restored["controllers"][0]["haEntry"] == "entry-id"
+    
+    def test_restore_ha_device_id_for_circuits_and_inputs(self):
+        """ha_device_id should be restored for matching circuits and inputs."""
+        original = {
+            "circuits": [{"id": "c1", "name": "Light", "ha_device_id": "device-123"}],
+            "inputs": [{"ctrl": "ctrl1", "ch": "in_01", "ha_device_id": "input-456"}]
+        }
+        ai_result = {
+            "circuits": [{"id": "c1", "name": "Light Renamed"}],
+            "inputs": [{"ctrl": "ctrl1", "ch": "in_01", "name": "Button"}]
+        }
+        
+        restored = restore_secrets(ai_result, original)
+        
+        assert restored["circuits"][0]["ha_device_id"] == "device-123"
+        assert restored["inputs"][0]["ha_device_id"] == "input-456"
     
     def test_restore_handles_no_original(self):
         """If no original project, return AI result unchanged."""

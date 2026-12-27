@@ -658,7 +658,7 @@ def create_app(s: Settings, ingress_only: bool = False) -> web.Application:
                 else:
                     clean_log.append(line)
             
-            # Save mappings to project
+            # Save mappings to project (persist ha_device_id for stable matching)
             if mappings_to_save and project_file.exists():
                 project = json.loads(project_file.read_text(encoding="utf-8"))
                 changed = False
@@ -666,15 +666,21 @@ def create_app(s: Settings, ingress_only: bool = False) -> web.Application:
                     if mapping.get("circuit_id"):
                         for c in project.get("circuits", []):
                             if c.get("id") == mapping["circuit_id"]:
-                                c["ha_device_id"] = mapping["ha_device_id"]
-                                changed = True
+                                if c.get("ha_device_id") != mapping["ha_device_id"]:
+                                    c["ha_device_id"] = mapping["ha_device_id"]
+                                    changed = True
                     if mapping.get("input_id"):
-                        for inp in project.get("inputs", []):
-                            if inp.get("id") == mapping["input_id"]:
-                                inp["ha_device_id"] = mapping["ha_device_id"]
-                                changed = True
+                        # input_id is "ctrl:ch" format
+                        ctrl_id, ch = mapping["input_id"].split(":", 1) if ":" in mapping.get("input_id", "") else (None, None)
+                        if ctrl_id and ch:
+                            for inp in project.get("inputs", []):
+                                if inp.get("ctrl") == ctrl_id and inp.get("ch") == ch:
+                                    if inp.get("ha_device_id") != mapping["ha_device_id"]:
+                                        inp["ha_device_id"] = mapping["ha_device_id"]
+                                        changed = True
                 if changed:
                     project_file.write_text(json.dumps(project, ensure_ascii=False, indent=1), encoding="utf-8")
+                    _LOG.info("Persisted %d device mappings to project", len(mappings_to_save))
             
             return web.json_response({"log": clean_log})
         except HAError as e:
@@ -708,6 +714,25 @@ def create_app(s: Settings, ingress_only: bool = False) -> web.Application:
                         })
                 
                 return web.json_response({"entities": entities})
+        except HAError as e:
+            raise web.HTTPBadGateway(text=str(e)) from e
+
+    @routes.get("/api/ha/states")
+    async def ha_states(request: web.Request) -> web.Response:
+        """Get all Home Assistant states for overview."""
+        need_ha()
+        try:
+            async with aiohttp.ClientSession() as session:
+                states = await ha.rest(session, "GET", "states")
+                # Return simplified state objects
+                return web.json_response([{
+                    "entity_id": s.get("entity_id"),
+                    "state": s.get("state"),
+                    "attributes": {
+                        "friendly_name": s.get("attributes", {}).get("friendly_name"),
+                        "device_class": s.get("attributes", {}).get("device_class"),
+                    }
+                } for s in states if s.get("entity_id")])
         except HAError as e:
             raise web.HTTPBadGateway(text=str(e)) from e
 
