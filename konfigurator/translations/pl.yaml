@@ -1,1 +1,15 @@
-configuration: {}
+configuration:
+  ai_provider:
+    name: Dostawca AI (opcjonalnie)
+    description: >-
+      Opcjonalny asystent AI jest wyłączony, dopóki nie ustawisz dostawcy
+      i klucza. Dozwolone wartości: meta, openai albo anthropic. Puste
+      pole wyłącza AI — konfigurator działa bez niego w pełni.
+  ai_api_key:
+    name: Klucz API AI (opcjonalnie)
+    description: >-
+      Klucz API wybranego dostawcy AI. Nigdy nie jest zapisywany w projekcie.
+      Zamiast tej opcji możesz też ustawić zmienną środowiskową: KS_AI_KEY
+      (dowolny dostawca) albo MODEL_API_KEY (meta), OPENAI_API_KEY (openai),
+      ANTHROPIC_API_KEY (anthropic). Zmienne środowiskowe mają pierwszeństwo
+      przed tą opcją.

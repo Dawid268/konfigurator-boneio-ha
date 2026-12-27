@@ -744,22 +744,42 @@ export function vStart(ctx) {
 }
 
 
-export async function discover(ctx) {
-  if (!server.on) return;
-  if (W.found === null) {
-    try { W.found = await api.get('api/ha/devices'); } catch { W.found = []; }
-  }
-  if (D.haAreas === null && server.ha) {
-    try { D.haAreas = await api.get('api/ha/areas'); } catch { D.haAreas = []; }
-  }
-  if (D.haFloors === null && server.ha) {
-    try { D.haFloors = await api.get('api/ha/floors'); } catch { D.haFloors = []; }
-  }
-  if (D.esphomeFiles === null) await scanEsphomeFiles(ctx);
-  if (D.aiStatus === undefined) {
-    try { D.aiStatus = await api.get('api/ai/status'); } catch { D.aiStatus = null; }
-  }
-  if (ctx.view() === 'start') ctx.render();
+// render() calls discover() on every Start render, and discover() used to
+// end with an unconditional render() — once the caches above were filled that
+// recursed render→discover→render synchronously until the stack overflowed,
+// rebuilding the Start DOM thousands of times per interaction (every click or
+// checkbox on Start took seconds). Guard re-entry with one in-flight run and
+// render only when this run actually fetched something new.
+let discoverRunning = null;
+export function discover(ctx) {
+  if (!server.on) return Promise.resolve();
+  if (discoverRunning) return discoverRunning;
+  discoverRunning = (async () => {
+    let changed = false;
+    try {
+      if (W.found === null) {
+        try { W.found = await api.get('api/ha/devices'); } catch { W.found = []; }
+        changed = true;
+      }
+      if (D.haAreas === null && server.ha) {
+        try { D.haAreas = await api.get('api/ha/areas'); } catch { D.haAreas = []; }
+        changed = true;
+      }
+      if (D.haFloors === null && server.ha) {
+        try { D.haFloors = await api.get('api/ha/floors'); } catch { D.haFloors = []; }
+        changed = true;
+      }
+      if (D.esphomeFiles === null) { await scanEsphomeFiles(ctx); changed = true; }
+      if (D.aiStatus === undefined) {
+        try { D.aiStatus = await api.get('api/ai/status'); } catch { D.aiStatus = null; }
+        changed = true;
+      }
+      if (changed && ctx.view() === 'start') ctx.render();
+    } finally {
+      discoverRunning = null;
+    }
+  })();
+  return discoverRunning;
 }
 
 function useDevice(d) {

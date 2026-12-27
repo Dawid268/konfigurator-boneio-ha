@@ -299,6 +299,7 @@ def _entity_info(entry: dict, states_by_id: dict[str, dict]) -> dict:
     entity_id = entry.get("entity_id") or ""
     st = states_by_id.get(entity_id)
     state = st.get("state") if st else None
+    attributes = st.get("attributes") if st and isinstance(st.get("attributes"), dict) else {}
     return {
         "entity_id": entity_id,
         "domain": entity_id.split(".", 1)[0] if "." in entity_id else "",
@@ -307,6 +308,9 @@ def _entity_info(entry: dict, states_by_id: dict[str, dict]) -> dict:
         "disabled": bool(entry.get("disabled_by")),
         "disabled_by": entry.get("disabled_by"),
         "state": state,
+        # Real press kind of an HA event entity (single/double/hold/...); the
+        # overview shows it in Polish instead of a raw timestamp.
+        "event_type": attributes.get("event_type"),
         "available": bool(st) and state != "unavailable",
     }
 
@@ -600,6 +604,7 @@ class HA:
                     "ha_device_id": dev["id"] if dev else None,
                     "entity_id": picked["entity_id"] if picked else None,
                     "state": picked["state"] if picked else None,
+                    "event_type": picked.get("event_type") if picked else None,
                     "available": bool(picked and picked["available"]),
                     "entities": infos,
                 })

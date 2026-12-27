@@ -93,6 +93,9 @@ function setMode(adv) {
   document.body.classList.toggle('simple', !adv);
   try { localStorage.setItem(MODE_KEY, adv ? 'adv' : 'simple'); } catch { /* ignore */ }
   const b = $('#mode'); if (b) { b.setAttribute('aria-pressed', String(adv)); b.textContent = adv ? 'Tryb: zaawansowany' : 'Tryb: prosty'; }
+  // Same toggle in the Projekt menu — the only place it fits on a phone,
+  // where the header hides #mode to stay compact.
+  const m = $('.pm-mode'); if (m) { m.setAttribute('aria-pressed', String(adv)); m.textContent = adv ? 'Tryb zaawansowany — przełącz na prosty' : 'Tryb prosty — przełącz na zaawansowany'; }
   if (!adv && ['obwody', 'eksport'].includes(ui.view)) location.hash = '#sterowniki';
 }
 function toast(msg) {

@@ -19,7 +19,10 @@ Narzędzie samo decyduje, gdzie uruchomić regułę. Jeśli wszystko, czego doty
 | Profil ogólny „dowolne ESP32" (własne piny GPIO, Wi-Fi) | `konfigurator/app/web/js/gen.js` | działa |
 | Generator ESPHome | `konfigurator/app/web/js/gen.js` | pliki dla wszystkich 5 profili przechodzą `esphome config` (ESPHome 2026.11.2), także pliki wyeksportowane z GUI po edycji; kompilacji ani testu na sprzęcie nie było |
 | Reguły z klocków (Blockly 13.5) → reguły → YAML / automatyzacje HA | `konfigurator/app/web/js/blocks.js` | działa |
-| GUI: rozdzielnica, obwody, przyciski, logika, pokoje, eksport | `konfigurator/app/web/` | w przeglądarce (localStorage) albo w dodatku HA (zapis na serwerze) |
+| Automatyczna konfiguracja bez AI: kreator + HA + import plików ESPHome → propozycja z podglądem różnic | `konfigurator/app/web/js/auto.js`, `js/wdrozenie.js` | działa; nic nie jest stosowane bez zatwierdzenia w podglądzie |
+| Import istniejących plików ESPHome (skan katalogu `esphome/` albo wklejony YAML, także akcje między sterownikami i oryginalne identyfikatory) | `konfigurator/app/esphome_yaml.py` (serwer), `js/auto.js` (klient) | działa |
+| GUI: rozdzielnica, obwody, przyciski, logika, pokoje, eksport, przegląd domu, test wejść/wyjść | `konfigurator/app/web/` | w przeglądarce (localStorage) albo w dodatku HA (zapis na serwerze) |
+| Opcjonalny asystent AI (meta/openai/anthropic): propozycja łączona z projektem, walidowana, bez sekretów | `konfigurator/app/ai.py` | działa tylko po ustawieniu dostawcy i klucza (opcje dodatku albo zmienne środowiskowe) |
 
 ### Jak generator rozwiązuje znane bolączki
 
@@ -30,7 +33,7 @@ Narzędzie samo decyduje, gdzie uruchomić regułę. Jeśli wszystko, czego doty
 - **Reguły między sterownikami nie zgadują `entity_id`.** Sterownik wysyła zdarzenie `esphome.ks_button` (HA przyjmuje je bez dodatkowych uprawnień). Automatyzacja HA wywołuje akcję API sterownika docelowego, np. `esphome.boneio_r2_ks_r2_o07_toggle`. Nazwy są deterministyczne.
 - **Klucz API** jest losowany raz i trwale zapisywany w projekcie. OTA używa tego samego klucza (`encryption: {}`), bez osobnego hasła.
 
-## Dodatek do Home Assistant (zrobione w 0.1)
+## Dodatek do Home Assistant (wersja 0.2.0)
 
 ```
 Home Assistant
@@ -42,28 +45,49 @@ Home Assistant
 │   │                             dopisanie kluczy do secrets.yaml, ochrona plików pisanych ręcznie)
 │   │   • /api/esphome/validate|install/<węzeł>   `esphome config` / `esphome run --no-logs --device <adres>`
 │   │   • /api/jobs/<id>          dziennik zadań (odpytywany z GUI)
-│   │   • /api/backups/*          kopie zapasowe projektu i plików ESPHome
+│   │   • /api/backups/*          kopie zapasowe projektu i plików ESPHome, przywracanie
+│   │                             (też łączone: pliki ESPHome + powiązany projekt)
+│   │   • /api/ha/bindings        dokładne powiązania obwodów/wejść z encjami HA i ich
+│   │                             stany (dla encji `event` także rzeczywisty `event_type`
+│   │                             z atrybutów stanu HA — przegląd domu pokazuje rodzaj
+│   │                             naciśnięcia także przy prawdziwym HA)
+│   │   • /api/esphome/test/…     test wyjścia przez dokładną encję; nasłuch wejść
+│   │                             (listen/start|poll) rozpoznaje fizyczny przycisk po encji
+│   │   • /api/esphome/files|parse  skan katalogu ESPHome i parsowanie YAML do importu
+│   │   • /api/ha/automation-backups  kopie automatyzacji `ks_` sprzed synchronizacji
 │   └─ ha.py — Home Assistant:
 │       • odczyt sterowników ESPHome z .storage (wykrywanie płyt boneIO po modelu, zachowanie istniejącego klucza API)
 │       • WebSocket: piętra, pokoje, etykiety, pokój i etykiety urządzeń podrzędnych (idempotentnie)
-│       • REST: automatyzacje `ks_*` (stare z tym prefiksem są usuwane, Twoich nie rusza)
+│       • REST: automatyzacje `ks_*` — automatyzacje `ks_` spoza projektu są przed
+│         synchronizacją wypisywane i usuwane dopiero po wyraźnym potwierdzeniu
+│         użytkownika; zmieniane/usuwane `ks_` są wcześniej kopiowane (przywracanie
+│         kopii). Twoich automatyzacji (bez prefiksu `ks_`) nigdy nie rusza
 │       • config flow `esphome`: dodanie sterownika z kluczem szyfrowania, bez ręcznego wklejania
+│       • dopasowanie urządzeń wyłącznie po identyfikatorach ESPHome z rejestrów HA
+│         (nigdy po nazwach) — używają go przegląd domu, test wyjść i nasłuch wejść;
+│         brak dopasowania oznacza brak danych, a nie zgadywanie encji
 └─ ESPHome Device Builder — dalej działa na tych samych plikach (można wgrywać stamtąd)
 ```
 
-Tryby pracy w GUI:
+Tryby pracy w GUI. Nawigacja prowadzi w pięciu krokach (pasek postępu pokazuje następny krok):
+**1. Start → 2. Pokoje i urządzenia → 3. Automatyzacje → 4. Wdrożenie → 5. Mój dom**; widoki
+szczegółowe są w pasku pod nawigacją.
 
-- **Prosty** (domyślny): Start (kreator: pokoje + liczby → gotowy projekt), Rozdzielnica, Przyciski, Pokoje, Wdrożenie („Zrób wszystko").
-- **Zaawansowany**: dodatkowo Obwody (tabela), Logika (klocki), Eksport (pliki do skopiowania), Ustawienia (czasy kliknięć,
-  wersja ESPHome, strefa czasowa, własny YAML na sterowniku jako pakiet, import obwodów z arkusza, **kopie zapasowe**).
+- **Prosty** (domyślny): Start (pierwszy start prowadzony w trzech krokach: gotowe pokoje + liczby →
+  propozycja; szybka konfiguracja z podglądem; import plików ESPHome), Rozdzielnica, Przyciski,
+  Pokoje, Wdrożenie („Zrób wszystko" z podsumowaniem przed zapisem), Mój dom (przegląd na żywo),
+  Kopie i ustawienia, Asystent AI.
+- **Zaawansowany**: dodatkowo Obwody (tabela), Eksport (pliki do skopiowania), a w **Kopie
+  i ustawienia**: czasy kliknięć, wersja ESPHome, strefa czasowa, własny YAML na sterowniku jako
+  pakiet, import obwodów z arkusza, import istniejącego pliku ESPHome, **kopie zapasowe**.
+  Przełącznik trybu jest w nagłówku; na telefonie — w menu *Projekt* (nagłówek zostaje zwarty).
 
 ## Dalsze kroki
 
-1. **Import istniejących plików:** odczyt adoptowanego YAML boneIO, rozpoznanie wyjść, wejść i `light.toggle`, utworzenie projektu.
-2. **Więcej profili:** ściemniacze Gen2 (`monochromatic`/`cwww`/`rgbw`), boneIO Black (MQTT), KinCony, płyty z MCP23017.
-3. **Sterowanie między sterownikami bez HA:** ESPHome `packet_transport` przez UDP, żeby reguły międzysterownikowe działały przy awarii HA.
-4. **Podgląd zmian w HA przed synchronizacją** (dziś synchronizacja tylko dodaje i poprawia, nigdy nie usuwa pokoi ani pięter).
-5. **Testy na sprzęcie:** kompilacja i wgranie na 32x10 v0.7 i 8x10A Gen2, dostrojenie czasów multi-click.
+1. **Więcej profili:** ściemniacze Gen2 (`monochromatic`/`cwww`/`rgbw`), boneIO Black (MQTT), KinCony, płyty z MCP23017.
+2. **Sterowanie między sterownikami bez HA:** ESPHome `packet_transport` przez UDP, żeby reguły międzysterownikowe działały przy awarii HA.
+3. **Pełny podgląd zmian w HA przed synchronizacją:** podgląd plików ESPHome i podsumowanie wdrożenia (w tym lista `ks_` do usunięcia) już są; synchronizacja nadal tylko dodaje i poprawia — nigdy nie usuwa pięter ani pokoi.
+4. **Testy na sprzęcie:** kompilacja i wgranie na 32x10 v0.7 i 8x10A Gen2, dostrojenie czasów multi-click.
 
 ## Kopie zapasowe i przywracanie
 
@@ -79,7 +103,30 @@ Konfigurator automatycznie tworzy kopie zapasowe:
 ### Kopie plików ESPHome (`/homeassistant/esphome/.konfigurator-kopie/`)
 - **Automatyczne**: przed każdym zapisem plików do katalogu ESPHome
 - **Retencja**: max 20 kopii, max 30 dni
-- **Przywracanie**: w ustawieniach lista kopii z listą plików
+- **Przywracanie**: w ustawieniach lista kopii z listą plików; dostępne jest też przywracanie
+  **łączone** — pliki ESPHome wraz z projektem zapisanym przy tej kopii
+
+### Kopie automatyzacji `ks_` sprzed synchronizacji
+- Przed synchronizacją zapisywane są konfiguracje wszystkich automatyzacji `ks_`, które ta
+  synchronizacja zmieni albo (po potwierdzeniu) usunie; kopie przywrócisz z karty Wdrożenie
+
+### Automatyczna konfiguracja, przegląd domu i test wejść/wyjść
+
+- **Automatyczna konfiguracja** (`js/auto.js`) nie zmienia projektu „po cichu": buduje propozycję
+  z kopii projektu + kreatora + HA (same pokoje z HA, bez wymyślanych obwodów) + zaimportowanych
+  plików ESPHome i pokazuje diff (dodane/zmienione sterowniki, pokoje, obwody, wejścia, reguły)
+  w podglądzie, w którym nazwę i pokój obwodu da się jeszcze poprawić. Zastosowanie poprzedza
+  kopia projektu (`before-replace`); ponowne uruchomienie dokłada dane, nie kasuje projektu.
+- **Przegląd domu** pobiera `/api/ha/bindings` i odświeża stany w miejscu (poll co 5 s tylko
+  na tej karcie — fokus i wyszukiwanie przeżywają odświeżenie). Powiązania rozwiązuje wyłącznie
+  rejestr urządzeń/encji HA po identyfikatorach ESPHome. Stany wejść są tłumaczone na polskie:
+  dla przycisków rodzaj naciśnięcia bierze backend z `attributes.event_type` encji `event`
+  (frontend pokazuje „pojedyncze/podwójne naciśnięcie · czas"), czujniki otwarcia pokazują
+  otwarte/zamknięte.
+- **Test wyjść** idzie tą samą dokładną ścieżką (jedna aktywna encja obwodu, potwierdzenie
+  przed każdym przełączeniem, zero zgadywania). **Nasłuch wejść** polluje encje zdarzeń/
+  binary_sensor z dokładnego urządzenia podrzędnego; wejścia bez obserwowalnej encji dostają
+  jawną uwagę z instrukcją (m.in. opcja „Udostępniaj nieużywane wejścia” w firmware).
 
 ### Bezpieczeństwo kopii
 - Kopie zawierają klucze API sterowników — traktuj je jak hasło
@@ -98,6 +145,19 @@ Konfigurator automatycznie tworzy kopie zapasowe:
 - Sekrety są redagowane w logach zadań (wzorce: api_key, noise_psk, password, Bearer)
 - W diffach pokazywane są tylko nazwy zmienionych kluczy, nie wartości
 
+### Opcjonalne AI
+
+- Dostawcę (`meta`, `openai`, `anthropic`) wybiera najpierw ustawienie projektu
+  (`settings.ai.provider`), potem opcja dodatku `ai_provider`. Klucz pochodzi wyłącznie ze
+  zmiennych środowiskowych albo opcji dodatku `ai_api_key` — każdy dostawca ma w `ai.py` własną
+  listę zmiennych: `KS_AI_KEY` (wspólna) oraz `MODEL_API_KEY` (meta), `OPENAI_API_KEY` (openai),
+  `ANTHROPIC_API_KEY` (anthropic); zmienne mają pierwszeństwo przed opcją dodatku.
+- Do dostawcy trafia tylko allowlista projektu (`strip_secrets`): bez kluczy API, `haEntry`,
+  własnego YAML, adresów i `settings.ai`; teksty są dodatkowo czyszczone z sekretów.
+- Odpowiedź modelu jest łączona z oryginałem (`merge_project`): pominięte pola i elementy
+  zostają, pola niewidoczne dla AI zawsze wracają z oryginału, usunięcia tylko jawne (`_delete`),
+  a wynik jest walidowany przed pokazaniem szczegółowego podglądu zmian do wyboru.
+
 ### Walidacja danych wejściowych
 - Ścieżki plików: tylko dozwolone wzorce, ochrona przed path traversal
 - Nazwy węzłów: tylko małe litery, cyfry i myślniki
@@ -107,7 +167,9 @@ Konfigurator automatycznie tworzy kopie zapasowe:
 
 ### Ochrona przed niebezpiecznymi operacjami
 - Pliki pisane ręcznie (bez znacznika konfiguratora) wymagają potwierdzenia przed nadpisaniem
-- Przed wdrożeniem wymagane potwierdzenie użytkownika
+- Przed wdrożeniem wymagane potwierdzenie użytkownika; automatyzacje `ks_` spoza projektu
+  są usuwane dopiero po osobnym, wyraźnym potwierdzeniu (i z kopią zapasową)
+- Test wyjść wymaga potwierdzenia każdego przełączenia i trafia tylko do dokładnej encji
 - Zadania ESPHome mają timeout (20 minut)
 - Kreator wymaga potwierdzenia przy zastępowaniu istniejącego projektu
 
@@ -115,12 +177,14 @@ Konfigurator automatycznie tworzy kopie zapasowe:
 
 - Bez dodatku zapis jest tylko w przeglądarce. `projekt.json` zawiera klucze API — traktuj go jak hasło.
 - Reguły HA z warunkiem na obwodzie z innego sterownika używają przewidywanego `entity_id`.
-- Backend testowany na atrapie Home Assistant (tests/test_server.py) i z prawdziwym `esphome config`; obrazu dodatku nie budowano, a z prawdziwym HA nie łączono.
+- Przegląd domu, test wyjść i nasłuch wejść wymagają dokładnego dopasowania urządzeń po identyfikatorach ESPHome; bez niego pokazują brak danych zamiast zgadywać encji.
+- Backend testowany na atrapie Home Assistant (tests/) i z prawdziwym `esphome config`; obrazu dodatku nie budowano, a z prawdziwym HA nie łączono.
 - Wygenerowanych plików nie kompilowano i nie wgrywano na sprzęt. Czasy multi-click (0,4 s / 0,3 s / 0,7 s) to wartości startowe do dostrojenia.
 - Rolety na płytach bez par „roleta" (8x10A Gen2, dowolne ESP32) blokują przeciwny kierunek kolejnością akcji (wyłącz → 50 ms → włącz), a nie sprzętowym interlockiem — przy silnikach rolet warto dodać blokadę w obwodzie.
 
 ## Testy
 
-- `node tools/unit.mjs` — szybkie testy generatora i kreatora.
+- `node tools/unit.mjs` — szybkie testy generatora, kreatora, automatycznej konfiguracji i przeglądu domu.
 - `tools/check-esphome.sh` — generuje pliki (przykładowy dom, wszystkie profile, kreator) i sprawdza każdy `esphome config`.
-- `pytest` — backend: zapis plików, kopie, ochrona ścieżek, zadania ESPHome, synchronizacja z atrapą HA, **kopie zapasowe i bezpieczeństwo**.
+- `pytest` — backend: zapis plików, kopie i przywracanie, ochrona ścieżek, zadania ESPHome, synchronizacja z atrapą HA, dokładne powiązania (w tym `event_type`), testy wejść/wyjść, **bezpieczeństwo**, AI.
+- Playwright (`tests/e2e/`) — pierwszy start, automatyczna konfiguracja i import, kopie/przywracanie, przegląd domu na żywo, widok mobilny (w tym przełącznik trybu w menu *Projekt*) oraz zrzuty ekranu do dokumentacji.

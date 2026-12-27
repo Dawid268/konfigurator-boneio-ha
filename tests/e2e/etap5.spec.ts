@@ -118,7 +118,6 @@ async function stubHa(page: Page): Promise<HaStub> {
 
 test.describe('Etap 5 — prowadzony interfejs i przegląd domu', () => {
   test('pierwszy start: prowadzony wybór pokoi, sterownika i propozycji', async ({ page }) => {
-    test.setTimeout(90000);
     const projFile = '/tmp/ks-e2e/data/projekt.json';
     if (existsSync(projFile)) rmSync(projFile);
     await page.addInitScript(() => { try { localStorage.clear(); } catch { /* ignore */ } });
@@ -148,6 +147,12 @@ test.describe('Etap 5 — prowadzony interfejs i przegląd domu', () => {
     // Po zastosowaniu widać wynik i następny krok.
     await expect(page.locator('.applied-notice')).toContainText('Propozycja zastosowana');
     await expect(page.locator('.applied-notice')).toContainText('Następny krok');
+    // Zapis do localStorage jest debounced (400 ms) — poczekaj na niego, zamiast
+    // polegać na przypadkowej zwłoce między kliknięciami.
+    await expect.poll(async () => {
+      const s = await page.evaluate(() => JSON.parse(localStorage.getItem('konfigurator.project.v1') || '{}'));
+      return s?.controllers?.length || 0;
+    }, { timeout: 10000 }).toBe(1);
     const saved = await page.evaluate(() => JSON.parse(localStorage.getItem('konfigurator.project.v1') || '{}'));
     expect(saved.controllers).toHaveLength(1);
     expect(saved.controllers[0].profile).toBe('boneio-gen1-v07');
@@ -176,6 +181,11 @@ test.describe('Etap 5 — prowadzony interfejs i przegląd domu', () => {
     await page.locator('[data-act="proposal-apply"]').click();
     await page.locator('#dlg button[value="ok"]').click();
     await expect(page.locator('h1')).toContainText('Rozdzielnica', { timeout: 10000 });
+    // Zapis do localStorage jest debounced (400 ms) — poczekaj na niego.
+    await expect.poll(async () => {
+      const s = await page.evaluate(() => JSON.parse(localStorage.getItem('konfigurator.project.v1') || 'null'));
+      return s?.circuits?.find((c: { id: string }) => c.id === 'r1_o03')?.name || '';
+    }, { timeout: 10000 }).toBe('Sufit po zmianach');
     const saved = await page.evaluate(() => JSON.parse(localStorage.getItem('konfigurator.project.v1')));
     expect(saved.name).toBe('Dom z danymi');
     expect(saved.controllers.length).toBe(2);
@@ -307,5 +317,13 @@ test.describe('Etap 5 — prowadzony interfejs i przegląd domu', () => {
     await page.goto(`${BASE_URL}/#start`);
     await page.waitForTimeout(800);
     await page.screenshot({ path: shotPath('etap5-start-mobilny.png'), fullPage: true });
+    // Tryb zaawansowany jest osiągalny na telefonie przez menu Projekt
+    // (przełącznik w nagłówku jest na telefonie ukryty, nagłówek zostaje zwarty).
+    await expect(page.locator('#mode')).toBeHidden();
+    await page.locator('.pmenu summary').click();
+    await expect(page.locator('.pm-mode')).toBeVisible();
+    await page.locator('.pm-mode').click();
+    await expect(page.locator('body')).not.toHaveClass(/simple/);
+    await expect(page.locator('#subtabs a[href="#obwody"]')).toBeVisible();
   });
 });

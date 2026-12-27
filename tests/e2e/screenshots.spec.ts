@@ -90,7 +90,6 @@ async function stubHa(page: Page) {
 
 test.describe('Screenshots dla dokumentacji', () => {
   test('pierwszy start: ekran startowy, wybór pokoi i podgląd propozycji', async ({ page }) => {
-    test.setTimeout(90000);
     const projFile = '/tmp/ks-e2e/data/projekt.json';
     if (existsSync(projFile)) rmSync(projFile);
     await page.addInitScript(() => { try { localStorage.clear(); } catch { /* ignore */ } });

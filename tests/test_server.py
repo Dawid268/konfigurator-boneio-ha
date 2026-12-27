@@ -784,3 +784,31 @@ async def test_ha_bindings_exact_entities_and_online(aiohttp_server, aiohttp_cli
     data = await (await c.get("/api/ha/bindings")).json()
     ctrl = data["controllers"][0]
     assert ctrl["online"] is False and ctrl["status"] == "offline"
+
+
+async def test_ha_bindings_passes_real_event_type_of_event_entity(aiohttp_server, aiohttp_client, settings: Settings) -> None:
+    fake = _io_fake()
+    # Real HA event entity: state is the last-press timestamp, the press kind
+    # (single/double/hold) lives in attributes.event_type.
+    fake.state_objects[1] = {
+        "entity_id": "event.salon_przycisk", "state": "2026-01-01T10:00:00+00:00",
+        "attributes": {"event_type": "double", "device_class": "button"},
+        "last_changed": "t0", "last_updated": "t0",
+    }
+    c = await _io_client(aiohttp_server, aiohttp_client, settings, fake)
+    assert (await c.put("/api/project", json=_io_project())).status == 200
+
+    data = await (await c.get("/api/ha/bindings")).json()
+    ctrl = data["controllers"][0]
+    inputs = {x["ch"]: x for x in ctrl["inputs"]}
+    assert inputs["in_01"]["entity_id"] == "event.salon_przycisk"
+    assert inputs["in_01"]["event_type"] == "double"
+    assert inputs["in_01"]["entities"][0]["event_type"] == "double"
+    # Non-event entities do not leak an event_type.
+    assert {x["circuit_id"]: x for x in ctrl["circuits"]}["r1_o01"]["entities"][0]["event_type"] is None
+
+    # No event_type attribute (e.g. entity never pressed): null, no crash.
+    fake.state_objects[1]["attributes"] = {}
+    data = await (await c.get("/api/ha/bindings")).json()
+    inputs = {x["ch"]: x for x in data["controllers"][0]["inputs"]}
+    assert inputs["in_01"]["event_type"] is None
