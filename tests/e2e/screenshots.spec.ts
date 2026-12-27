@@ -98,6 +98,13 @@ test.describe('Screenshots dla dokumentacji', () => {
     await expect(page.locator('[data-first-room="Salon"]')).toBeVisible();
     await page.screenshot({ path: shotPath('screenshot-start.png'), fullPage: true });
 
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.goto(`${BASE_URL}/#start`);
+    await expect(page.locator('#first-start')).toBeVisible({ timeout: 10000 });
+    expect(await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth)).toBeLessThanOrEqual(1);
+    await page.screenshot({ path: shotPath('screenshot-start-mobilny.png'), fullPage: true });
+    await page.setViewportSize({ width: 1280, height: 720 });
+
     await page.locator('[data-first-room="Salon"]').check();
     await page.locator('[data-first-room="Kuchnia"]').check();
     await page.locator('[data-first-room="Sypialnia"]').check();
@@ -112,6 +119,11 @@ test.describe('Screenshots dla dokumentacji', () => {
     await expect(page.locator('#proposal-preview')).toBeVisible({ timeout: 15000 });
     await expect(page.locator('#proposal-preview')).toContainText('Salon');
     await page.screenshot({ path: shotPath('screenshot-propozycja.png'), fullPage: true });
+
+    await page.setViewportSize({ width: 390, height: 844 });
+    await expect(page.locator('#proposal-preview')).toBeVisible();
+    expect(await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth)).toBeLessThanOrEqual(1);
+    await page.screenshot({ path: shotPath('screenshot-propozycja-mobilny.png'), fullPage: true });
   });
 
   test('przegląd domu na komputerze i telefonie', async ({ page }) => {
@@ -151,6 +163,13 @@ test.describe('Screenshots dla dokumentacji', () => {
     await page.locator('#ai-image').focus();
     await expect(page.locator('#ai-image')).toBeFocused();
     await page.screenshot({ path: shotPath('screenshot-asystent.png'), fullPage: true });
+
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.goto(`${BASE_URL}/#asystent`);
+    await expect(page.locator('h1')).toContainText('Asystent AI', { timeout: 10000 });
+    expect(await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth)).toBeLessThanOrEqual(1);
+    await page.screenshot({ path: shotPath('screenshot-asystent-mobilny.png'), fullPage: true });
+    await page.setViewportSize({ width: 1280, height: 720 });
 
     await page.goto(`${BASE_URL}/#wdrozenie`);
     await expect(page.locator('h1')).toContainText('Wdrożenie', { timeout: 10000 });

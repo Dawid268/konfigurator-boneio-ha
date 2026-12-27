@@ -177,22 +177,23 @@ function renderProposalPreview(ctx) {
       ...d.changed.map((x) => `<li><span class="tag ha">zmieniono</span> ${h(x.label)}</li>`),
       ...d.removed.map((x) => `<li><span class="tag err">usunięto</span> ${h(x.label)}</li>`),
     ];
-    return rows.length ? `<details open><summary><b>${title}</b></summary><ul style="margin:6px 0;padding-left:20px">${rows.join('')}</ul></details>` : '';
+    return rows.length ? `<details><summary><b>${title} (${rows.length})</b></summary><ul class="prop-list">${rows.join('')}</ul></details>` : '';
   };
+  const typePl = (t) => ({ light: 'Światło', switch: 'Gniazdo', cover: 'Roleta', button: 'Przycisk', contact: 'Czujnik' })[t] || t;
   const circuitRows = p.circuits.map((c) => {
     const isNew = !baseCircuitIds.has(c.id);
-    return `<tr><td>${h(ctrlName(c.ctrl))}<br><small class="meta">${h(String(c.out).toUpperCase().replace('_', ' '))}${c.out2 ? ' + ' + h(String(c.out2).toUpperCase().replace('_', ' ')) : ''}</small></td>
-      <td>${h(c.type)}</td>
-      <td><input type="text" data-prop-circuit-name="${h(c.id)}" value="${h(c.name)}" aria-label="Nazwa obwodu ${h(c.id)}"></td>
-      <td><select data-prop-circuit-area="${h(c.id)}" aria-label="Pokój obwodu ${h(c.id)}">
+    return `<tr><td data-l="Zacisk">${h(ctrlName(c.ctrl))}<br><small class="meta">${h(String(c.out).toUpperCase().replace('_', ' '))}${c.out2 ? ' + ' + h(String(c.out2).toUpperCase().replace('_', ' ')) : ''}</small></td>
+      <td data-l="Rodzaj">${h(typePl(c.type))}</td>
+      <td data-l="Nazwa"><input type="text" data-prop-circuit-name="${h(c.id)}" value="${h(c.name)}" aria-label="Nazwa obwodu ${h(c.id)}"></td>
+      <td data-l="Pokój"><select data-prop-circuit-area="${h(c.id)}" aria-label="Pokój obwodu ${h(c.id)}">
         <option value="">— bez pokoju —</option>${p.areas.map((a) => `<option value="${h(a.id)}"${a.id === c.area ? ' selected' : ''}>${h(a.name)}</option>`).join('')}</select></td>
       <td>${isNew ? `<button class="btn small ghost" data-act="proposal-del-circuit" data-id="${h(c.id)}">Usuń</button>` : '<span class="meta">istniejący</span>'}</td></tr>`;
   }).join('');
   const inputRows = p.inputs.filter((i) => i.kind !== 'unused').map((i) => {
     const key = `${i.ctrl}:${i.ch}`;
     const isNew = !baseInputKeys.has(key);
-    return `<tr><td>${h(ctrlName(i.ctrl))} · ${h(String(i.ch).toUpperCase().replace('_', ' '))}</td><td>${h(i.name || i.ch)}</td>
-      <td>${h(i.single || i.double || i.hold || '—')}</td>
+    return `<tr><td data-l="Wejście">${h(ctrlName(i.ctrl))} · ${h(String(i.ch).toUpperCase().replace('_', ' '))}</td><td data-l="Nazwa">${h(i.name || i.ch)}</td>
+      <td data-l="Akcja">${h(i.single || i.double || i.hold || '—')}</td>
       <td>${isNew ? `<button class="btn small ghost" data-act="proposal-del-input" data-k="${h(key)}">Usuń</button>` : '<span class="meta">istniejący</span>'}</td></tr>`;
   }).join('');
   const ctrlRows = p.controllers.map((c) => {
@@ -213,24 +214,24 @@ function renderProposalPreview(ctx) {
       <p class="hint" style="margin:4px 0 8px">Zaznaczone zostaną dodane po zatwierdzeniu. Działają też bez klocków (nie znikną w edytorze Logika).</p>
       ${wrap.suggestedRules.map((r) => `<label class="check" style="display:flex;gap:8px"><input type="checkbox" data-prop-rule="${h(r.id)}"${D.proposalRules?.has(r.id) ? ' checked' : ''}>
         <span><b>${h(r.title)}</b> <span class="meta">${r.trigger.type === 'time' ? `codziennie ${pad2(r.trigger.h)}:${pad2(r.trigger.m)}` : ''}</span></span></label>`).join('')}</div>` : '';
-  return `<div class="card" style="margin-bottom:24px;border:2px solid var(--accent)" id="proposal-preview">
-    <h2 style="margin-top:0">📋 Propozycja konfiguracji — podgląd przed zatwierdzeniem</h2>
+  return `<div class="card" style="margin-bottom:24px" id="proposal-preview">
+    <h2 style="margin-top:0">Propozycja konfiguracji — podgląd przed zatwierdzeniem</h2>
     ${diffSummary ? `<p style="display:flex;gap:6px;flex-wrap:wrap">${diffSummary}</p>` : '<p class="hint">Brak zmian względem obecnego projektu.</p>'}
     ${warnHtml}
     <details open><summary><b>Sterowniki (${p.controllers.length})</b></summary><ul style="margin:6px 0;padding-left:20px">${ctrlRows}</ul></details>
     ${listHtml('Zmiany obwodów', diff.circuits)}
     ${listHtml('Zmiany wejść', diff.inputs)}
     <details open><summary><b>Obwody i przypisanie zacisków (${p.circuits.length})</b> — możesz zmienić nazwę i pokój</summary>
-      <div class="card scroll" style="margin-top:8px"><table class="stack"><thead><tr><th>Zacisk</th><th>Rodzaj</th><th>Nazwa</th><th>Pokój</th><th></th></tr></thead>
+      <div class="scroll" style="margin-top:8px"><table class="stack"><thead><tr><th>Zacisk</th><th>Rodzaj</th><th>Nazwa</th><th>Pokój</th><th></th></tr></thead>
       <tbody>${circuitRows || '<tr><td colspan="5">Brak obwodów</td></tr>'}</tbody></table></div></details>
     <details><summary><b>Wejścia (${p.inputs.filter((i) => i.kind !== 'unused').length})</b></summary>
-      <div class="card scroll" style="margin-top:8px"><table class="stack"><thead><tr><th>Wejście</th><th>Nazwa</th><th>Akcja</th><th></th></tr></thead>
+      <div class="scroll" style="margin-top:8px"><table class="stack"><thead><tr><th>Wejście</th><th>Nazwa</th><th>Akcja</th><th></th></tr></thead>
       <tbody>${inputRows || '<tr><td colspan="4">Brak wejść</td></tr>'}</tbody></table></div></details>
     ${templateHtml}
     ${rulesHtml}
     <div class="row wrap" style="gap:8px;margin-top:14px">
-      <button class="btn primary" data-act="proposal-apply">✓ Zastosuj propozycję</button>
-      <button class="btn ghost" data-act="proposal-cancel">✕ Odrzuć propozycję</button>
+      <button class="btn primary" data-act="proposal-apply">Zastosuj propozycję</button>
+      <button class="btn ghost" data-act="proposal-cancel">Odrzuć propozycję</button>
     </div>
     <p class="hint">Zastosowanie poprzedzi kopia zapasowa projektu; zmianę cofniesz przyciskiem „Cofnij”.</p>
   </div>`;
@@ -303,7 +304,7 @@ function aiImageHtml(ctx) {
     return `<div class="row wrap" style="align-items:center;gap:8px">
       <img src="${h(D.aiImage.dataUrl)}" alt="Załączone zdjęcie" style="max-height:90px;border-radius:6px;border:1px solid var(--border)">
       <span class="meta">${h(D.aiImage.name)} · ${kb} KB</span>
-      <button class="btn small ghost" data-act="ai-image-remove">✕ Usuń zdjęcie</button></div>`;
+      <button class="btn small ghost" data-act="ai-image-remove">Usuń zdjęcie</button></div>`;
   }
   return `<span class="f"><span>Zdjęcie rozdzielnicy lub planu (opcjonalnie)</span>
     <span class="file-pick"><input type="file" id="ai-image" accept="image/png,image/jpeg,image/webp"><label class="btn" for="ai-image">Wybierz zdjęcie</label><span class="meta">Nie wybrano pliku</span></span></span>
@@ -329,14 +330,14 @@ function aiPreviewHtml(ctx) {
         </li>`; }).join('')}</ul>`
     : (pv.changes || []).map((c) => `<p style="margin:4px 0;${c.startsWith('-') ? 'color:var(--err)' : ''}">${h(c)}</p>`).join('');
   const stale = projectHash(ctx.P()) !== pv.baseHash;
-  return `<div class="card" style="background:var(--panel2);margin-top:12px;border:2px solid var(--accent)" id="ai-preview">
-    <h3 style="margin-top:0">📋 Podgląd propozycji AI</h3>
+  return `<div class="card" style="background:var(--panel2);margin-top:12px" id="ai-preview">
+    <h3 style="margin-top:0">Podgląd propozycji AI</h3>
     <p>${h(pv.summary || 'Propozycja gotowa.')}</p>
-    ${stale ? '<p class="hint warn">⚠ Projekt zmienił się od czasu wygenerowania tej propozycji — nie da się jej zastosować bez nadpisania nowych zmian. Wygeneruj propozycję ponownie.</p>' : ''}
+    ${stale ? '<p class="hint warn"><b>Uwaga:</b> projekt zmienił się od czasu wygenerowania tej propozycji — nie da się jej zastosować bez nadpisania nowych zmian. Wygeneruj propozycję ponownie.</p>' : ''}
     ${body}
     <div class="row wrap" style="gap:8px;margin-top:12px">
-      <button class="btn primary" data-act="ai-apply" ${stale ? 'disabled' : ''}>✓ Zastosuj wybrane zmiany</button>
-      <button class="btn ghost" data-act="ai-cancel">✕ Odrzuć propozycję</button>
+      <button class="btn primary" data-act="ai-apply" ${stale ? 'disabled' : ''}>Zastosuj wybrane zmiany</button>
+      <button class="btn ghost" data-act="ai-cancel">Odrzuć propozycję</button>
     </div>
     <p class="hint">Zastosowanie poprzedzi kopia zapasowa projektu; zmianę cofniesz przyciskiem „Cofnij”.</p></div>`;
 }
@@ -355,7 +356,7 @@ function aiPanelHtml(ctx) {
     <label class="f"><span>Dostawca AI</span><select id="ai-provider" data-set="ai.provider">${options}</select></label>
     <p class="hint" style="margin:8px 0 4px">Przykłady (kliknij, aby wstawić):</p>
     <div class="row wrap" style="gap:6px;margin-bottom:10px">${AI_EXAMPLES.map((e, i) =>
-      `<button class="btn small ghost" data-act="ai-example" data-i="${i}">💡 ${h(e.label)}</button>`).join('')}</div>
+      `<button class="btn small ghost" data-act="ai-example" data-i="${i}">${h(e.label)}</button>`).join('')}</div>
     <label class="f"><span>Opis / polecenie</span>
       <textarea id="ai-prompt" rows="3" placeholder="Np.: Dodaj rolety w salonie i kuchni oraz przyciski góra/dół przy drzwiach tarasowych.">${h(D.aiPrompt || '')}</textarea></label>
     <div style="margin-top:10px">${aiImageHtml(ctx)}</div>
@@ -683,7 +684,7 @@ export function vStart(ctx) {
       : !hasActions
         ? `Ustaw przyciski w zakładce <a href="#przyciski">Przyciski</a>.`
         : `Gotowe — przejdź do <a href="#wdrozenie">Wdrożenie</a>, aby wgrać sterowniki.`;
-  const existingHtml = `<div class="card" id="start-status" style="margin-bottom:24px;border-left:4px solid var(--ok)">
+  const existingHtml = `<div class="card start-card" id="start-status" style="margin-bottom:24px">
       <h2 style="margin-top:0">Twój projekt: ${h(proj.name)}</h2>
       <p style="margin:0">${proj.areas.length} pokoi · ${proj.circuits.length} obwodów · ${proj.inputs.filter((i) => i.kind !== 'unused').length} wejść · ${proj.controllers.length} sterowników</p>
       <p style="margin:8px 0 0"><b>Następny krok:</b> ${nextStepHtml}</p>
@@ -695,7 +696,7 @@ export function vStart(ctx) {
       </div>
       ${importHtml}
     </div>`;
-  const welcomeHtml = ctx.firstRun?.() ? `<div class="card highlight" id="first-start" style="margin-bottom:24px;border-left:4px solid var(--ok)">
+  const welcomeHtml = ctx.firstRun?.() ? `<div class="card highlight start-card" id="first-start" style="margin-bottom:24px">
       <h2 style="margin-top:0">Jak zacząć?</h2>
       <p class="hint" style="margin-top:0">Nowy, pusty projekt. Zaznacz pokoje, wybierz sterownik i wygeneruj propozycję — najpierw ją zobaczysz, nic nie zapiszemy bez zgody.</p>
       ${statusLineHtml}
@@ -957,7 +958,7 @@ function ioPanelHtml(ctx) {
       <div class="row wrap" style="margin-top:8px"><button class="btn primary small" data-act="d-io-assign">Przypisz nazwę i pokój</button>
       <button class="btn small ghost" data-act="d-io-listen-start">Nasłuchaj ponownie</button></div></div>` : '';
   const listenWarnings = (io.listenWarnings || []).map((w) => `<div class="problem" style="--c:var(--warn)">${h(w.message)}</div>`).join('');
-  return `<div class="card" id="io-panel" style="margin-top:16px;border:2px solid var(--accent)">
+  return `<div class="card" id="io-panel" style="margin-top:16px">
     <div class="row wrap"><h2 style="margin:0">Test wejść i wyjść: ${h(ctrl.name)}</h2><span class="grow"></span>
       <button class="btn small ghost" data-act="d-io-close">Zamknij</button></div>
     ${!server.on ? '<p class="hint warn">Panel testowy działa w dodatku do Home Assistant (połączony serwer).</p>' : ''}

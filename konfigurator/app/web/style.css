@@ -349,7 +349,7 @@ th .i{width:15px;height:15px;vertical-align:-3px}
 
 /* Better form feedback */
 input:invalid,select:invalid,textarea:invalid{border-color:var(--warn)}
-input:focus,select:focus,textarea:focus{border-color:var(--focus);box-shadow:0 0 0 2px color-mix(in srgb,var(--focus) 20%,transparent)}
+input:focus,select:focus,textarea:focus{border-color:var(--focus)}
 
 /* Overview view */
 .ov-grid{display:grid;gap:24px;grid-template-columns:1fr 300px}
@@ -478,3 +478,34 @@ input:focus,select:focus,textarea:focus{border-color:var(--focus);box-shadow:0 0
 .start-import>summary::before{content:"";width:7px;height:7px;border:solid currentColor;border-width:0 2px 2px 0;transform:rotate(-45deg);transition:transform .15s;margin:0 4px}
 .start-import[open]>summary{margin-bottom:10px}
 .start-import[open]>summary::before{transform:rotate(45deg)}
+
+/* ---------- Etap 8 (Impeccable critique): simpler four screens ---------- */
+/* Tag text darkened toward ink so small labels reach 4.5:1 in both schemes. */
+.tag.local{color:color-mix(in srgb,var(--ok) 68%,var(--ink))}
+.tag.ha{color:color-mix(in srgb,var(--warn) 72%,var(--ink))}
+.tag.ha_first{color:color-mix(in srgb,var(--switch) 75%,var(--ink))}
+.tag.err{color:color-mix(in srgb,var(--err) 80%,var(--ink))}
+/* Full borders instead of one-sided bars; tint carries the state. */
+.problem{border:1px solid color-mix(in srgb,var(--c,var(--err)) 45%,var(--line));background:color-mix(in srgb,var(--c,var(--err)) 8%,var(--panel))}
+.applied-notice{border:1px solid color-mix(in srgb,var(--ok) 45%,var(--line));background:color-mix(in srgb,var(--ok) 7%,var(--panel))}
+.start-card{border:1px solid color-mix(in srgb,var(--ok) 45%,var(--line));background:color-mix(in srgb,var(--ok) 5%,var(--panel))}
+/* Overview: short room cards must not stretch to the tallest sibling. */
+.ov-areas{align-items:start}
+.ov-grid{align-items:start}
+.ov-side>h2{font-size:16px;text-transform:uppercase;letter-spacing:.05em;color:var(--muted);margin:0 0 10px}
+.ov-side h3{font-size:15px;margin:0 0 8px}
+/* Start: status items as separate chips instead of one run-on line. */
+.start-status-line .status-item{display:inline-flex;align-items:center;gap:4px;padding:4px 10px;border-radius:999px;background:var(--panel);border:1px solid var(--line);font-size:14px}
+#first-start h3,#start-status h3{margin:22px 0 6px;font-size:17px}
+#first-start h3:first-of-type{margin-top:16px}
+/* Proposal preview: decision box reads as one clear surface; change lists in two columns. */
+#proposal-preview,#ai-preview,#io-panel{border:1px solid color-mix(in srgb,var(--btn) 38%,var(--line))}
+.prop-list{margin:6px 0;padding-left:20px;display:grid;grid-template-columns:1fr 1fr;column-gap:28px;font-size:14px}
+.prop-list li{margin-bottom:2px;overflow-wrap:anywhere}
+@media(max-width:700px){.prop-list{grid-template-columns:1fr}}
+#proposal-preview details>summary{min-height:36px;display:flex;align-items:center;gap:6px;cursor:pointer;list-style:none}
+#proposal-preview details>summary::before{content:"";width:7px;height:7px;border:solid currentColor;border-width:0 2px 2px 0;transform:rotate(-45deg);transition:transform .15s;margin:0 4px}
+#proposal-preview details[open]>summary::before{transform:rotate(45deg)}
+#proposal-preview details[open]>summary{margin-bottom:6px}
+/* AI prompt is prose, not code: UI sans at body size, no monospace costume. */
+.ai-panel textarea{font-family:Barlow,system-ui,sans-serif;font-size:16px;line-height:1.5;min-height:120px}
