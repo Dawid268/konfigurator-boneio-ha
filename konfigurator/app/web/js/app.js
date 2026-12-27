@@ -66,7 +66,26 @@ function ask(html) {
     d.showModal();
   });
 }
-function setProject(np) { mutate(() => { P = np; ui.ctrl = null; ui.sel = null; P.workspace = null; normalise(); }); if (ws) loadWorkspace(); }
+function stableStringify(v) {
+  if (Array.isArray(v)) return `[${v.map(stableStringify).join(',')}]`;
+  if (v && typeof v === 'object') return `{${Object.keys(v).sort().map((k) => `${JSON.stringify(k)}:${stableStringify(v[k])}`).join(',')}}`;
+  return JSON.stringify(v) ?? 'null';
+}
+function setProject(np) {
+  // Keep the existing Blockly layout when the user's own (non-auto) rules are
+  // unchanged — e.g. applying an auto-setup/import proposal built from the
+  // current project. Auto-origin rules live outside the workspace by design.
+  const oldBlockRules = stableStringify((P?.ruleIR || []).filter((r) => r.origin !== 'auto'));
+  const newBlockRules = stableStringify((np.ruleIR || []).filter((r) => r.origin !== 'auto'));
+  const keepWorkspace = oldBlockRules === newBlockRules;
+  const oldWorkspace = P?.workspace || null;
+  mutate(() => {
+    P = np; ui.ctrl = null; ui.sel = null;
+    P.workspace = keepWorkspace ? (oldWorkspace || P.workspace || null) : null;
+    normalise();
+  });
+  if (ws) loadWorkspace();
+}
 const ctx = { P: () => P, h, mutate, render: () => render(), toast: (m) => toast(m), keyFor: (n) => keyFor(n), ask, setProject, view: () => ui.view, firstRun: () => firstRun };
 function setMode(adv) {
   document.body.classList.toggle('simple', !adv);

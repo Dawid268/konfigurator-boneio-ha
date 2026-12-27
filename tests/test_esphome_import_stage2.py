@@ -154,6 +154,67 @@ def test_parser_generated_all_types() -> None:
     assert "Dodatkowy czujnik" in parsed["extraYaml"]
 
 
+def _with_meta(text: str, meta: dict) -> str:
+    compact = json.dumps(meta, ensure_ascii=False, separators=(",", ":"))
+    chunks = [compact[i:i + 100] for i in range(0, len(compact), 100)]
+    block = "# --- KONFIGURATOR META BEGIN ---\n" + "\n".join(f"# {c}" for c in chunks) + "\n# --- KONFIGURATOR META END ---"
+    first, _, rest = text.partition("\n")
+    return f"{first}\n{block}\n{rest}"
+
+
+META = {
+    "v": 1, "projectName": "Dom testowy",
+    "settings": {"timezone": "Europe/Warsaw"},
+    "floors": [{"id": "parter", "name": "Parter", "level": 0}, {"id": "poddasze", "name": "Poddasze", "level": 1}],
+    "areas": [{"id": "salon", "name": "Salon", "floor": "poddasze"}, {"id": "hol", "name": "Hol", "floor": "parter"}],
+    "ctrl": {"id": "r1", "node": "boneio-r1", "name": "Rozdzielnica R1", "profile": "boneio-gen1-v07"},
+    "circuits": [
+        {"id": "r1_o01", "type": "light", "out": "out_01", "name": "Sufit", "area": "salon", "labels": ["oświetlenie"], "fuse": "F11"},
+        {"id": "r1_o11", "type": "switch", "out": "out_11", "name": "Gniazdo", "area": "salon", "labels": ["gniazda"]},
+        {"id": "r1_o25", "type": "cover", "out": "out_25", "out2": "out_26", "name": "Roleta", "area": "salon",
+         "labels": ["rolety"], "open_s": 32, "close_s": 30},
+    ],
+    "inputs": [
+        {"ch": "in_01", "kind": "button", "name": "Salon przycisk", "area": "salon", "mode": "local", "toHA": True,
+         "single": "scope:light:floor:poddasze", "double": "", "hold": ""},
+        {"ch": "in_32", "kind": "contact", "name": "Brama", "area": "hol", "deviceClass": "garage_door"},
+    ],
+    "ruleIR": [{"id": "r_test", "title": "Test", "trigger": {"type": "time", "h": 22, "m": 0},
+                "body": [{"do": "scope", "domain": "light", "cmd": "off", "scope": {"kind": "all", "id": ""}}]}],
+}
+
+
+def test_parser_metadata_roundtrip_and_mismatch() -> None:
+    parsed = parse_esphome_yaml(_with_meta(GENERATED, META))
+    assert parsed["error"] is None
+    assert parsed["meta"] is not None and parsed["metaMismatch"] is False
+    assert parsed["ctrlId"] == "r1"
+    assert [f["id"] for f in parsed["floors"]] == ["parter", "poddasze"]
+    assert parsed["projectName"] == "Dom testowy"
+    assert parsed["ruleIR"][0]["id"] == "r_test"
+    assert "api_key" not in json.dumps(parsed["meta"], ensure_ascii=False)  # metadata carries no secrets
+    by_out = {o["out"]: o for o in parsed["outputs"]}
+    assert by_out["out_01"]["circuitId"] == "r1_o01" and by_out["out_01"]["fuse"] == "F11"
+    btn = next(i for i in parsed["inputs"] if i["id"] == "in_01")
+    assert btn["single"] == "scope:light:floor:poddasze"  # metadata wins over the YAML-derived toggle
+    salon = next(a for a in parsed["areas"] if a["id"] == "salon")
+    assert salon["floorId"] == "poddasze"
+
+    changed = _with_meta(GENERATED, META).replace('name: "Sufit"', 'name: "Sufit zmieniony"', 1)
+    parsed2 = parse_esphome_yaml(changed)
+    assert parsed2["metaMismatch"] is True
+    assert any("nie odpowiadają YAML" in w for w in parsed2["warnings"])
+    assert {o["out"]: o for o in parsed2["outputs"]}["out_01"]["name"] == "Sufit zmieniony"  # YAML wins
+    assert next(i for i in parsed2["inputs"] if i["id"] == "in_01")["single"] == "scope:light:floor:poddasze"
+
+
+def test_parser_strips_own_yaml_header() -> None:
+    header = "# Własny YAML dla Rozdzielnica R1 — dołączany jako pakiet.\n"
+    parsed = parse_esphome_yaml(GENERATED, header + header + "sensor: []\n")
+    assert "Własny YAML" not in parsed["extraYaml"]
+    assert parsed["extraYaml"].startswith("sensor: []")
+
+
 def test_parser_official_unknown_output_is_not_guessed() -> None:
     text = """\
 esphome:

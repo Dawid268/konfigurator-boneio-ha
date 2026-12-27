@@ -162,6 +162,59 @@ function espCond(P, c) {
 }
 const gated = (lines) => (lines.length ? [`- if:\n    condition:\n      switch.is_on: local_control\n    then:\n${ind(lines.join('\n'), 6)}`] : []);
 
+// ---------- safe round-trip metadata (comment block, no keys/secrets) ----------
+// ESPHome files cannot express cross-controller (HA) button actions, scope
+// kinds (floor vs all) or block rules, so each generated file carries a JSON
+// comment with the exact project data needed to rebuild it on import. The
+// parsers (gen.js consumers in auto.js and app/esphome_yaml.py) read it back
+// and warn when the YAML body no longer matches the metadata.
+export const META_BEGIN = '# --- KONFIGURATOR META BEGIN ---';
+export const META_END = '# --- KONFIGURATOR META END ---';
+const OWN_YAML_HEADER_RE = /^#\s*Własny YAML dla .*dołączany jako pakiet\.?\s*$/;
+export function stripOwnYamlHeader(text) {
+  let s = String(text ?? '').trim();
+  for (;;) {
+    const nl = s.indexOf('\n');
+    const first = nl < 0 ? s : s.slice(0, nl);
+    if (!OWN_YAML_HEADER_RE.test(first.trim())) break;
+    s = (nl < 0 ? '' : s.slice(nl + 1)).trim();
+  }
+  return s;
+}
+function metaPick(obj, fields) {
+  const o = {};
+  for (const k of fields) {
+    if (obj && Object.prototype.hasOwnProperty.call(obj, k) && obj[k] !== undefined) {
+      o[k] = JSON.parse(JSON.stringify(obj[k]));
+    }
+  }
+  return o;
+}
+export function genMetadata(P, ctrl) {
+  const metaCtrl = metaPick(ctrl, ['id', 'node', 'name', 'profile', 'area', 'address', 'web', 'pairs', 'gpioOut', 'gpioIn', 'board']);
+  metaCtrl.node = ctrl.node; metaCtrl.name = ctrl.name; metaCtrl.profile = ctrl.profile;
+  if (ctrl.id && !metaCtrl.id) metaCtrl.id = ctrl.id;
+  return {
+    v: 1,
+    projectName: P.name || null,
+    settings: metaPick(P.settings || {}, ['esphomeMin', 'timezone', 'timing']),
+    floors: JSON.parse(JSON.stringify(P.floors || [])),
+    areas: JSON.parse(JSON.stringify(P.areas || [])),
+    ctrl: metaCtrl,
+    circuits: P.circuits.filter((c) => c.ctrl === ctrl.id)
+      .map((c) => metaPick(c, ['id', 'type', 'out', 'out2', 'name', 'area', 'labels', 'fuse', 'open_s', 'close_s', 'deviceClass', 'restore'])),
+    inputs: P.inputs.filter((i) => i.ctrl === ctrl.id && (i.kind === 'button' || i.kind === 'contact'))
+      .map((i) => metaPick(i, ['ch', 'kind', 'name', 'area', 'mode', 'toHA', 'single', 'double', 'hold', 'deviceClass'])),
+    ruleIR: JSON.parse(JSON.stringify(P.ruleIR || [])),
+  };
+}
+export function metaComment(P, ctrl) {
+  const points = [...JSON.stringify(genMetadata(P, ctrl))];
+  const chunks = [];
+  for (let i = 0; i < points.length; i += 100) chunks.push(points.slice(i, i + 100).join(''));
+  return [META_BEGIN, ...chunks.map((c) => `# ${c}`), META_END].join('\n');
+}
+
 // ---------- ESPHome per controller ----------
 export function genESPHome(P, ctrl) {
   const prof = profileOf(ctrl);
@@ -172,6 +225,7 @@ export function genESPHome(P, ctrl) {
   const lines = [];
   const S = (k, body) => lines.push(`${k}:\n${body}`);
   lines.push(`# ${ctrl.name} — wygenerowane przez Konfigurator instalacji. Nie edytuj ręcznie:\n# zmiany wprowadzaj w projekcie, a ten plik wygeneruj ponownie.\n# Płyta: ${prof.label}${prof.source ? ` (na bazie boneIO-eu/esphome/${prof.source})` : ''}`);
+  lines.push(metaComment(P, ctrl));
   S('substitutions', ind([`name: ${ctrl.node}`, `friendly_name: ${q(ctrl.name)}`,
     ...Object.entries(prof.subs || {}).map(([k, v]) => `${k}: ${q(v)}`)].join('\n'), 2));
 
@@ -478,7 +532,7 @@ export function validate(P) {
 }
 
 // ---------- files, HA sync payload, detection, CSV ----------
-export const extraYaml = (ctrl) => (ctrl.extraYaml || '').trim();
+export const extraYaml = (ctrl) => stripOwnYamlHeader(ctrl.extraYaml || '');
 export const extraPath = (ctrl) => `konfigurator/${ctrl.node}_wlasne.yaml`;
 // All files that go into the ESPHome config directory (paths relative to it). Secrets are merged separately.
 export function genFiles(P) {

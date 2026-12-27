@@ -154,6 +154,27 @@ async def test_before_replace_endpoint(aiohttp_client, settings: Settings) -> No
     assert _mode(settings.data_dir / "projekt.json") == 0o600
 
 
+async def test_before_replace_uses_browser_project(aiohttp_client, settings: Settings) -> None:
+    c = await aiohttp_client(create_app(settings))
+    assert (await c.put("/api/project", json={"name": "V1-server", "controllers": []})).status == 200
+    # browser project (autosave may not have reached the server yet) is what gets backed up
+    r = await c.post("/api/backups/projects/before-replace", json={"name": "V2-browser", "controllers": []})
+    assert r.status == 200, await r.text()
+    created = (await r.json())["created"]
+    assert created and "before-replace" in created
+    assert (await (await c.get(f"/api/backups/projects/{created}")).json())["name"] == "V2-browser"
+
+
+async def test_apply_backup_uses_browser_project(aiohttp_client, settings: Settings) -> None:
+    c = await aiohttp_client(create_app(settings))
+    assert (await c.put("/api/project", json={"name": "V1-server", "controllers": []})).status == 200
+    r = await c.post("/api/apply", json={"files": [], "secrets": {}, "project": {"name": "V2-browser", "controllers": []}})
+    assert r.status == 200, await r.text()
+    project_backup = (await r.json())["project_backup"]
+    assert project_backup and "before-deploy" in project_backup
+    assert (await (await c.get(f"/api/backups/projects/{project_backup}")).json())["name"] == "V2-browser"
+
+
 # ---------------------------------------------------------------- ESPHome backups with manifest
 async def test_esphome_manifest_restore_removes_new_files_and_restores_own_yaml(aiohttp_client, settings: Settings) -> None:
     c = await aiohttp_client(create_app(settings))
@@ -343,17 +364,36 @@ async def test_ha_automation_backup_before_sync_and_restore(aiohttp_server, aioh
                "automations": "- id: ks_change\n  alias: Po\n  triggers: []\n  actions: []\n- id: ks_new\n  alias: Nowa\n  triggers: []\n  actions: []\n"}
     r = await c.post("/api/ha/sync", json=payload)
     assert r.status == 200, await r.text()
-    assert set(fake.automations) == {"ks_change", "ks_new", "moja"}
+    # without confirmation the stale ks_old is kept (and therefore not backed up as deleted)
+    assert set(fake.automations) == {"ks_change", "ks_new", "ks_old", "moja"}
     assert fake.automations["ks_change"]["alias"] == "Po"
 
+    r = await c.post("/api/ha/sync", json={**payload, "confirm_delete_stale": True})
+    assert r.status == 200, await r.text()
+    assert set(fake.automations) == {"ks_change", "ks_new", "moja"}
+
     backups = await (await c.get("/api/ha/automation-backups")).json()
-    assert len(backups) == 1
-    assert set(backups[0]["ids"]) == {"ks_old", "ks_change"}  # only changed/deleted ks_ ones
+    assert len(backups) == 2
+    assert set(backups[0]["ids"]) == {"ks_old"}  # confirmed deletion
+    assert set(backups[1]["ids"]) == {"ks_change"}  # only changed/deleted ks_ ones
     assert _mode(settings.ha_automation_backup_dir / backups[0]["filename"]) == 0o600
 
     r = await c.post(f"/api/ha/automation-backups/{backups[0]['filename']}/restore")
+    assert r.status == 200, await r.text()
+    r = await c.post(f"/api/ha/automation-backups/{backups[1]['filename']}/restore")
     assert r.status == 200, await r.text()
     assert fake.automations["ks_old"]["alias"] == "Stara"
     assert fake.automations["ks_change"]["alias"] == "Przed"
     assert fake.automations["moja"]["alias"] == "Moja"
     assert (await c.post("/api/ha/automation-backups/../x.json/restore")).status in (400, 404, 405)
+
+
+async def test_ha_automations_endpoint_is_readonly(aiohttp_server, aiohttp_client, settings: Settings) -> None:
+    fake = FakeHA2()
+    srv = await aiohttp_server(fake.app())
+    settings.ha_url, settings.ha_token = str(srv.make_url("")).rstrip("/"), "tok"
+    c = await aiohttp_client(create_app(settings))
+    r = await c.get("/api/ha/automations")
+    assert r.status == 200, await r.text()
+    assert {a["id"] for a in await r.json()} == {"ks_old", "ks_change"}  # only ks_, user's own excluded
+    assert set(fake.automations) == {"ks_old", "ks_change", "moja"}  # nothing written/deleted

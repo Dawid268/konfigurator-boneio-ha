@@ -1,9 +1,9 @@
 // Tests for automatic setup + ESPHome import (auto.js): node tools/test-auto.mjs
 import assert from 'node:assert/strict';
 import { emptyProject, sampleProject } from '../konfigurator/app/web/js/model.js';
-import { genFiles, validate, profileFromDevice } from '../konfigurator/app/web/js/gen.js';
+import { genFiles, genHAAutomations, validate, profileFromDevice } from '../konfigurator/app/web/js/gen.js';
 import {
-  parseEsphomeYaml, generateAutoProposal, diffProjects, applyRoomTemplate,
+  parseEsphomeYaml, parseYamlSubset, generateAutoProposal, diffProjects, applyRoomTemplate,
   buildSuggestedRules, applySuggestedRules, projectHash,
 } from '../konfigurator/app/web/js/auto.js';
 import { irToState } from '../konfigurator/app/web/js/blocks.js';
@@ -252,6 +252,143 @@ t('reguły auto nie są klockami Blockly (irToState ich nie gubi)', () => {
   const state = irToState(auto);
   assert.deepEqual(state.blocks.blocks, []);
   assert.ok(projectHash(P) !== projectHash(emptyProject()));
+});
+
+// --- Stage 2b: exact round-trip through generated ESPHome files -----------
+const mainFilesOf = (files) => files.filter((f) => f.path.endsWith('.yaml') && !f.path.startsWith('konfigurator'));
+const parsedFromFiles = (files, transform = (c) => c) => mainFilesOf(files).map((f) => {
+  const extra = files.find((x) => x.path === `konfigurator/${f.path.replace('.yaml', '_wlasne.yaml')}`)?.content ?? null;
+  return parseEsphomeYaml(transform(f.content), extra);
+});
+const stripMeta = (text) => {
+  const out = []; let inside = false;
+  for (const line of text.split('\n')) {
+    if (line.trim() === '# --- KONFIGURATOR META BEGIN ---') { inside = true; continue; }
+    if (line.trim() === '# --- KONFIGURATOR META END ---') { inside = false; continue; }
+    if (!inside) out.push(line);
+  }
+  return out.join('\n');
+};
+const normInput = (i) => [i.ctrl, i.ch, i.kind, i.name, i.area || '', i.single || '', i.double || '', i.hold || '', i.mode || null, i.toHA ?? null, i.deviceClass || null];
+const normCircuit = (c) => [c.id, c.ctrl, c.type, c.out, c.out2 || '', c.name, c.area || '', [...(c.labels || [])], c.fuse || '', c.open_s || null, c.close_s || null];
+
+t('pełny cykl sample -> genFiles (metadane) -> pusty projekt odtwarza wszystko', () => {
+  const P = sampleProject();
+  P.controllers[0].extraYaml = 'sensor: []';
+  const parsed = parsedFromFiles(genFiles(P));
+  assert.deepEqual(parsed.flatMap((p) => p.warnings), []); // metadata: no HA/guessed-scope warnings
+  const r = generateAutoProposal({ project: emptyProject(), imports: parsed, profileFromDeviceFn: profileFromDevice });
+  const Q = r.project;
+  assert.equal(Q.name, P.name);
+  assert.deepEqual(Q.floors, P.floors);
+  assert.deepEqual(Q.areas, P.areas);
+  assert.deepEqual(Q.ruleIR, P.ruleIR);
+  const normCtrl = (c) => [c.id, c.node, c.name, c.profile, c.pairs || null, c.address || '', c.web ?? null, c.area || '', c.extraYaml || ''];
+  assert.deepEqual(Q.controllers.map(normCtrl), P.controllers.map(normCtrl));
+  assert.deepEqual(Q.circuits.map(normCircuit), P.circuits.map(normCircuit));
+  assert.deepEqual(Q.inputs.map(normInput), P.inputs.map(normInput));
+  const inp = (ctrl, ch) => Q.inputs.find((i) => i.ctrl === ctrl && i.ch === ch);
+  assert.equal(inp('r1', 'in_07').single, 'toggle:r2_o07'); // cross-controller (HA) action
+  assert.equal(inp('r1', 'in_01').hold, 'scope:light:all:'); // HA scope action
+  assert.equal(inp('r1', 'in_08').hold, 'scope:light:all:');
+  assert.equal(inp('r2', 'in_01').hold, 'scope:light:floor:poddasze'); // floor scope, not whole house
+  assert.equal(inp('r2', 'in_02').double, 'scope:light:all:');
+  assert.equal(Q.circuits.find((c) => c.id === 'r1_o01').fuse, 'F11');
+  // re-import into the result changes nothing
+  const again = generateAutoProposal({ project: Q, imports: parsed, profileFromDeviceFn: profileFromDevice });
+  const d = diffProjects(Q, again.project);
+  assert.deepEqual([d.circuits, d.inputs, d.controllers, d.rules].map((x) => x.added.length + x.changed.length + x.removed.length), [0, 0, 0, 0]);
+});
+
+t('import do istniejącego sampleProject nie zmienia jego danych ani workspace', () => {
+  const P = sampleProject();
+  P.controllers[0].extraYaml = 'sensor: []';
+  P.workspace = { blocks: { languageVersion: 0, blocks: [{ type: 'ks_on_time', id: 'custom-block' }] } };
+  const parsed = parsedFromFiles(genFiles(P));
+  const r = generateAutoProposal({ project: P, imports: parsed, profileFromDeviceFn: profileFromDevice });
+  assert.equal(JSON.stringify(r.project.controllers), JSON.stringify(P.controllers));
+  assert.equal(JSON.stringify(r.project.circuits), JSON.stringify(P.circuits));
+  assert.equal(JSON.stringify(r.project.inputs), JSON.stringify(P.inputs));
+  assert.equal(JSON.stringify(r.project.areas), JSON.stringify(P.areas));
+  assert.equal(JSON.stringify(r.project.floors), JSON.stringify(P.floors));
+  assert.equal(JSON.stringify(r.project.ruleIR), JSON.stringify(P.ruleIR));
+  assert.deepEqual(r.project.workspace, P.workspace); // Blockly layout kept (rules unchanged)
+  assert.ok(!r.warnings.some((w) => w.includes('własny YAML z pliku różni się')));
+});
+
+t('niestandardowe ID sterownika i obwodu zachowane przy imporcie (nie fresh)', () => {
+  const P = emptyProject();
+  P.name = 'Custom';
+  P.areas = [{ id: 'salon', name: 'Salon', floor: 'parter' }];
+  P.controllers = [{ id: 'hall', node: 'boneio-hall', name: 'Hall', profile: 'boneio-8x10a-gen2', address: '', web: true }];
+  P.circuits = [{ id: 'hall_main_light', ctrl: 'hall', type: 'light', out: 'out_01', name: 'Sufit', area: 'salon', labels: ['oświetlenie'] }];
+  P.inputs = [{ ctrl: 'hall', ch: 'in_01', kind: 'button', name: 'Salon przycisk', area: 'salon', mode: 'local', toHA: true, single: 'toggle:hall_main_light', double: '', hold: '' }];
+  const parsed = parsedFromFiles(genFiles(P));
+  assert.equal(parsed[0].ctrlId, 'hall');
+  const r = generateAutoProposal({ project: emptyProject(), imports: parsed, profileFromDeviceFn: profileFromDevice });
+  assert.equal(r.project.controllers[0].id, 'hall');
+  assert.equal(r.project.circuits[0].id, 'hall_main_light');
+  assert.equal(r.project.inputs[0].single, 'toggle:hall_main_light');
+});
+
+t('genFiles nie duplikuje nagłówka własnego YAML', () => {
+  const P = sampleProject();
+  P.controllers[0].extraYaml = '# Własny YAML dla Rozdzielnica R1 — dołączany jako pakiet.\nsensor: []';
+  const own = genFiles(P).find((f) => f.path === 'konfigurator/boneio-r1_wlasne.yaml');
+  assert.equal(own.content.split('Własny YAML').length - 1, 1);
+  assert.match(own.content, /^# Własny YAML dla Rozdzielnica R1 — dołączany jako pakiet\.\nsensor: \[\]\n$/);
+});
+
+t('kolizja ID obwodu: nowe ID i przepisane odwołanie akcji', () => {
+  const P = emptyProject();
+  P.controllers = [{ id: 'x', node: 'boneio-x', name: 'X', profile: 'boneio-gen1-v07', pairs: {} }];
+  P.circuits = [{ id: 'r1_o01', ctrl: 'x', type: 'light', out: 'out_02', name: 'Zajęty', area: '', labels: ['oświetlenie'] }];
+  const parsed = {
+    node: 'boneio-r1', profile: 'boneio-gen1-v07', pairs: {}, areas: [], warnings: [], error: null,
+    outputs: [{ type: 'light', out: 'out_01', name: 'Sufit', area: '', espId: 'c_r1_o01', circuitId: 'r1_o01' }],
+    inputs: [{ id: 'in_01', kind: 'button', name: 'Przycisk', area: '', single: 'toggle:r1_o01', double: '', hold: '', mode: 'local', toHA: true }],
+  };
+  const r = generateAutoProposal({ project: P, imports: [parsed], profileFromDeviceFn: profileFromDevice });
+  const imported = r.project.circuits.find((c) => c.name === 'Sufit');
+  assert.ok(imported && imported.id !== 'r1_o01');
+  assert.equal(r.project.inputs.find((i) => i.ch === 'in_01').single, `toggle:${imported.id}`);
+});
+
+t('starsze pliki bez metadanych: akcje odtworzone z automatyzacji HA ks_', () => {
+  const P = sampleProject();
+  P.controllers[0].extraYaml = 'sensor: []';
+  const files = genFiles(P);
+  const legacy = parsedFromFiles(files, stripMeta);
+  assert.ok(legacy.flatMap((p) => p.warnings).some((w) => w.includes('Home Assistant'))); // sanity: old files lack the data
+  const haAutomations = parseYamlSubset(genHAAutomations(P));
+  haAutomations.push({
+    id: 'ks_b_r1_in_99_single', alias: '[Konfigurator] Duch',
+    triggers: [{ trigger: 'event', event_type: 'esphome.ks_button', event_data: { node: 'boneio-r1', input: 'in_99', click: 'single' } }],
+    actions: [{ action: 'esphome.boneio_r1_ks_r1_o01_toggle' }],
+  });
+  const r = generateAutoProposal({ project: emptyProject(), imports: legacy, haAutomations, profileFromDeviceFn: profileFromDevice });
+  const inp = (ctrl, ch) => r.project.inputs.find((i) => i.ctrl === ctrl && i.ch === ch);
+  assert.equal(inp('r1', 'in_07').single, 'toggle:r2_o07');
+  assert.equal(inp('r1', 'in_01').hold, 'scope:light:all:');
+  assert.equal(inp('r1', 'in_08').hold, 'scope:light:all:');
+  assert.equal(inp('r2', 'in_02').double, 'scope:light:all:');
+  const noc = r.project.ruleIR.find((x) => x.id === 'r_noc');
+  assert.ok(noc && noc.origin === 'auto');
+  assert.deepEqual(noc.trigger, { type: 'button', ctrl: 'r2', ch: 'in_02', click: 'hold' });
+  assert.deepEqual(noc.body[0], { do: 'scope', domain: 'light', cmd: 'off', scope: { kind: 'floor', id: 'parter' } });
+  assert.deepEqual(noc.body[1], { do: 'off', circuit: 'r2_o07' });
+  assert.ok(r.warnings.some((w) => w.includes('ks_b_r1_in_99_single') && w.includes('nie udało się odtworzyć')));
+});
+
+t('metadane niezgodne z ręcznie zmienionym YAML: ostrzeżenie i wygrywa YAML', () => {
+  const P = sampleProject();
+  const files = genFiles(P);
+  const r1 = files.find((f) => f.path === 'boneio-r1.yaml');
+  const changed = r1.content.replace('name: "Sufit"', 'name: "Sufit zmieniony"');
+  const parsed = parseEsphomeYaml(changed, null);
+  assert.ok(parsed.warnings.some((w) => w.includes('nie odpowiadają YAML')));
+  assert.equal(parsed.outputs.find((o) => o.out === 'out_01').name, 'Sufit zmieniony');
+  assert.equal(parsed.inputs.find((i) => i.id === 'in_01').hold, 'scope:light:all:'); // metadata bindings still applied
 });
 
 console.log(`${n} testów auto OK`);

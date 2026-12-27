@@ -1,5 +1,5 @@
 // "Start" wizard (for non-technical users), "Wdrożenie" (one-click deploy through the add-on) and "Ustawienia".
-import { PROFILES, outputs, inputs, slug, genFiles, secretsMap, genHASync, profileFromDevice, parseCircuitsCSV, validate } from './gen.js';
+import { PROFILES, outputs, inputs, slug, genFiles, secretsMap, genHASync, genHAAutomations, profileFromDevice, parseCircuitsCSV, validate } from './gen.js';
 import { buildFromWizard, ROOM_PRESETS, sampleProject } from './model.js';
 import { generateAutoProposal, parseEsphomeYaml, diffProjects, projectHash, applyRoomTemplate, applySuggestedRules } from './auto.js';
 import { server, api, follow } from './api.js';
@@ -63,6 +63,11 @@ async function fetchHaKeys(ctx) {
   return keys;
 }
 
+async function fetchHaAutomations() {
+  if (!server.on || !server.ha) return [];
+  try { const r = await api.get('api/ha/automations'); return Array.isArray(r) ? r : []; } catch { return []; }
+}
+
 async function parseYamlForImport(text) {
   if (server.on) {
     try { return await api.post('api/esphome/parse', { content: text }); } catch { /* fall back to local parser */ }
@@ -81,6 +86,7 @@ function selectedImports() {
 
 async function buildProposal(ctx) {
   const haKeys = await fetchHaKeys(ctx);
+  const haAutomations = await fetchHaAutomations();
   const hasWizardCtrl = W.controllers.length > 0;
   const hasFoundCtrl = (W.found || []).some((d) => profileFromDevice(d)?.profile);
   const imports = selectedImports();
@@ -94,6 +100,7 @@ async function buildProposal(ctx) {
     wizard: { name: W.name, floors: W.floors, controllers: W.controllers },
     imports,
     haKeys,
+    haAutomations,
     defaultProfile,
     profileFromDeviceFn: profileFromDevice,
   });
@@ -416,7 +423,7 @@ export function vDeploy(ctx) {
       <div class="row"><button class="btn" data-act="d-plan"${dis}>Pokaż zmiany</button><button class="btn" data-act="d-apply"${dis}>Zapisz pliki</button></div>${planHtml}</div>
     <div class="card"><h2>2. Sterowniki</h2><table class="tbl"><tbody>${ctrlRows}</tbody></table>
       <p class="hint">Pierwsze wgranie trwa kilka minut (kompilacja). Sterownik musi być w sieci; gdy ma dziś inną nazwę, wpisz jego adres IP w ustawieniach sterownika.</p></div>
-    <div class="card"><h2>3. Home Assistant</h2><p class="hint">Tworzy brakujące piętra, pokoje i etykiety, przypisuje urządzenia do pokoi i zapisuje automatyzacje z prefiksem <code>ks_</code> (stare z tym prefiksem usuwa, Twoich nie rusza).</p>
+    <div class="card"><h2>3. Home Assistant</h2><p class="hint">Tworzy brakujące piętra, pokoje i etykiety, przypisuje urządzenia do pokoi i zapisuje automatyzacje z prefiksem <code>ks_</code>. Automatyzacje ks_ spoza projektu pokazuje przed synchronizacją i usuwa je dopiero po Twoim potwierdzeniu; Twoich automatyzacji nie rusza.</p>
       ${addErrHtml}
       <div class="row wrap"><button class="btn" data-act="d-sync"${dis || (server.ha ? '' : ' disabled')}>Synchronizuj z Home Assistant</button>
       <button class="btn ghost" data-act="d-list-ha-backups"${server.ha ? '' : ' disabled'}>Pokaż kopie automatyzacji ks_</button></div>
@@ -429,7 +436,7 @@ const findHa = (devs, c) => devs.find((d) => (d.name || '').toLowerCase() === c.
 
 function payload(ctx) {
   const p = ctx.P();
-  return { files: genFiles(p).map(({ path, content }) => ({ path, content })), secrets: secretsMap(p, ctx.keyFor) };
+  return { files: genFiles(p).map(({ path, content }) => ({ path, content })), secrets: secretsMap(p, ctx.keyFor), project: p };
 }
 
 async function step(ctx, label, fn) {
@@ -460,11 +467,13 @@ async function ensureFilesWritten(ctx, force = []) {
   return pl;
 }
 
-// Copy the server-side project before the UI replaces it wholesale (auto setup / AI / wizard).
+// Copy the browser's current project before the UI replaces it wholesale
+// (auto setup / AI / wizard). The server file may lag behind autosave, so the
+// current project is sent with the request and backed up verbatim.
 async function backupBeforeReplace(ctx) {
   if (!server.on) return true;
   try {
-    await api.post('api/backups/projects/before-replace');
+    await api.post('api/backups/projects/before-replace', ctx.P());
     return true;
   } catch (e) {
     ctx.toast(`Nie udało się utworzyć kopii projektu przed zastąpieniem — przerwano (${e.body || e.message})`);
@@ -511,8 +520,13 @@ async function addToHa(ctx, c) {
   }
 }
 
-async function sync(ctx) {
-  const r = await api.post('api/ha/sync', genHASync(ctx.P()));
+function staleKsAutomations(ctx, existing) {
+  const wanted = new Set([...genHAAutomations(ctx.P()).matchAll(/^- id: (ks_\S+)/gm)].map((m) => m[1]));
+  return (existing || []).map((c) => c && c.id).filter((id) => id && !wanted.has(id));
+}
+
+async function sync(ctx, opts = {}) {
+  const r = await api.post('api/ha/sync', { ...genHASync(ctx.P()), confirm_delete_stale: !!opts.confirmDeleteStale });
   logLines(r.log.map((x) => `  ${x}`));
   const missing = r.log.filter((x) => x.includes('nie ma jeszcze w HA'));
   if (missing.length) say(`Home Assistant zsynchronizowany częściowo — brakuje sterownika w HA: ${missing.join('; ')}`);
@@ -548,9 +562,11 @@ async function doAll(ctx) {
       ? 'Dodanie brakujących sterowników do Home Assistant oraz synchronizacja pięter, pokoi, etykiet i automatyzacji ks_.'
       : 'Brak połączenia z Home Assistant — krok HA zostanie pominięty; wynik będzie częściowy.',
   ].join('</li><li>');
+  const staleKs = server.ha ? staleKsAutomations(ctx, await fetchHaAutomations()) : [];
   const confirmed = await ctx.ask(`<h2>Wdrożyć zmiany?</h2>
     <p><b>Pliki do zapisania:</b></p>${summaryFiles}
     ${foreign.length ? `<p class="hint warn">Pliki pisane ręcznie (${foreign.map(ctx.h).join(', ')}) zostaną zastąpione; ich kopie trafią do <code>.konfigurator-kopie</code>.</p>` : ''}
+    ${staleKs.length ? `<p class="hint warn">Automatyzacje ks_ w HA spoza tego projektu zostaną <b>usunięte</b>: ${staleKs.map(ctx.h).join(', ')}. Potwierdzenie poniżej usuwa też je — bez potwierdzenia ich nie usuwamy.</p>` : ''}
     <p><b>Kolejne kroki:</b></p><ul><li>${summarySteps}</li></ul>
     <p class="hint">Nic nie zostanie zapisane ani wgrane, dopóki nie potwierdzisz.</p>`);
   if (!confirmed) return say('Przerwano przed zapisem — nic nie zapisano ani nie wgrano');
@@ -591,7 +607,7 @@ async function doAll(ctx) {
     }
   }
   if (!allAdded || D.addErrors.length) partial.push(`nie dodano do HA: ${D.addErrors.length} sterowników`);
-  const syncLog = await step(ctx, 'Synchronizuję HA…', () => sync(ctx));
+  const syncLog = await step(ctx, 'Synchronizuję HA…', () => sync(ctx, { confirmDeleteStale: staleKs.length > 0 }));
   const missingInHa = (syncLog || []).filter((x) => x.includes('nie ma jeszcze w HA'));
   if (missingInHa.length) partial.push(`brak sterownika w HA podczas synchronizacji: ${missingInHa.join('; ')}`);
   await haDevices();
@@ -868,7 +884,18 @@ export function onClick(ctx, b) {
       await job(ctx, 'install', node);
     }); return true;
     case 'd-add': run('Dodaję do HA…', async () => { await addToHa(ctx, ctx.P().controllers.find((c) => c.node === b.dataset.n)); await haDevices(); }); return true;
-    case 'd-sync': run('Synchronizuję HA…', () => sync(ctx)); return true;
+    case 'd-sync': run('Synchronizuję HA…', async () => {
+      const stale = staleKsAutomations(ctx, await fetchHaAutomations());
+      let confirmDelete = false;
+      if (stale.length) {
+        confirmDelete = await ctx.ask(`<h2>Automatyzacje ks_ spoza projektu</h2>
+          <p>Te automatyzacje ks_ są w Home Assistant, ale nie ma ich w projekcie (nie udało się ich odtworzyć albo zostały usunięte z projektu):</p>
+          <ul>${stale.map((id) => `<li><code>${ctx.h(id)}</code></li>`).join('')}</ul>
+          <p><b>OK</b> = usuń je przy synchronizacji. <b>Anuluj</b> = zachowaj je w HA (synchronizacja bez usuwania).</p>`);
+        if (!confirmDelete) say(`Zachowano automatyzacje ks_ spoza projektu: ${stale.join(', ')}`);
+      }
+      await sync(ctx, { confirmDeleteStale: confirmDelete });
+    }); return true;
     case 'd-list-ha-backups': {
       const list = document.getElementById('ha-backups-list');
       if (!list) return true;
@@ -941,7 +968,8 @@ export function onClick(ctx, b) {
     case 's-import-yaml-apply': {
       if (!D.yamlImport) return ctx.toast('Najpierw przeanalizuj plik YAML'), true;
       const parsed = D.yamlImport;
-      const proposal = generateAutoProposal({ project: ctx.P(), imports: [parsed] });
+      fetchHaAutomations().then((haAutomations) => {
+      const proposal = generateAutoProposal({ project: ctx.P(), imports: [parsed], haAutomations });
       const d = diffProjects(ctx.P(), proposal.project);
       const warnHtml = proposal.warnings.length
         ? `<ul>${proposal.warnings.map((w) => `<li>${ctx.h(w)}</li>`).join('')}</ul>` : '<p>Brak ostrzeżeń.</p>';
@@ -957,6 +985,7 @@ export function onClick(ctx, b) {
           if (el) el.innerHTML = '';
           ctx.toast('Zaimportowano plik ESPHome');
         }
+      });
       });
       return true;
     }

@@ -7,7 +7,7 @@
 // "both undefined". Missing fields of a matched controller are filled from
 // HA / wizard / imported files; user settings are never overwritten, device
 // types are never guessed, and re-running on an applied proposal adds nothing.
-import { profileOf, outputs, inputs, pairOf, pairMode, slug, validate } from './gen.js';
+import { profileOf, outputs, inputs, pairOf, pairMode, slug, validate, stripOwnYamlHeader, predictedEntity } from './gen.js';
 import { emptyProject } from './model.js';
 
 const clone = (v) => structuredClone(v);
@@ -282,6 +282,23 @@ function dumpFragment(section, items) {
 // ============================================================================
 // Client-side ESPHome parser — same output shape as app/esphome_yaml.py
 // ============================================================================
+const META_BEGIN = '# --- KONFIGURATOR META BEGIN ---';
+const META_END = '# --- KONFIGURATOR META END ---';
+export function extractMeta(text) {
+  const chunks = []; let inside = false;
+  for (const line of String(text).split(/\r?\n/)) {
+    const t = line.trim();
+    if (t === META_BEGIN) { inside = true; chunks.length = 0; continue; }
+    if (t === META_END) { inside = false; break; }
+    if (inside) chunks.push(line.startsWith('# ') ? line.slice(2) : line.replace(/^#/, ''));
+  }
+  if (!chunks.length) return null;
+  try {
+    const data = JSON.parse(chunks.join(''));
+    return data && typeof data === 'object' && data.v === 1 ? data : null;
+  } catch { return null; }
+}
+
 export function parseEsphomeYaml(text, extraPackageText = null, extraPackagePath = null) {
   const warnings = [];
   let data;
@@ -366,7 +383,7 @@ export function parseEsphomeYaml(text, extraPackageText = null, extraPackagePath
     return m ? `out_${pad2(parseInt(m[1], 10))}` : null;
   }
 
-  const circuits = []; const entityToCircuit = {}; const unparsed = {};
+  const circuits = []; const entityToCircuit = {}; const unparsed = {}; const ctrlCandidates = new Set();
   function addCircuit(section, item, type) {
     const eid = plainStr(item.id) || '';
     const [devName, area] = devInfo(item);
@@ -405,8 +422,14 @@ export function parseEsphomeYaml(text, extraPackageText = null, extraPackagePath
       circ.out = out;
       const restore = plainStr(item.restore_mode); if (restore) circ.restore = restore;
     }
+    const devIdRaw = plainStr(item.device_id) || '';
+    if (devIdRaw) circ.devId = devIdRaw;
     const m = eid.match(/^c_(.+)$/);
-    circ.circuitId = m ? m[1] : null;
+    circ.circuitId = m ? m[1] : (devIdRaw.startsWith('dev_') ? devIdRaw.slice(4) || null : null);
+    if (circ.circuitId) {
+      const pref = circ.circuitId.replace(/_o\d+(?:_\d+)?$/, '');
+      if (pref && pref !== circ.circuitId) ctrlCandidates.add(pref);
+    }
     circuits.push(circ);
     if (eid) entityToCircuit[eid] = circ.circuitId || eid;
   }
@@ -519,9 +542,15 @@ export function parseEsphomeYaml(text, extraPackageText = null, extraPackagePath
     if (item.disabled_by_default === true) continue;
     if (!/^in_\d+$/.test(iid)) { warnings.push(`Wejście "${plainStr(item.name) || iid}": nietypowy identyfikator — pominięto`); continue; }
     let [devName, area] = devInfo(item);
+    const directDev = plainStr(item.device_id) || '';
+    if (directDev.startsWith('dev_')) {
+      const dm = directDev.slice(4).match(/^(.+)_(in_\d+)$/);
+      if (dm) ctrlCandidates.add(dm[1]);
+    }
     if (!devName && !area) {
       for (const [did, dinfo] of Object.entries(devices)) {
         if (did.endsWith(`_${iid}`)) {
+          if (did.startsWith('dev_')) { const dm = did.slice(4).match(/^(.+)_(in_\d+)$/); if (dm) ctrlCandidates.add(dm[1]); }
           devName = dinfo.name || null;
           const aesp = dinfo.area_id || '';
           area = areasByEsp[aesp] ? areasByEsp[aesp].id : (aesp.startsWith('a_') ? aesp.slice(2) : aesp);
@@ -575,6 +604,92 @@ export function parseEsphomeYaml(text, extraPackageText = null, extraPackagePath
     inputsOut.push(rec);
   }
 
+  // --- embedded configurator metadata: enrich what YAML cannot express ---
+  // YAML values win on conflict; conflicts produce one mismatch warning.
+  let metaInfo = { meta: null, metaMismatch: false, floors: [], ruleIR: [], projectName: null, settings: {}, ctrlId: ctrlCandidates.size === 1 ? [...ctrlCandidates][0] : null };
+  {
+    const meta = extractMeta(text);
+    if (meta) {
+      const metaCtrl = (meta.ctrl && typeof meta.ctrl === 'object') ? meta.ctrl : {};
+      if (metaCtrl.node && node && metaCtrl.node !== node) {
+        warnings.push('Metadane Konfiguratora w pliku pochodzą z innego sterownika — zignorowano je, odtworzono konfigurację z samego YAML');
+      } else {
+        metaInfo = {
+          meta, metaMismatch: false,
+          floors: Array.isArray(meta.floors) ? meta.floors.filter((f) => f && f.id).map((f) => clone(f)) : [],
+          ruleIR: Array.isArray(meta.ruleIR) ? clone(meta.ruleIR) : [],
+          projectName: typeof meta.projectName === 'string' ? meta.projectName : null,
+          settings: (meta.settings && typeof meta.settings === 'object') ? clone(meta.settings) : {},
+          ctrlId: metaCtrl.id || metaInfo.ctrlId,
+        };
+        let mismatch = 0;
+        const metaAreaById = Object.fromEntries((meta.areas || []).filter((a) => a && a.id).map((a) => [a.id, a]));
+        for (const rec of areasOut) {
+          const ma = metaAreaById[rec.id];
+          if (!ma) continue;
+          if (ma.floor) rec.floorId = ma.floor;
+          if (ma.name && rec.name && ma.name !== rec.name) mismatch++;
+        }
+        const metaByOut = {};
+        for (const mc of (meta.circuits || [])) if (mc && mc.out && !metaByOut[mc.out]) metaByOut[mc.out] = mc;
+        const matchedOuts = new Set();
+        for (const circ of circuits) {
+          const mc = metaByOut[circ.out];
+          if (!mc) { mismatch++; continue; }
+          matchedOuts.add(circ.out);
+          if (mc.type && circ.type && mc.type !== circ.type) { mismatch++; continue; }
+          if (mc.name && circ.name && mc.name !== circ.name) mismatch++;
+          if (mc.area && circ.area && mc.area !== circ.area) mismatch++;
+          if (circ.type === 'cover') {
+            if (mc.out2 && circ.out2 && mc.out2 !== circ.out2) mismatch++;
+            for (const k of ['open_s', 'close_s']) {
+              if (mc[k] !== undefined && mc[k] !== null && circ[k] !== undefined && circ[k] !== null && Number(mc[k]) !== Number(circ[k])) mismatch++;
+            }
+          }
+          if (mc.restore && circ.restore && mc.restore !== circ.restore) mismatch++;
+          if (mc.id) circ.circuitId = mc.id;
+          for (const k of ['labels', 'fuse', 'restore', 'deviceClass']) {
+            if (!(k in mc) || mc[k] === undefined || mc[k] === null) continue;
+            if ((k === 'restore' || k === 'deviceClass') && circ[k] && mc[k] !== circ[k]) continue;
+            circ[k] = clone(mc[k]);
+          }
+          if (circ.type === 'cover') for (const k of ['open_s', 'close_s']) if (circ[k] === undefined && mc[k] !== undefined) circ[k] = mc[k];
+        }
+        mismatch += Object.keys(metaByOut).filter((o) => !matchedOuts.has(o)).length;
+        if ((meta.circuits || []).length) {
+          const corder = Object.fromEntries((meta.circuits || []).filter((mc) => mc && mc.out).map((mc, i) => [mc.out, i]));
+          circuits.sort((a, b) => (corder[a.out] ?? 999) - (corder[b.out] ?? 999));
+        }
+        const metaInByCh = {};
+        for (const mi of (meta.inputs || [])) { const ch = mi && (mi.ch || mi.id); if (ch && !metaInByCh[ch]) metaInByCh[ch] = mi; }
+        const matchedCh = new Set();
+        for (const inp of inputsOut) {
+          const mi = metaInByCh[inp.id];
+          if (!mi) { mismatch++; continue; }
+          matchedCh.add(inp.id);
+          if (mi.name && inp.name && mi.name !== inp.name) mismatch++;
+          if (mi.area && inp.area && mi.area !== inp.area) mismatch++;
+          if (mi.kind && inp.kind && mi.kind !== inp.kind) { mismatch++; continue; }
+          const prefix = `Przycisk "${inp.name}"`;
+          for (let wi = warnings.length - 1; wi >= 0; wi--) if (warnings[wi].startsWith(prefix)) warnings.splice(wi, 1);
+          for (const g of ['single', 'double', 'hold']) if (g in mi) inp[g] = mi[g] || '';
+          if ('mode' in mi && mi.mode) inp.mode = mi.mode;
+          if ('toHA' in mi) inp.toHA = Boolean(mi.toHA);
+          if (inp.kind === 'contact' && mi.deviceClass) inp.deviceClass = mi.deviceClass;
+        }
+        mismatch += Object.keys(metaInByCh).filter((c) => !matchedCh.has(c)).length;
+        if ((meta.inputs || []).length) {
+          const iorder = Object.fromEntries((meta.inputs || []).filter((mi) => mi && (mi.ch || mi.id)).map((mi, i) => [mi.ch || mi.id, i]));
+          inputsOut.sort((a, b) => (iorder[a.id] ?? 999) - (iorder[b.id] ?? 999));
+        }
+        if (mismatch) {
+          metaInfo.metaMismatch = true;
+          warnings.push('Metadane Konfiguratora w pliku nie odpowiadają YAML (plik mógł zostać ręcznie zmieniony) — zachowano wartości z YAML tam, gdzie się różnią; sprawdź import');
+        }
+      }
+    }
+  }
+
   let address = null;
   for (const sec of ['ethernet', 'wifi']) {
     const block = data[sec];
@@ -591,7 +706,8 @@ export function parseEsphomeYaml(text, extraPackageText = null, extraPackagePath
   }
   const extraParts = [];
   if (extraPackageText !== null && extraPackageText !== undefined) {
-    if (String(extraPackageText).trim()) extraParts.push(String(extraPackageText).replace(/\s+$/, ''));
+    const strippedExtra = stripOwnYamlHeader(String(extraPackageText));
+    if (strippedExtra) extraParts.push(strippedExtra);
   } else if (wlasneRef) {
     warnings.push(`Plik dołącza własny YAML (${wlasneRef}), ale nie dołączono jego treści — odtwórz go z katalogu ESPHome (skan katalogu robi to automatycznie)`);
   }
@@ -613,6 +729,9 @@ export function parseEsphomeYaml(text, extraPackageText = null, extraPackagePath
     node, name: friendly, profile, source, address, web, pairs,
     areas: areasOut, outputs: circuits, inputs: inputsOut,
     extraYaml, warnings, extraPackagePath: extraPackagePath || null, error: null,
+    ctrlId: metaInfo.ctrlId, floors: metaInfo.floors, ruleIR: metaInfo.ruleIR,
+    projectName: metaInfo.projectName, settings: metaInfo.settings,
+    meta: metaInfo.meta, metaMismatch: metaInfo.metaMismatch,
   };
   if (profile === 'generic-esp32') { result.gpioOut = gpioOut; result.gpioIn = gpioIn; }
   const ctrlAreaName = plainStr(esp.area);
@@ -674,7 +793,7 @@ function takeOut(P, preferCtrlId = null) {
     const used = usedOuts(P, c.id);
     for (let p = 1; p <= 16; p++) {
       if (pairMode(c, p) === 'cover' && !used.has(`out_${pad2(2 * p - 1)}`) && !used.has(`out_${pad2(2 * p)}`)) {
-        c.pairs[p] = 'output';
+        c.pairs = { ...(c.pairs || {}), [p]: 'output' };
         return takeOut(P, preferCtrlId);
       }
     }
@@ -862,15 +981,22 @@ function mergeCtrlFields(existing, incoming) {
   }
   if (existing.web === undefined && incoming.web !== undefined) existing.web = incoming.web;
   if (incoming.pairs) {
-    existing.pairs = { ...(existing.pairs || {}) };
-    for (const [k, v] of Object.entries(incoming.pairs)) if (existing.pairs[k] === undefined) existing.pairs[k] = v;
+    // Only cover pairs are meaningful to fill: a missing pair already means
+    // plain outputs, so re-adding every 'output' pair (as parsed from the
+    // package file list) would mutate an unchanged project on re-import.
+    const coverEntries = Object.entries(incoming.pairs).filter(([, v]) => v === 'cover');
+    if (coverEntries.length) {
+      existing.pairs = { ...(existing.pairs || {}) };
+      for (const [k, v] of coverEntries) if (existing.pairs[k] === undefined) existing.pairs[k] = v;
+    }
   }
   if (isEmpty(existing.extraYaml) && incoming.extraYaml) existing.extraYaml = incoming.extraYaml;
 }
 function addCtrl(P, incoming) {
   const c = clone(incoming);
   if (!c.id || P.controllers.some((x) => x.id === c.id)) c.id = freshCtrlId(P);
-  c.pairs = { ...(c.pairs || {}) };
+  if (c.pairs && Object.keys(c.pairs).length) c.pairs = { ...c.pairs };
+  else delete c.pairs;
   P.controllers.push(c);
   return c;
 }
@@ -903,10 +1029,217 @@ function ensureArea(P, name, floorId, preferredId = null) {
   P.areas.push(a);
   return a;
 }
+// ============================================================================
+// Legacy HA reconstruction: ks_ automations -> button bindings / ruleIR
+// ============================================================================
+const HA_CMDS = new Set(['toggle', 'on', 'off', 'open', 'close', 'stop', 'up', 'down']);
+function haMapCircuit(raw, P, circuitMap) {
+  if (!raw) return null;
+  if (circuitMap && circuitMap[raw]) return circuitMap[raw];
+  return P.circuits.some((c) => c.id === raw) ? raw : null;
+}
+function haMapArea(v, P) {
+  if (!v) return null;
+  const hit = P.areas.find((a) => a.id === v || slug(a.name) === v || slug(a.id) === v);
+  return hit ? hit.id : null;
+}
+function haMapFloor(v, P) {
+  if (!v) return null;
+  const hit = P.floors.find((f) => f.id === v || slug(f.name) === v || slug(f.id) === v);
+  return hit ? hit.id : null;
+}
+function haCircuitByEntity(eid, P) {
+  return P.circuits.find((c) => predictedEntity(P, c) === eid) || null;
+}
+function haCondFrom(cond, P, circuitMap) {
+  if (Array.isArray(cond)) {
+    if (!cond.length) return null;
+    if (cond.length === 1) return haCondFrom(cond[0], P, circuitMap);
+    let acc = haCondFrom(cond[0], P, circuitMap);
+    for (let i = 1; i < cond.length; i++) {
+      const next = haCondFrom(cond[i], P, circuitMap);
+      if (!acc || !next) return null;
+      acc = { type: 'and', a: acc, b: next };
+    }
+    return acc;
+  }
+  if (!cond || typeof cond !== 'object') return null;
+  const kind = cond.condition;
+  if (kind === 'state') {
+    const c = haCircuitByEntity(cond.entity_id, P);
+    return c ? { type: 'is', circuit: c.id, state: cond.state === 'off' ? 'off' : 'on' } : null;
+  }
+  if (kind === 'template') return { type: 'ha' };
+  if (kind === 'not') {
+    const a = haCondFrom(cond.conditions, P, circuitMap);
+    return a ? { type: 'not', a } : null;
+  }
+  if (kind === 'and' || kind === 'or') {
+    const cs = Array.isArray(cond.conditions) ? cond.conditions : [];
+    if (cs.length < 2) return null;
+    const a = haCondFrom(cs[0], P, circuitMap); const b = haCondFrom(cs.slice(1), P, circuitMap);
+    return a && b ? { type: kind, a, b } : null;
+  }
+  return null;
+}
+function haStmtsFrom(act, P, circuitMap) {
+  if (!act || typeof act !== 'object') return null;
+  if ('if' in act) {
+    const cond = haCondFrom(act.if, P, circuitMap);
+    if (!cond) return null;
+    const then = [];
+    for (const a of act.then || []) { const s = haStmtsFrom(a, P, circuitMap); if (!s) return null; then.push(...s); }
+    const els = [];
+    for (const a of act.else || []) { const s = haStmtsFrom(a, P, circuitMap); if (!s) return null; els.push(...s); }
+    return [{ do: 'if', cond, then, else: els }];
+  }
+  if ('delay' in act) {
+    const d = act.delay;
+    if (d && typeof d === 'object') {
+      if (d.milliseconds !== undefined) return [{ do: 'delay', s: Number(d.milliseconds) / 1000 }];
+      if (d.seconds !== undefined) return [{ do: 'delay', s: Number(d.seconds) }];
+      if (d.minutes !== undefined) return [{ do: 'delay', s: Number(d.minutes) * 60 }];
+      return null;
+    }
+    const n = Number(d);
+    return Number.isFinite(n) ? [{ do: 'delay', s: n }] : null;
+  }
+  const service = String(act.action || act.service || '');
+  if (!service) return null;
+  if (service.startsWith('esphome.')) {
+    const m = service.match(/^esphome\.(.+)_ks_(.+)$/);
+    if (!m) return null;
+    const rest = m[2];
+    const known = [...new Set([...Object.keys(circuitMap || {}), ...P.circuits.map((c) => c.id)])].sort((a, b) => b.length - a.length);
+    let cid = null; let cmd = null;
+    for (const k of known) {
+      if (rest.startsWith(`${k}_`) && HA_CMDS.has(rest.slice(k.length + 1))) { cid = k; cmd = rest.slice(k.length + 1); break; }
+    }
+    if (!cid) {
+      const i = rest.lastIndexOf('_');
+      if (i > 0 && HA_CMDS.has(rest.slice(i + 1))) { cid = rest.slice(0, i); cmd = rest.slice(i + 1); }
+    }
+    if (!cid || !cmd) return null;
+    const mapped = haMapCircuit(cid, P, circuitMap);
+    if (!mapped) return null;
+    if (['toggle', 'on', 'off'].includes(cmd)) return [{ do: cmd, circuit: mapped }];
+    return [{ do: 'cover', circuit: mapped, cmd }];
+  }
+  const [domain, verb] = service.split('.');
+  if (!['light', 'switch', 'cover'].includes(domain)) return null;
+  const target = (act.target && typeof act.target === 'object') ? act.target : {};
+  const scopeStmt = (kind, id) => {
+    if (domain === 'light') return [{ do: 'scope', domain: 'light', cmd: verb === 'turn_on' ? 'on' : 'off', scope: { kind, id } }];
+    if (domain === 'cover') return [{ do: 'scope', domain: 'cover', cmd: verb === 'open_cover' ? 'open' : 'close', scope: { kind, id } }];
+    return null;
+  };
+  if (target.area_id) { const id = haMapArea(target.area_id, P); return id ? scopeStmt('area', id) : null; }
+  if (target.floor_id) { const id = haMapFloor(target.floor_id, P); return id ? scopeStmt('floor', id) : null; }
+  const entities = target.entity_id === undefined ? [] : (Array.isArray(target.entity_id) ? target.entity_id : [target.entity_id]);
+  if (entities.length === 1 && entities[0] === 'all') return scopeStmt('all', '');
+  if (!entities.length) return null;
+  const out = [];
+  for (const eid of entities) {
+    const c = haCircuitByEntity(String(eid), P);
+    if (!c) return null;
+    if (domain === 'cover') {
+      const cmd = { open_cover: 'open', close_cover: 'close', stop_cover: 'stop' }[verb];
+      if (!cmd) return null;
+      out.push({ do: 'cover', circuit: c.id, cmd });
+    } else {
+      const cmd = { turn_on: 'on', turn_off: 'off', toggle: 'toggle' }[verb];
+      if (!cmd) return null;
+      out.push({ do: cmd, circuit: c.id });
+    }
+  }
+  return out;
+}
+function haTriggerFrom(config, P, circuitMap) {
+  const raw = config.triggers || config.trigger;
+  const list = Array.isArray(raw) ? raw : (raw ? [raw] : []);
+  for (const t of list) {
+    if (!t || typeof t !== 'object') continue;
+    const kind = t.trigger || t.platform;
+    if (kind === 'event') {
+      if (t.event_type === 'esphome.ks_button') {
+        const data = t.event_data || {};
+        const ctrl = P.controllers.find((c) => c.node === data.node) || null;
+        if (ctrl && data.input && ['single', 'double', 'hold'].includes(data.click)) {
+          return { type: 'button', ctrl: ctrl.id, ch: data.input, click: data.click };
+        }
+        return null;
+      }
+      if (t.event_type === 'esphome.ks_state') {
+        const data = t.event_data || {};
+        const cid = haMapCircuit(data.circuit, P, circuitMap);
+        if (cid && ['on', 'off'].includes(data.state)) return { type: 'state', circuit: cid, to: data.state };
+        return null;
+      }
+      continue;
+    }
+    if (kind === 'time') {
+      const at = String(t.at || '');
+      const m = at.match(/^(\d{1,2}):(\d{2})/);
+      if (m) return { type: 'time', h: Number(m[1]), m: Number(m[2]) };
+      continue;
+    }
+  }
+  return null;
+}
+function haBindingFromStmt(s) {
+  if (!s) return null;
+  if (['toggle', 'on', 'off'].includes(s.do) && s.circuit) return `${s.do}:${s.circuit}`;
+  if (s.do === 'cover' && s.circuit) {
+    const verb = { up: 'cover_up', open: 'cover_up', down: 'cover_down', close: 'cover_down' }[s.cmd];
+    return verb ? `${verb}:${s.circuit}` : null;
+  }
+  if (s.do === 'scope' && s.scope) {
+    if (s.domain === 'light' && s.cmd === 'off') return `scope:light:${s.scope.kind}:${s.scope.id || ''}`;
+    if (s.domain === 'cover' && s.cmd === 'close') return `scope:cover:${s.scope.kind}:${s.scope.id || ''}`;
+  }
+  return null;
+}
+/** Rebuild button bindings / block rules from HA ks_ automation configs (read-only).
+ * Fills only empty binding slots and adds rules whose id is not already present;
+ * automations it cannot map are returned in `unmapped` (callers keep them in HA). */
+export function reconstructHaAutomations(P, automations, circuitMap = {}) {
+  const unmapped = [];
+  for (const config of automations || []) {
+    if (!config || typeof config !== 'object') continue;
+    const aid = String(config.id || '');
+    if (!aid.startsWith('ks_')) continue;
+    const trigger = haTriggerFrom(config, P, circuitMap);
+    const actions = config.actions || config.action;
+    if (!trigger || !Array.isArray(actions)) { unmapped.push(aid); continue; }
+    const stmts = []; let ok = true;
+    for (const act of actions) {
+      const s = haStmtsFrom(act, P, circuitMap);
+      if (!s) { ok = false; break; }
+      stmts.push(...s);
+    }
+    if (!ok || !stmts.length) { unmapped.push(aid); continue; }
+    const ruleId = aid.slice(3);
+    if (trigger.type === 'button' && ruleId.startsWith('b_')) {
+      const inp = P.inputs.find((i) => i.ctrl === trigger.ctrl && i.ch === trigger.ch);
+      const binding = stmts.length === 1 ? haBindingFromStmt(stmts[0]) : null;
+      if (binding && inp) {
+        if (isEmpty(inp[trigger.click])) inp[trigger.click] = binding;
+        continue;
+      }
+      if (!inp) { unmapped.push(aid); continue; }
+      // Multi-statement / unbindable shape: preserve it as a rule below.
+    }
+    if (P.ruleIR.some((r) => r.id === ruleId)) continue;
+    const title = String(config.alias || ruleId).replace(/^\[Konfigurator\]\s*/, '');
+    P.ruleIR.push({ id: ruleId, origin: 'auto', title, trigger, body: stmts });
+  }
+  return { unmapped };
+}
+
 export function generateAutoProposal(opts = {}) {
   const {
     project: existingProject = null, found = [], haAreas = [], haFloors = [],
-    wizard = null, imports = [], haKeys = {}, templateRooms = [],
+    wizard = null, imports = [], haKeys = {}, haAutomations = [], templateRooms = [],
     templateCounts = { lights: 1, sockets: 0, covers: 0, buttons: 1 },
     defaultProfile = null, profileFromDeviceFn = null,
   } = opts;
@@ -916,6 +1249,7 @@ export function generateAutoProposal(opts = {}) {
   P.floors ||= []; P.areas ||= []; P.controllers ||= []; P.circuits ||= []; P.inputs ||= []; P.ruleIR ||= [];
   if (!P.floors.length) P.floors.push({ id: 'parter', name: 'Parter', level: 0 });
   const baseHash = projectHash(existingProject || P);
+  const existingBlockRules = stableStringify((existingProject?.ruleIR || []).filter((r) => r.origin !== 'auto'));
 
   // --- Floors and areas from HA (real floor names; rooms only, no invented circuits)
   const floorByHaId = new Map((haFloors || []).map((f) => [f.floor_id, f]));
@@ -952,39 +1286,97 @@ export function generateAutoProposal(opts = {}) {
     else addCtrl(P, wc);
   }
 
-  // --- Imported ESPHome files
+  // --- Imported ESPHome files (two phases: controllers/circuits first, then
+  // bindings, so cross-controller actions resolve against every file)
+  const validImports = [];
   for (const parsed of imports || []) {
     if (!parsed || parsed.error) { if (parsed?.error) warnings.push(String(parsed.error)); continue; }
     for (const w of parsed.warnings || []) warnings.push(`${parsed.node || 'plik'}: ${w}`);
-    const areaMap = {};
-    for (const a of parsed.areas || []) {
-      const rec = ensureArea(P, a.name, P.floors[0]?.id, a.id || null);
-      if (a.id) areaMap[a.id] = rec.id;
-      areaMap[a.name] = rec.id;
-    }
-    const resolveArea = (areaId) => {
-      if (!areaId) return '';
-      if (areaMap[areaId]) return areaMap[areaId];
-      const byId = P.areas.find((a) => a.id === areaId);
-      if (byId) return byId.id;
-      const rec = { id: areaId, name: areaId, floor: P.floors[0]?.id || 'parter' };
+    validImports.push(parsed);
+  }
+  const startedEmpty = !(existingProject?.controllers?.length || existingProject?.circuits?.length || existingProject?.inputs?.length);
+  if (startedEmpty) {
+    const named = validImports.find((p) => p.projectName);
+    if (named && (!P.name || P.name === 'Nowy dom')) P.name = named.projectName;
+    const withSettings = validImports.find((p) => p.settings && Object.keys(p.settings).length);
+    if (withSettings) for (const k of ['esphomeMin', 'timezone', 'timing']) if (withSettings.settings[k] !== undefined) P.settings[k] = clone(withSettings.settings[k]);
+  }
+  const floorMap = {};
+  const ensureImportFloor = (f) => {
+    if (!f?.id && !f?.name) return null;
+    const byId = f.id ? P.floors.find((x) => x.id === f.id) : null;
+    if (byId) { floorMap[f.id] = byId.id; return byId.id; }
+    const byName = f.name ? P.floors.find((x) => x.name.toLowerCase() === String(f.name).toLowerCase()) : null;
+    if (byName) { if (f.id) floorMap[f.id] = byName.id; return byName.id; }
+    const rec = { id: (f.id && !P.floors.some((x) => x.id === f.id)) ? f.id : freshSlugId(P.floors, f.name || f.id), name: f.name || f.id, level: f.level ?? P.floors.length };
+    P.floors.push(rec);
+    if (f.id) floorMap[f.id] = rec.id;
+    return rec.id;
+  };
+  for (const parsed of validImports) for (const f of parsed.floors || []) ensureImportFloor(f);
+  const areaMapGlobal = {};
+  const resolveImportArea = (a) => {
+    if (!a?.id && !a?.name) return null;
+    let rec = a.name ? P.areas.find((x) => x.name.toLowerCase() === String(a.name).toLowerCase()) : null;
+    if (!rec && a.id) rec = P.areas.find((x) => x.id === a.id) || null;
+    const wantFloor = a.floorId || a.floor;
+    const floorId = wantFloor ? (floorMap[wantFloor] || (P.floors.some((f) => f.id === wantFloor) ? wantFloor : P.floors[0]?.id)) : P.floors[0]?.id;
+    if (!rec) {
+      rec = { id: (a.id && !P.areas.some((x) => x.id === a.id)) ? a.id : freshSlugId(P.areas, a.name || a.id), name: a.name || a.id, floor: floorId };
       P.areas.push(rec);
-      areaMap[areaId] = rec.id;
-      return rec.id;
-    };
+    } else if (!rec.floor && floorId) rec.floor = floorId;
+    if (a.id) areaMapGlobal[a.id] = rec.id;
+    if (a.name) areaMapGlobal[a.name] = rec.id;
+    return rec;
+  };
+  for (const parsed of validImports) for (const a of parsed.meta?.areas || []) resolveImportArea(a);
+  for (const parsed of validImports) for (const a of parsed.areas || []) resolveImportArea(a);
+  const resolveAreaId = (areaId) => {
+    if (!areaId) return '';
+    if (areaMapGlobal[areaId]) return areaMapGlobal[areaId];
+    const byId = P.areas.find((a) => a.id === areaId);
+    if (byId) { areaMapGlobal[areaId] = byId.id; return byId.id; }
+    const byName = P.areas.find((a) => a.name.toLowerCase() === String(areaId).toLowerCase());
+    if (byName) { areaMapGlobal[areaId] = byName.id; return byName.id; }
+    const rec = { id: areaId, name: areaId, floor: P.floors[0]?.id || 'parter' };
+    P.areas.push(rec);
+    areaMapGlobal[areaId] = rec.id;
+    return rec.id;
+  };
+  const resolveFloorId = (id) => {
+    if (!id) return null;
+    if (floorMap[id]) return floorMap[id];
+    if (P.floors.some((f) => f.id === id)) return id;
+    const hit = P.floors.find((f) => slug(f.name) === id || slug(f.id) === id);
+    return hit ? hit.id : null;
+  };
+
+  // Phase 1: controllers
+  const ctrlByImport = new Map();
+  const ctrlMapByCandidate = {};
+  for (const parsed of validImports) {
+    const metaCtrl = (parsed.meta && typeof parsed.meta === 'object' && parsed.meta.ctrl && typeof parsed.meta.ctrl === 'object') ? parsed.meta.ctrl : {};
+    const candidateId = parsed.ctrlId || metaCtrl.id || null;
+    const strippedExtra = stripOwnYamlHeader(parsed.extraYaml || '');
     let ctrl = parsed.node ? findCtrl(P, { node: parsed.node }) : null;
+    let pairs;
+    if ('pairs' in metaCtrl && metaCtrl.pairs) pairs = clone(metaCtrl.pairs);
+    else pairs = Object.fromEntries(Object.entries(parsed.pairs || {}).filter(([, v]) => v === 'cover'));
     const incoming = {
-      name: parsed.name || parsed.node || 'Sterownik', node: parsed.node || undefined,
-      profile: parsed.profile || undefined, pairs: parsed.pairs || {},
-      address: parsed.address || '', web: parsed.web !== false,
-      extraYaml: parsed.extraYaml || '',
+      id: candidateId || undefined,
+      name: metaCtrl.name || parsed.name || parsed.node || 'Sterownik', node: parsed.node || undefined,
+      profile: metaCtrl.profile || parsed.profile || undefined, pairs,
+      address: (metaCtrl.address !== undefined ? metaCtrl.address : parsed.address) || '', web: metaCtrl.web !== undefined ? metaCtrl.web : parsed.web !== false,
     };
-    if (parsed.gpioOut) incoming.gpioOut = parsed.gpioOut;
-    if (parsed.gpioIn) incoming.gpioIn = parsed.gpioIn;
+    if (strippedExtra) incoming.extraYaml = strippedExtra;
+    if (metaCtrl.area) incoming.area = areaMapGlobal[metaCtrl.area] || resolveAreaId(metaCtrl.area);
+    if (metaCtrl.gpioOut || parsed.gpioOut) incoming.gpioOut = clone(metaCtrl.gpioOut || parsed.gpioOut);
+    if (metaCtrl.gpioIn || parsed.gpioIn) incoming.gpioIn = clone(metaCtrl.gpioIn || parsed.gpioIn);
+    if (metaCtrl.board || parsed.board) incoming.board = metaCtrl.board || parsed.board;
     if (ctrl) {
       const hadExtra = !isEmpty(ctrl.extraYaml);
       mergeCtrlFields(ctrl, incoming);
-      if (parsed.extraYaml && hadExtra && ctrl.extraYaml !== parsed.extraYaml) {
+      if (strippedExtra && hadExtra && stripOwnYamlHeader(ctrl.extraYaml || '') !== strippedExtra) {
         warnings.push(`${parsed.node}: własny YAML z pliku różni się od zapisanego w projekcie — zachowano projektowy`);
       }
     } else if (parsed.node) {
@@ -995,13 +1387,22 @@ export function generateAutoProposal(opts = {}) {
       warnings.push('Plik bez nazwy węzła — pominięto sterownik (nie zgaduję tożsamości)');
       continue;
     }
+    ctrlByImport.set(parsed, ctrl);
+    if (candidateId) ctrlMapByCandidate[candidateId] = ctrl.id;
+    if (ctrl.node) ctrlMapByCandidate[ctrl.node] = ctrl.id;
     if (parsed.ctrlAreaName && isEmpty(ctrl.area)) {
-      const rec = ensureArea(P, parsed.ctrlAreaName, P.floors[0]?.id, null);
-      ctrl.area = rec.id;
+      const rec = resolveImportArea({ name: parsed.ctrlAreaName });
+      if (rec) ctrl.area = rec.id;
     }
-    const circuitMap = {};
+  }
+
+  // Phase 2: circuits (global map: original id / ESPHome id -> project id)
+  const circuitMap = {};
+  for (const parsed of validImports) {
+    const ctrl = ctrlByImport.get(parsed);
+    if (!ctrl) continue;
     for (const out of parsed.outputs || []) {
-      const area = resolveArea(out.area || '');
+      const area = resolveAreaId(out.area || '');
       const existing = P.circuits.find((c) => c.ctrl === ctrl.id && (c.out === out.out || (out.out2 && c.out2 === out.out2)));
       if (existing) {
         if (out.type && existing.type !== out.type) {
@@ -1009,16 +1410,19 @@ export function generateAutoProposal(opts = {}) {
         }
         if (isEmpty(existing.name) && out.name) existing.name = out.name;
         if (isEmpty(existing.area) && area) existing.area = area;
-        if (!existing.labels?.length) existing.labels = [out.type === 'cover' ? 'rolety' : out.type === 'switch' ? 'gniazda' : 'oświetlenie'];
+        if (out.labels?.length && !existing.labels?.length) existing.labels = [...out.labels];
+        else if (!existing.labels?.length) existing.labels = [out.type === 'cover' ? 'rolety' : out.type === 'switch' ? 'gniazda' : 'oświetlenie'];
         if (out.type === 'cover') {
           if (isEmpty(existing.open_s) && out.open_s) existing.open_s = out.open_s;
           if (isEmpty(existing.close_s) && out.close_s) existing.close_s = out.close_s;
           if (profileOf(ctrl).pairs) { ctrl.pairs = { ...(ctrl.pairs || {}), [pairOf(out.out)]: 'cover' }; }
         }
-        if (isEmpty(existing.deviceClass) && out.deviceClass) existing.deviceClass = out.deviceClass;
-        if (isEmpty(existing.restore) && out.restore) existing.restore = out.restore;
+        if (isEmpty(existing.deviceClass) && out.deviceClass && out.deviceClass !== 'shutter') existing.deviceClass = out.deviceClass;
+        if (isEmpty(existing.restore) && out.restore && out.restore !== 'RESTORE_DEFAULT_OFF') existing.restore = out.restore;
+        if (isEmpty(existing.fuse) && out.fuse) existing.fuse = out.fuse;
         if (out.circuitId) circuitMap[out.circuitId] = existing.id;
         if (out.espId) circuitMap[out.espId] = existing.id;
+        if (out.devId) circuitMap[out.devId] = existing.id;
         continue;
       }
       const overlap = out.out2 && P.circuits.some((c) => c.ctrl === ctrl.id && (c.out === out.out2 || c.out2 === out.out2));
@@ -1026,8 +1430,15 @@ export function generateAutoProposal(opts = {}) {
         warnings.push(`${ctrl.name}: wyjście ${out.out2} (roleta „${out.name}”) jest zajęte — pominięto obwód z pliku`);
         continue;
       }
+      let prefId = null;
+      if (out.circuitId) {
+        let id = out.circuitId;
+        const candCtrl = parsed.ctrlId || parsed.meta?.ctrl?.id || null;
+        if (candCtrl && ctrl.id !== candCtrl && id.startsWith(`${candCtrl}_`)) id = ctrl.id + id.slice(candCtrl.length);
+        if (!P.circuits.some((c) => c.id === id)) prefId = id;
+      }
       const nc = {
-        id: freshCircuitId(P, ctrl.id, out.out), ctrl: ctrl.id, type: out.type || 'light',
+        id: prefId || freshCircuitId(P, ctrl.id, out.out), ctrl: ctrl.id, type: out.type || 'light',
         out: out.out, name: out.name || out.out, area,
         labels: out.labels?.length ? [...out.labels] : [out.type === 'cover' ? 'rolety' : out.type === 'switch' ? 'gniazda' : 'oświetlenie'],
       };
@@ -1042,37 +1453,48 @@ export function generateAutoProposal(opts = {}) {
       P.circuits.push(nc);
       if (out.circuitId) circuitMap[out.circuitId] = nc.id;
       if (out.espId) circuitMap[out.espId] = nc.id;
+      if (out.devId) circuitMap[out.devId] = nc.id;
     }
-    const remapBinding = (v, inputName) => {
-      if (!v) return '';
-      if (v === 'ha') return 'ha';
-      const parts = String(v).split(':');
-      if (parts[0] === 'scope') {
-        const [, domain, kind, id] = parts;
-        if (kind === 'area') {
-          const mapped = areaMap[id] || resolveArea(id);
-          return mapped ? `scope:${domain}:area:${mapped}` : '';
-        }
-        if (kind === 'floor') {
-          if (P.floors.some((f) => f.id === id)) return v;
-          warnings.push(`Przycisk „${inputName}”: akcja zakresu piętra „${id}” nieznana w projekcie — pominięto`);
-          return '';
-        }
-        if (kind === 'all') return `scope:${domain}:all:`;
+  }
+
+  // Phase 3: inputs / button bindings (all circuits now known project-wide)
+  const remapBinding = (v, inputName) => {
+    if (!v) return '';
+    if (v === 'ha') return 'ha';
+    const parts = String(v).split(':');
+    if (parts[0] === 'scope') {
+      const [, domain, kind, id] = parts;
+      if (kind === 'area') {
+        const mapped = areaMapGlobal[id] || resolveAreaId(id);
+        return mapped ? `scope:${domain}:area:${mapped}` : '';
+      }
+      if (kind === 'floor') {
+        const mapped = resolveFloorId(id);
+        if (mapped) return `scope:${domain}:floor:${mapped}`;
+        warnings.push(`Przycisk „${inputName}”: akcja zakresu piętra „${id}” nieznana w projekcie — pominięto`);
         return '';
       }
-      const target = circuitMap[parts[1]];
-      if (target) return `${parts[0]}:${target}`;
-      warnings.push(`Przycisk „${inputName}”: akcja „${v}” wskazuje obwód spoza zaimportowanych plików — pominięto`);
+      if (kind === 'all') return `scope:${domain}:all:`;
       return '';
-    };
+    }
+    const target = circuitMap[parts[1]] || (P.circuits.some((c) => c.id === parts[1]) ? parts[1] : null);
+    if (target) return `${parts[0]}:${target}`;
+    warnings.push(`Przycisk „${inputName}”: akcja „${v}” wskazuje obwód spoza zaimportowanych plików — pominięto`);
+    return '';
+  };
+  for (const parsed of validImports) {
+    const ctrl = ctrlByImport.get(parsed);
+    if (!ctrl) continue;
     for (const inp of parsed.inputs || []) {
-      const area = resolveArea(inp.area || '');
+      const area = resolveAreaId(inp.area || '');
       const existing = P.inputs.find((i) => i.ctrl === ctrl.id && i.ch === inp.id);
+      const isButton = (inp.kind || 'button') === 'button';
       const fillActions = (target) => {
+        if (!isButton && target.kind !== 'button') return;
         for (const g of ['single', 'double', 'hold']) {
           if (!isEmpty(target[g])) continue;
-          target[g] = remapBinding(inp[g] || '', inp.name || inp.id);
+          const mapped = remapBinding(inp[g] || '', inp.name || inp.id);
+          if (mapped) target[g] = mapped;
         }
       };
       if (existing) {
@@ -1084,18 +1506,58 @@ export function generateAutoProposal(opts = {}) {
         if (isEmpty(existing.name) || /^IN \d+$/.test(existing.name || '')) { if (inp.name) existing.name = inp.name; }
         if (isEmpty(existing.area) && area) existing.area = area;
         if (isEmpty(existing.deviceClass) && inp.deviceClass) existing.deviceClass = inp.deviceClass;
-        if (isEmpty(existing.mode) && inp.mode) existing.mode = inp.mode;
-        if (inp.toHA !== undefined && existing.toHA === undefined) existing.toHA = inp.toHA;
-        fillActions(existing);
+        if (isButton || existing.kind === 'button') {
+          if (isEmpty(existing.mode) && inp.mode) existing.mode = inp.mode;
+          if (inp.toHA !== undefined && existing.toHA === undefined) existing.toHA = inp.toHA;
+          fillActions(existing);
+        }
       } else {
         const ni = {
           ctrl: ctrl.id, ch: inp.id, kind: inp.kind || 'button', name: inp.name || inp.id, area,
-          mode: inp.mode || 'local', toHA: inp.toHA !== false, single: '', double: '', hold: '',
         };
         if (inp.deviceClass) ni.deviceClass = inp.deviceClass;
-        fillActions(ni);
+        if (isButton) {
+          ni.mode = inp.mode || 'local'; ni.toHA = inp.toHA !== false; ni.single = ''; ni.double = ''; ni.hold = '';
+          fillActions(ni);
+        }
         P.inputs.push(ni);
       }
+    }
+  }
+
+  // Phase 4: rules carried in file metadata (existing rules keep priority)
+  const remapCondCircuits = (cond) => {
+    if (!cond || typeof cond !== 'object') return;
+    if (cond.circuit) cond.circuit = circuitMap[cond.circuit] || cond.circuit;
+    remapCondCircuits(cond.a); remapCondCircuits(cond.b);
+  };
+  const remapRuleStmts = (stmts) => {
+    for (const s of stmts || []) {
+      if (s.circuit) s.circuit = circuitMap[s.circuit] || s.circuit;
+      if (s.do === 'scope' && s.scope) {
+        if (s.scope.kind === 'area') s.scope.id = areaMapGlobal[s.scope.id] || resolveAreaId(s.scope.id || '');
+        else if (s.scope.kind === 'floor') s.scope.id = resolveFloorId(s.scope.id) || s.scope.id;
+      }
+      if (s.do === 'if') { remapCondCircuits(s.cond); remapRuleStmts(s.then); remapRuleStmts(s.else); }
+    }
+  };
+  for (const parsed of validImports) {
+    for (const rule of parsed.ruleIR || []) {
+      if (!rule?.id || typeof rule !== 'object') continue;
+      const r = clone(rule);
+      if (r.trigger?.ctrl) r.trigger.ctrl = ctrlMapByCandidate[r.trigger.ctrl] || r.trigger.ctrl;
+      if (r.trigger?.circuit) r.trigger.circuit = circuitMap[r.trigger.circuit] || r.trigger.circuit;
+      remapRuleStmts(r.body);
+      if (P.ruleIR.some((x) => x.id === r.id)) continue;
+      P.ruleIR.push(r);
+    }
+  }
+
+  // Phase 5: legacy files without metadata — rebuild from HA ks_ automations
+  if ((haAutomations || []).length) {
+    const res = reconstructHaAutomations(P, haAutomations, circuitMap);
+    for (const aid of res.unmapped) {
+      warnings.push(`Automatyzacji HA ${aid} nie udało się odtworzyć — pozostanie w HA (synchronizacja jej nie usunie bez potwierdzenia)`);
     }
   }
 
@@ -1153,6 +1615,12 @@ export function generateAutoProposal(opts = {}) {
   const existingRuleKeys = new Set((P.ruleIR || []).map((r) => `${r.id}|${stableStringify(r.trigger)}|${stableStringify(r.body)}`));
   const suggestedRules = buildSuggestedRules(P).filter((r) => !existingRuleKeys.has(`${r.id}|${stableStringify(r.trigger)}|${stableStringify(r.body)}`)
     && !(P.ruleIR || []).some((x) => x.id === r.id));
+
+  // Keep the user's Blockly workspace only when their (non-auto) rules are
+  // unchanged; auto-origin rules live outside the workspace by design.
+  if (existingProject?.workspace && stableStringify((P.ruleIR || []).filter((r) => r.origin !== 'auto')) !== existingBlockRules) {
+    P.workspace = null;
+  }
 
   for (const v of validate(P)) {
     if (v.level === 'error') warnings.push(`Walidacja: ${v.msg}`);

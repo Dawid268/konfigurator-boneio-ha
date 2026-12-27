@@ -891,8 +891,26 @@ def create_app(s: Settings, ingress_only: bool = False) -> web.Application:
         return web.json_response({"created": filename})
 
     @routes.post("/api/backups/projects/before-replace")
-    async def backup_before_replace(_: web.Request) -> web.Response:
-        """Copy the current project before the UI replaces it (auto setup / AI / wizard)."""
+    async def backup_before_replace(request: web.Request) -> web.Response:
+        """Copy the current project before the UI replaces it (auto setup / AI / wizard).
+
+        The browser sends its current project in the body: autosave is debounced,
+        so the server file may lag behind the browser."""
+        data: Any = {}
+        if request.content_length:
+            try:
+                data = await request.json()
+            except ValueError:
+                data = {}
+        if isinstance(data, dict) and isinstance(data.get("controllers"), list):
+            validate_project(data)
+            try:
+                filename = create_project_backup(s, data, "before-replace")
+            except (OSError, ValueError) as e:
+                _LOG.error("Backup before-replace (browser project) failed: %s", e)
+                raise web.HTTPInternalServerError(
+                    text=f"Nie udało się utworzyć kopii zapasowej projektu przed zastąpieniem — operacja przerwana, dane bez zmian ({e})") from e
+            return web.json_response({"created": filename, "exists": True})
         filename = require_project_backup("before-replace", when="zastąpieniem projektu")
         return web.json_response({"created": filename, "exists": project_file.exists()})
 
@@ -952,8 +970,19 @@ def create_app(s: Settings, ingress_only: bool = False) -> web.Application:
         d = await body(request)
 
         # Guaranteed project copy before deploying; linked from the ESPHome backup manifest.
-        # If it fails, nothing is written.
-        project_backup = require_project_backup("before-deploy", when="wdrożeniem plików")
+        # If it fails, nothing is written. Prefer the browser's current project
+        # (sent with the payload) over the possibly autosave-lagging server file.
+        browser_project = d.get("project")
+        if isinstance(browser_project, dict) and isinstance(browser_project.get("controllers"), list):
+            validate_project(browser_project)
+            try:
+                project_backup = create_project_backup(s, browser_project, "before-deploy")
+            except (OSError, ValueError) as e:
+                _LOG.error("Backup before-deploy (browser project) failed: %s", e)
+                raise web.HTTPInternalServerError(
+                    text=f"Nie udało się utworzyć kopii zapasowej projektu przed wdrożeniem plików — operacja przerwana, dane bez zmian ({e})") from e
+        else:
+            project_backup = require_project_backup("before-deploy", when="wdrożeniem plików")
 
         return web.json_response(apply_files(
             s, d.get("files", []), d.get("secrets", {}), d.get("force", []), project_backup=project_backup))
@@ -1138,6 +1167,15 @@ def create_app(s: Settings, ingress_only: bool = False) -> web.Application:
                     _LOG.info("Persisted %d device mappings to project", len(mappings_to_save))
             
             return web.json_response({"log": clean_log})
+        except HAError as e:
+            raise web.HTTPBadGateway(text=str(e)) from e
+
+    @routes.get("/api/ha/automations")
+    async def ha_automations(_: web.Request) -> web.Response:
+        """Read-only ks_ automation configs from HA (legacy import reconstruction)."""
+        need_ha()
+        try:
+            return web.json_response(await ha.get_ks_automations())
         except HAError as e:
             raise web.HTTPBadGateway(text=str(e)) from e
 

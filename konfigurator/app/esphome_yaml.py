@@ -13,6 +13,8 @@ secrets are neither read nor logged here.
 """
 from __future__ import annotations
 
+import copy
+import json
 import re
 from typing import Any
 
@@ -37,6 +39,47 @@ _PROFILE_KNOWN: dict[str, set[str]] = {
 _SYSTEM_SWITCH_IDS = {"local_control", "buzzer", "can_bus_switch", "restart", "safe_mode"}
 _CONTACT_CLASSES = {"opening", "door", "window", "garage_door", "motion", "moisture", "smoke",
                     "vibration", "tamper", "connectivity", "battery", "cold", "gas", "problem"}
+
+META_BEGIN = "# --- KONFIGURATOR META BEGIN ---"
+META_END = "# --- KONFIGURATOR META END ---"
+_OWN_YAML_HEADER_RE = re.compile(r"^#\s*Własny YAML dla .*dołączany jako pakiet\.?\s*$")
+
+
+def _extract_meta(text: str) -> dict[str, Any] | None:
+    """Embedded configurator metadata JSON from a META comment block, if valid."""
+    chunks: list[str] = []
+    inside = False
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped == META_BEGIN:
+            inside = True
+            chunks = []
+            continue
+        if stripped == META_END:
+            inside = False
+            break
+        if inside:
+            chunks.append(line[2:] if line.startswith("# ") else line.lstrip("#"))
+    if not chunks:
+        return None
+    try:
+        data = json.loads("".join(chunks))
+    except ValueError:
+        return None
+    if not isinstance(data, dict) or data.get("v") != 1:
+        return None
+    return data
+
+
+def strip_own_yaml_header(text: str) -> str:
+    """Drop leading generated '# Własny YAML …' header lines (idempotent import)."""
+    s = text.strip()
+    while s:
+        first, _, rest = s.partition("\n")
+        if not _OWN_YAML_HEADER_RE.match(first.strip()):
+            break
+        s = rest.strip()
+    return s
 
 
 class _EspLoader(yaml.SafeLoader):
@@ -180,6 +223,7 @@ class _Parser:
         self.circuits: list[dict[str, Any]] = []
         self.areas_by_esp: dict[str, dict[str, str]] = {}
         self.devices: dict[str, dict[str, str]] = {}
+        self.ctrl_candidates: set[str] = set()
 
     # -- actions ------------------------------------------------------
     def _flatten(self, actions: Any, acc: list[tuple[str, str]], flags: dict[str, bool]) -> None:
@@ -297,6 +341,141 @@ class _Parser:
         if sum(1 for t in texts if t.startswith("ON ")) >= 2:
             return "double"
         return "single"
+
+    # -- embedded configurator metadata -------------------------------
+    def _apply_meta(self, meta: dict[str, Any] | None, node: str | None,
+                    areas_out: list[dict[str, Any]], inputs_out: list[dict[str, Any]]) -> dict[str, Any]:
+        """Enrich YAML-derived circuits/inputs with metadata fields the YAML
+        cannot express (HA/scope bindings, floors, rules, fuse/labels).
+        YAML values win on conflict; any conflict yields one mismatch warning."""
+        out: dict[str, Any] = {"meta": None, "metaMismatch": False, "floors": [],
+                               "ruleIR": [], "projectName": None, "settings": {}, "ctrlId": None}
+        if len(self.ctrl_candidates) == 1:
+            out["ctrlId"] = next(iter(self.ctrl_candidates))
+        if meta is None:
+            return out
+        meta_ctrl = meta.get("ctrl") if isinstance(meta.get("ctrl"), dict) else {}
+        meta_node = _plain_str(meta_ctrl.get("node"))
+        if meta_node and node and meta_node != node:
+            self.warnings.append(
+                "Metadane Konfiguratora w pliku pochodzą z innego sterownika — zignorowano je, "
+                "odtworzono konfigurację z samego YAML")
+            return out
+        out["meta"] = meta
+        out["projectName"] = meta.get("projectName") if isinstance(meta.get("projectName"), str) else None
+        if isinstance(meta.get("settings"), dict):
+            out["settings"] = copy.deepcopy(meta["settings"])
+        if isinstance(meta.get("floors"), list):
+            out["floors"] = [copy.deepcopy(f) for f in meta["floors"] if isinstance(f, dict) and f.get("id")]
+        if isinstance(meta.get("ruleIR"), list):
+            out["ruleIR"] = copy.deepcopy(meta["ruleIR"])
+        meta_ctrl_id = _plain_str(meta_ctrl.get("id"))
+        if meta_ctrl_id:
+            out["ctrlId"] = meta_ctrl_id
+        meta_areas = [a for a in (meta.get("areas") or []) if isinstance(a, dict)] if isinstance(meta.get("areas"), list) else []
+        mismatch = 0
+        meta_area_by_id = {str(a.get("id")): a for a in meta_areas if a.get("id")}
+        for rec in areas_out:
+            ma = meta_area_by_id.get(str(rec.get("id")))
+            if ma:
+                if ma.get("floor"):
+                    rec["floorId"] = ma["floor"]
+                if ma.get("name") and rec.get("name") and ma["name"] != rec["name"]:
+                    mismatch += 1
+        # circuits: match by output number
+        meta_circuits = [c for c in (meta.get("circuits") or []) if isinstance(c, dict)] if isinstance(meta.get("circuits"), list) else []
+        meta_by_out: dict[str, dict[str, Any]] = {}
+        for mc in meta_circuits:
+            if mc.get("out"):
+                meta_by_out.setdefault(str(mc["out"]), mc)
+        matched_outs: set[str] = set()
+        for circ in self.circuits:
+            mc = meta_by_out.get(str(circ.get("out")))
+            if mc is None:
+                mismatch += 1
+                continue
+            matched_outs.add(str(circ.get("out")))
+            if mc.get("type") and circ.get("type") and mc["type"] != circ["type"]:
+                mismatch += 1
+                continue
+            if mc.get("name") and circ.get("name") and mc["name"] != circ["name"]:
+                mismatch += 1
+            if mc.get("area") and circ.get("area") and mc["area"] != circ["area"]:
+                mismatch += 1
+            if circ.get("type") == "cover":
+                if mc.get("out2") and circ.get("out2") and mc["out2"] != circ["out2"]:
+                    mismatch += 1
+                for k in ("open_s", "close_s"):
+                    if mc.get(k) is not None and circ.get(k) is not None:
+                        try:
+                            if float(mc[k]) != float(circ[k]):  # type: ignore[arg-type]
+                                mismatch += 1
+                        except (TypeError, ValueError):
+                            if str(mc[k]) != str(circ[k]):
+                                mismatch += 1
+            if mc.get("restore") and circ.get("restore") and mc["restore"] != circ["restore"]:
+                mismatch += 1
+            if mc.get("id"):
+                circ["circuitId"] = mc["id"]
+            for k in ("labels", "fuse", "restore", "deviceClass"):
+                if k in mc and mc[k] is not None:
+                    if k == "restore" and circ.get("restore") and mc[k] != circ["restore"]:
+                        continue  # YAML wins on conflict
+                    if k == "deviceClass" and circ.get("deviceClass") and mc[k] != circ["deviceClass"]:
+                        continue
+                    circ[k] = copy.deepcopy(mc[k])
+            if circ.get("type") == "cover":
+                for k in ("open_s", "close_s"):
+                    if circ.get(k) is None and mc.get(k) is not None:
+                        circ[k] = mc[k]
+        mismatch += len([o for o in meta_by_out if o not in matched_outs])
+        if meta_circuits:
+            order = {str(mc.get("out")): i for i, mc in enumerate(meta_circuits) if mc.get("out")}
+            self.circuits.sort(key=lambda c: order.get(str(c.get("out")), len(order)))
+        # inputs: match by channel id; metadata carries HA/scope bindings
+        meta_inputs = [i for i in (meta.get("inputs") or []) if isinstance(i, dict)] if isinstance(meta.get("inputs"), list) else []
+        meta_in_by_ch: dict[str, dict[str, Any]] = {}
+        for mi in meta_inputs:
+            ch = mi.get("ch") or mi.get("id")
+            if ch:
+                meta_in_by_ch.setdefault(str(ch), mi)
+        matched_ch: set[str] = set()
+        for inp in inputs_out:
+            mi = meta_in_by_ch.get(str(inp.get("id")))
+            if mi is None:
+                mismatch += 1
+                continue
+            matched_ch.add(str(inp.get("id")))
+            if mi.get("name") and inp.get("name") and mi["name"] != inp["name"]:
+                mismatch += 1
+            if mi.get("area") and inp.get("area") and mi["area"] != inp["area"]:
+                mismatch += 1
+            if mi.get("kind") and inp.get("kind") and mi["kind"] != inp["kind"]:
+                mismatch += 1
+                continue
+            # Metadata supersedes the YAML guesses for this input: drop the
+            # now-obsolete per-button warnings (HA-only / guessed scope).
+            prefix = f'Przycisk "{inp.get("name")}"'
+            self.warnings[:] = [w for w in self.warnings if not w.startswith(prefix)]
+            for g in ("single", "double", "hold"):
+                if g in mi:
+                    inp[g] = mi[g] or ""
+            if "mode" in mi and mi["mode"]:
+                inp["mode"] = mi["mode"]
+            if "toHA" in mi:
+                inp["toHA"] = bool(mi["toHA"])
+            if inp.get("kind") == "contact" and mi.get("deviceClass"):
+                inp["deviceClass"] = mi["deviceClass"]
+        mismatch += len([c for c in meta_in_by_ch if c not in matched_ch])
+        if meta_inputs:
+            iorder = {str(mi.get("ch") or mi.get("id")): i for i, mi in enumerate(meta_inputs) if (mi.get("ch") or mi.get("id"))}
+            inputs_out.sort(key=lambda inp: iorder.get(str(inp.get("id")), len(iorder)))
+        if mismatch:
+            out["metaMismatch"] = True
+            self.warnings.append(
+                "Metadane Konfiguratora w pliku nie odpowiadają YAML (plik mógł zostać ręcznie zmieniony) "
+                "— zachowano wartości z YAML tam, gdzie się różnią; sprawdź import")
+        return out
 
     # -- main ---------------------------------------------------------
     def parse(self) -> dict[str, Any]:
@@ -429,9 +608,20 @@ class _Parser:
             restore = _plain_str(item.get("restore_mode"))
             if restore and ctype != "cover":
                 circ["restore"] = restore
-            # Circuit id: generated files encode the project id as c_<ctrl>_oNN.
+            # Circuit id: generated files encode the project id as c_<ctrl>_oNN;
+            # otherwise fall back to the sub-device id dev_<circuit id>.
+            dev_id = _plain_str(item.get("device_id")) or ""
+            if dev_id:
+                circ["devId"] = dev_id
             m = re.fullmatch(r"c_(.+)", eid)
-            circ["circuitId"] = m.group(1) if m else None
+            cid = m.group(1) if m else None
+            if cid is None and dev_id.startswith("dev_"):
+                cid = dev_id[4:] or None
+            circ["circuitId"] = cid
+            if cid:
+                pref = re.sub(r"_o\d+(?:_\d+)?$", "", cid)
+                if pref and pref != cid:
+                    self.ctrl_candidates.add(pref)
             self.circuits.append(circ)
             if eid:
                 self.entity_to_circuit[eid] = circ.get("circuitId") or eid
@@ -475,11 +665,20 @@ class _Parser:
                 self.warnings.append(f'Wejście "{_plain_str(item.get("name")) or iid}": nietypowy identyfikator — pominięto')
                 continue
             dev_name, area = dev_info(item)
+            direct_dev = _plain_str(item.get("device_id")) or ""
+            if direct_dev.startswith("dev_"):
+                dm = re.fullmatch(r"(.+)_(in_\d+)", direct_dev[4:])
+                if dm:
+                    self.ctrl_candidates.add(dm.group(1))
             if not dev_name and not area:
                 # Generated buttons are internal and carry no device_id; the
                 # device entry is dev_<ctrl>_<in_XX> in esphome.devices.
                 for did, dinfo in self.devices.items():
                     if did.endswith(f"_{iid}"):
+                        if did.startswith("dev_"):
+                            dm = re.fullmatch(r"(.+)_(in_\d+)", did[4:])
+                            if dm:
+                                self.ctrl_candidates.add(dm.group(1))
                         dev_name, area = dinfo.get("name") or None, ""
                         aesp = dinfo.get("area_id", "")
                         area = self.areas_by_esp.get(aesp, {}).get("id", "") if aesp in self.areas_by_esp else (
@@ -545,6 +744,8 @@ class _Parser:
                 rec["deviceClass"] = device_class
             inputs_out.append(rec)
 
+        meta_info = self._apply_meta(_extract_meta(self.text), node, areas_out, inputs_out)
+
         # address / web
         address = None
         for sec in ("ethernet", "wifi"):
@@ -570,7 +771,7 @@ class _Parser:
                                 wlasne_ref = p
         extra_yaml_parts: list[str] = []
         if self.extra_package_text is not None:
-            extra_yaml_parts.append(self.extra_package_text.rstrip())
+            extra_yaml_parts.append(strip_own_yaml_header(self.extra_package_text))
         elif wlasne_ref:
             self.warnings.append(
                 f"Plik dołącza własny YAML ({wlasne_ref}), ale nie dołączono jego treści — "
@@ -593,6 +794,10 @@ class _Parser:
             "extraYaml": extra_yaml, "warnings": self.warnings,
             "extraPackagePath": self.extra_package_path,
             "error": None,
+            "ctrlId": meta_info["ctrlId"], "floors": meta_info["floors"],
+            "ruleIR": meta_info["ruleIR"], "projectName": meta_info["projectName"],
+            "settings": meta_info["settings"], "meta": meta_info["meta"],
+            "metaMismatch": meta_info["metaMismatch"],
         }
         if profile == "generic-esp32":
             result["gpioOut"] = gpio_out

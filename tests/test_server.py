@@ -181,10 +181,14 @@ async def test_ha_sync_and_add(aiohttp_server, aiohttp_client, settings: Setting
     assert {a["name"]: a["floor_id"] for a in fake.areas} == {"Salon": "parter", "Kuchnia": "parter"}
     assert fake.devices[0]["area_id"] == "kuchnia"
     assert fake.devices[1]["area_id"] == "salon" and fake.devices[1]["labels"] == ["oświetlenie"]
-    assert set(fake.automations) == {"ks_a1", "moja"}  # stale generated one removed, user's own kept
+    assert set(fake.automations) == {"ks_a1", "ks_old", "moja"}  # stale ks_ kept without explicit confirmation
     # second run changes nothing
     await c.post("/api/ha/sync", json=payload)
     assert len(fake.areas) == 2 and len(fake.labels) == 1
+    # only an explicit confirmation deletes stale ks_ automations; user's own kept
+    r = await c.post("/api/ha/sync", json={**payload, "confirm_delete_stale": True})
+    assert r.status == 200, await r.text()
+    assert set(fake.automations) == {"ks_a1", "moja"}
     r = await c.post("/api/ha/add", json={"host": "10.0.0.5", "key": "abc"})
     assert (await r.json())["result"] == "Dodano do Home Assistant"
     assert fake.flow_steps == [{"host": "10.0.0.5", "port": 6053}, {"noise_psk": "abc"}]

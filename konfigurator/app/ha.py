@@ -270,7 +270,9 @@ class HA:
                         log.append(f"__MAPPINGS__:{json.dumps(device_mappings)}")
             finally:
                 await ws.close()
-            log += await self.push_automations(s, payload.get("automations", ""))
+            log += await self.push_automations(
+                s, payload.get("automations", ""),
+                confirm_delete_stale=bool(payload.get("confirm_delete_stale")))
         return log
 
     async def _automation_config(self, s: aiohttp.ClientSession, aid: str) -> dict | None:
@@ -356,7 +358,28 @@ class HA:
                 restored.append(aid)
         return restored
 
-    async def push_automations(self, s: aiohttp.ClientSession, automations_yaml: str) -> list[str]:
+    async def get_ks_automations(self) -> list[dict]:
+        """Read-only list of the ks_ automation configs currently in HA.
+
+        Used to rebuild button actions/rules when importing pre-metadata
+        ESPHome files, and to show the user which ks_ automations a sync
+        would delete. Never writes anything."""
+        async with aiohttp.ClientSession() as s:
+            states = await self.rest(s, "GET", "states")
+            ids = [
+                str(st["attributes"]["id"]) for st in states
+                if st.get("entity_id", "").startswith("automation.")
+                and str(st.get("attributes", {}).get("id", "")).startswith(AUTOMATION_PREFIX)
+            ]
+            out: list[dict] = []
+            for aid in ids:
+                cfg = await self._automation_config(s, aid)
+                if isinstance(cfg, dict):
+                    out.append(cfg)
+            return out
+
+    async def push_automations(self, s: aiohttp.ClientSession, automations_yaml: str,
+                               confirm_delete_stale: bool = False) -> list[str]:
         items = yaml.safe_load(automations_yaml or "") or []
         wanted = {a["id"]: a for a in items if isinstance(a, dict) and a.get("id")}
         log = []
@@ -367,10 +390,18 @@ class HA:
             and str(st.get("attributes", {}).get("id", "")).startswith(AUTOMATION_PREFIX)
         ]
         stale = [aid for aid in existing_ks if aid not in wanted]
+        if stale and not confirm_delete_stale:
+            # Never silently drop automations we could not reconstruct into the
+            # project: keep them in HA until the user explicitly confirms.
+            log.append(
+                "Zachowano automatyzacje ks_ spoza projektu (nie usunięto — wymagane wyraźne potwierdzenie): "
+                + ", ".join(sorted(stale)))
 
         # Save the current config of every ks_ automation this sync will change or delete.
         to_backup: dict[str, Any] = {}
         for aid in existing_ks:
+            if aid in stale and not confirm_delete_stale:
+                continue
             current = await self._automation_config(s, aid)
             if current is None:
                 continue
@@ -388,10 +419,11 @@ class HA:
             await self.rest(s, "POST", f"config/automation/config/{aid}", conf)
         if wanted:
             log.append(f"Automatyzacje zapisane: {len(wanted)} (prefiks {AUTOMATION_PREFIX})")
-        for aid in stale:
-            await self.rest(s, "DELETE", f"config/automation/config/{aid}")
-        if stale:
-            log.append(f"Usunięte nieaktualne automatyzacje: {len(stale)}")
+        if confirm_delete_stale:
+            for aid in stale:
+                await self.rest(s, "DELETE", f"config/automation/config/{aid}")
+            if stale:
+                log.append(f"Usunięte automatyzacje ks_ spoza projektu (potwierdzone): {', '.join(sorted(stale))}")
         return log
 
     async def add_esphome(self, host: str, key: str, port: int = 6053) -> str:
