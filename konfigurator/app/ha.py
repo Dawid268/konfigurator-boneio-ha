@@ -86,6 +86,16 @@ class HA:
         return None
 
     # ---------- high level ----------
+    async def get_areas(self) -> list[dict]:
+        """Get list of areas from Home Assistant."""
+        async with aiohttp.ClientSession() as s:
+            ws = await self.ws_session(s)
+            try:
+                areas = await ws.call("config/area_registry/list")
+                return [{"area_id": a["area_id"], "name": a["name"], "floor_id": a.get("floor_id")} for a in areas]
+            finally:
+                await ws.close()
+
     async def sync(self, payload: dict) -> list[str]:
         """Bring floors, areas, labels, device areas/labels and generated automations in line with the project."""
         log: list[str] = []
@@ -123,7 +133,10 @@ class HA:
                     kids = [d for d in devices if d.get("via_device_id") == main["id"]]
                     for child in c.get("children", []):
                         area_id = areas.get(child.get("area") or "", {}).get("area_id")
-                        match = next((d for d in kids if (d.get("name") == child["name"]) and d.get("area_id") in (area_id, None)), None) \
+                        # Match by name AND area (for circuits with same name in different rooms like "Sufit")
+                        # Priority: 1) exact name + exact area, 2) exact name + no area yet, 3) exact name only
+                        match = next((d for d in kids if d.get("name") == child["name"] and d.get("area_id") == area_id), None) \
+                            or next((d for d in kids if d.get("name") == child["name"] and not d.get("area_id")), None) \
                             or next((d for d in kids if d.get("name") == child["name"]), None)
                         if not match:
                             continue
@@ -136,7 +149,7 @@ class HA:
                             upd["labels"] = lab
                         if upd:
                             await ws.call("config/device_registry/update", device_id=match["id"], **upd)
-                            log.append(f"{c['name']} → {child['name']}: zaktualizowano pokój/etykiety")
+                            log.append(f"{c['name']} → {child['name']} ({child.get('area', 'bez pokoju')}): zaktualizowano pokój/etykiety")
                     log.append(f"{c['name']}: urządzenia sprawdzone")
             finally:
                 await ws.close()

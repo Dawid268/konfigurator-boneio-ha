@@ -204,3 +204,188 @@ def test_discovery_from_storage(tmp_path: Path) -> None:
     assert d["host"] == "10.0.0.5" and d["model"] == "32x10-cover-mix-lights" and d["mac"] == "aa:bb" and d["has_key"]
     assert "K" not in json.dumps(d)
     assert ha.esphome_key("e1") == "K"
+
+
+# ---------------------------------------------------------------- backup and security tests
+from app.server import (
+    create_project_backup, list_project_backups, get_project_backup,
+    list_esphome_backups, restore_esphome_backup, validate_project, redact_secrets
+)
+
+
+def test_project_backup_create_and_list(settings: Settings) -> None:
+    project = {"name": "Test", "controllers": [], "circuits": [], "keys": {"node1": "secret123"}}
+    
+    # Create backup
+    filename = create_project_backup(settings, project, "manual")
+    assert filename is not None
+    assert filename.endswith(".json")
+    assert "manual" in filename
+    
+    # List backups
+    backups = list_project_backups(settings)
+    assert len(backups) == 1
+    assert backups[0]["name"] == "Test"
+    assert backups[0]["reason"] == "manual"
+    
+    # Get backup
+    restored = get_project_backup(settings, filename)
+    assert restored is not None
+    assert restored["name"] == "Test"
+    assert "_backup_time" not in restored  # metadata should be removed
+
+
+def test_project_backup_deduplication(settings: Settings) -> None:
+    project = {"name": "Test", "controllers": []}
+    
+    # Create first backup
+    filename1 = create_project_backup(settings, project, "auto")
+    assert filename1 is not None
+    
+    # Create duplicate backup - should be skipped
+    filename2 = create_project_backup(settings, project, "auto")
+    assert filename2 is None  # duplicate skipped
+    
+    # Only one backup should exist
+    assert len(list_project_backups(settings)) == 1
+
+
+def test_project_backup_security(settings: Settings) -> None:
+    # Try path traversal in filename
+    assert get_project_backup(settings, "../../../etc/passwd") is None
+    assert get_project_backup(settings, "invalid.json") is None
+    assert get_project_backup(settings, "20261227-120000-manual-abc12345.json.bak") is None
+
+
+def test_esphome_backup_list(settings: Settings) -> None:
+    # Create backup directory structure
+    backup_dir = settings.esphome_backup_dir / "20261227-120000"
+    backup_dir.mkdir(parents=True)
+    (backup_dir / "r1.yaml").write_text("test: 1")
+    (backup_dir / "r2.yaml").write_text("test: 2")
+    
+    backups = list_esphome_backups(settings)
+    assert len(backups) == 1
+    assert backups[0]["dirname"] == "20261227-120000"
+    assert set(backups[0]["files"]) == {"r1.yaml", "r2.yaml"}
+
+
+def test_esphome_backup_restore(settings: Settings) -> None:
+    # Setup: create backup and current files
+    backup_dir = settings.esphome_backup_dir / "20261227-120000"
+    backup_dir.mkdir(parents=True)
+    (backup_dir / "r1.yaml").write_text("old: content")
+    
+    settings.esphome_dir.mkdir(parents=True, exist_ok=True)
+    (settings.esphome_dir / "r1.yaml").write_text("current: content")
+    
+    # Restore
+    result = restore_esphome_backup(settings, "20261227-120000")
+    assert "r1.yaml" in result["restored"]
+    assert (settings.esphome_dir / "r1.yaml").read_text() == "old: content"
+    
+    # Current file should be backed up
+    assert result["current_backup"] is not None
+
+
+def test_esphome_backup_restore_security(settings: Settings) -> None:
+    # Try path traversal
+    with pytest.raises(web.HTTPBadRequest):
+        restore_esphome_backup(settings, "../../../etc")
+    
+    with pytest.raises(web.HTTPBadRequest):
+        restore_esphome_backup(settings, "invalid-name")
+    
+    with pytest.raises(web.HTTPNotFound):
+        restore_esphome_backup(settings, "20261227-120000")
+
+
+def test_validate_project_valid() -> None:
+    # Valid project - should not raise
+    validate_project({"name": "Test", "controllers": [{"node": "boneio-r1"}]})
+    validate_project({"controllers": []})
+
+
+def test_validate_project_invalid() -> None:
+    with pytest.raises(web.HTTPBadRequest):
+        validate_project([1, 2, 3])  # not a dict
+    
+    with pytest.raises(web.HTTPBadRequest):
+        validate_project({"name": "Test"})  # missing controllers
+    
+    with pytest.raises(web.HTTPBadRequest):
+        validate_project({"controllers": [{"node": "INVALID NODE!"}]})  # invalid node name
+    
+    with pytest.raises(web.HTTPBadRequest):
+        validate_project({"controllers": [], "keys": {"x": "a" * 200}})  # key too long
+
+
+def test_redact_secrets() -> None:
+    text = 'api_key: "ABC123XYZ789ABCDEFGHIJ"'
+    redacted = redact_secrets(text)
+    assert "ABC123" not in redacted
+    assert "[REDACTED]" in redacted
+    
+    text2 = 'noise_psk: "secretkeyvalue12345678"'
+    redacted2 = redact_secrets(text2)
+    assert "secretkey" not in redacted2
+    
+    text3 = 'Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.test'
+    redacted3 = redact_secrets(text3)
+    assert "eyJhbGc" not in redacted3
+
+
+async def test_backup_api_endpoints(aiohttp_client, settings: Settings) -> None:
+    c = await aiohttp_client(create_app(settings))
+    
+    # Save a project first
+    r = await c.put("/api/project", json={"name": "TestProject", "controllers": []})
+    assert r.status == 200
+    
+    # List backups (should include auto backup from save)
+    r = await c.get("/api/backups/projects")
+    assert r.status == 200
+    # May or may not have backups yet
+    
+    # Create manual backup
+    r = await c.post("/api/backups/projects")
+    assert r.status == 200
+    
+    # List backups
+    r = await c.get("/api/backups/projects")
+    backups = await r.json()
+    assert len(backups) >= 1
+    
+    # Get specific backup
+    filename = backups[0]["filename"]
+    r = await c.get(f"/api/backups/projects/{filename}")
+    assert r.status == 200
+    backup_data = await r.json()
+    assert backup_data["name"] == "TestProject"
+
+
+async def test_security_headers(aiohttp_client, settings: Settings) -> None:
+    c = await aiohttp_client(create_app(settings))
+    r = await c.get("/api/status")
+    assert r.headers.get("X-Content-Type-Options") == "nosniff"
+    assert r.headers.get("X-Frame-Options") == "SAMEORIGIN"
+
+
+async def test_input_validation_ha_add(aiohttp_server, aiohttp_client, settings: Settings) -> None:
+    # Need a fake HA server for this test to get past the need_ha() check
+    fake = FakeHA()
+    srv = await aiohttp_server(fake.app())
+    settings.ha_url, settings.ha_token = str(srv.make_url("")).rstrip("/"), "tok"
+    c = await aiohttp_client(create_app(settings))
+    
+    # Invalid host (spaces not allowed)
+    r = await c.post("/api/ha/add", json={"host": "invalid host!", "key": "abc", "port": 6053})
+    assert r.status == 400
+    
+    # Invalid key (special chars not allowed)
+    r = await c.post("/api/ha/add", json={"host": "valid-host", "key": "not!valid!key", "port": 6053})
+    assert r.status == 400
+    
+    # Invalid port (out of range)
+    r = await c.post("/api/ha/add", json={"host": "valid-host", "key": "abc", "port": 99999})
+    assert r.status == 400
