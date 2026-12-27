@@ -19,7 +19,7 @@ function emptyWizard() {
   };
 }
 let W = emptyWizard();
-const D = { plan: null, log: [], busy: '', haDevices: null, haAreas: null, addErrors: [] };
+const D = { plan: null, log: [], busy: '', haDevices: null, haAreas: null, addErrors: [], aiPreview: null };
 
 // Reset wizard to empty state (called when switching to Start tab)
 export function resetWizardIfNeeded() {
@@ -275,9 +275,13 @@ export function vSettings(ctx) {
   <div><div class="card"><h2>Własny YAML na sterowniku</h2><p class="hint">Dla zaawansowanych: dowolne sekcje ESPHome (czujniki, Modbus, 1-Wire…) dołączane do pliku sterownika jako pakiet. Konfigurator nie zmienia tego tekstu.</p>
     ${p.controllers.map((c) => `<label class="f"><span>${h(c.name)} <code>${h(c.node)}</code></span><textarea class="mono" data-extra="${h(c.id)}" spellcheck="false" placeholder="sensor:\n  - platform: dallas_temp\n    ...">${h(c.extraYaml || '')}</textarea></label>`).join('')}</div>
   ${backupsHtml}
-  <div class="card"><h2>Asystent AI</h2><p class="hint">Opcjonalny asystent AI pomaga tworzyć i edytować projekt na podstawie opisu w języku naturalnym.</p>
-    <label class="f"><span>Dostawca</span><select data-set="ai.provider"><option value="">Wyłączony</option><option value="meta"${(p.settings.ai?.provider) === 'meta' ? ' selected' : ''}>Meta (Muse Ember)</option><option value="openai"${(p.settings.ai?.provider) === 'openai' ? ' selected' : ''}>OpenAI</option><option value="anthropic"${(p.settings.ai?.provider) === 'anthropic' ? ' selected' : ''}>Anthropic</option></select></label>
-    <p class="hint">Klucz API ustaw jako zmienną środowiskową (KS_AI_KEY) lub w sekretach Home Assistant.</p></div>
+  <div class="card"><h2>Asystent AI</h2><p class="hint">Opcjonalny asystent AI pomaga tworzyć i edytować projekt na podstawie opisu w języku naturalnym (po polsku).</p>
+    <label class="f"><span>Dostawca</span><select data-set="ai.provider"><option value="">Wyłączony</option><option value="meta"${(p.settings.ai?.provider) === 'meta' ? ' selected' : ''}>Meta (Muse Ember 1.1)</option><option value="openai"${(p.settings.ai?.provider) === 'openai' ? ' selected' : ''}>OpenAI (GPT-4o)</option><option value="anthropic"${(p.settings.ai?.provider) === 'anthropic' ? ' selected' : ''}>Anthropic (Claude)</option></select></label>
+    <p class="hint">Klucz API ustaw jako zmienną środowiskową <code>KS_AI_KEY</code> (lub <code>OPENAI_API_KEY</code> / <code>ANTHROPIC_API_KEY</code>) lub w sekretach Home Assistant.</p>
+    ${p.settings.ai?.provider ? `<div class="ai-panel" style="margin-top:12px">
+      <label class="f"><span>Opisz projekt lub zmiany po polsku</span><textarea id="ai-prompt" rows="4" placeholder="Np.: Dom parterowy, 3 pokoje (salon, sypialnia, kuchnia), po 2 światła i 2 przyciski w każdym. Jedna roleta w salonie."></textarea></label>
+      <div class="row wrap" style="margin-top:8px"><button class="btn" data-act="ai-generate">Wygeneruj nowy projekt</button><button class="btn ghost" data-act="ai-edit">Zmodyfikuj obecny projekt</button></div>
+      <div id="ai-result" style="margin-top:12px"></div></div>` : '<p class="hint" style="margin-top:8px">Wybierz dostawcę AI, aby włączyć asystenta.</p>'}</div>
   <div class="card"><h2>Projekt</h2><div class="row wrap"><button class="btn" data-act="s-download">Pobierz plik projektu</button><button class="btn" data-act="copy-json">Kopiuj projekt</button></div>
     <p class="hint">Plik projektu zawiera klucze API sterowników — traktuj go jak hasło.</p></div></div></div>`;
 }
@@ -365,7 +369,23 @@ export function onClick(ctx, b) {
     case 'd-stop': if (D.job) api.del(`api/jobs/${D.job}`); return true;
     case 'd-test': {
       const node = b.dataset.n;
-      ctx.ask(`<h2>Test wyjść: ${ctx.h(node)}</h2><p>Po włączeniu trybu testowego możesz pojedynczo włączać i wyłączać wyjścia sterownika z panelu WWW ESPHome.</p><p>Otwórz w przeglądarce: <code>http://${ctx.h(ctrlHost(ctx.P().controllers.find((c) => c.node === node)))}</code></p>`);
+      const ctrl = ctx.P().controllers.find((c) => c.node === node);
+      const host = ctrlHost(ctrl);
+      ctx.ask(`<h2>Test sterownika: ${ctx.h(ctrl.name)}</h2>
+        <div class="card" style="margin:12px 0">
+          <h3>Panel WWW sterownika</h3>
+          <p>Otwórz w przeglądarce, aby ręcznie przełączać wyjścia:</p>
+          <p><a href="http://${ctx.h(host)}" target="_blank" class="btn">http://${ctx.h(host)}</a></p>
+        </div>
+        <div class="card" style="margin:12px 0">
+          <h3>Identyfikacja wejść</h3>
+          <p>Aby sprawdzić które wejście odpowiada któremu przyciskowi:</p>
+          <ol class="steps">
+            <li>Otwórz dziennik sterownika: <a href="http://${ctx.h(host)}/logs" target="_blank">http://${ctx.h(host)}/logs</a></li>
+            <li>Naciśnij fizyczny przycisk w ścianie</li>
+            <li>W dzienniku pojawi się nazwa wejścia (np. <code>in_01</code>)</li>
+          </ol>
+        </div>`);
       return true;
     }
     case 's-csv': {
@@ -410,6 +430,46 @@ export function onClick(ctx, b) {
       ctx.ask(`<h2>Przywrócić pliki ESPHome?</h2><p>Pliki z kopii <b>${ctx.h(dirname)}</b> zastąpią obecne. Obecne pliki zostaną najpierw skopiowane.</p>`).then((ok) => {
         if (ok) api.post(`api/backups/esphome/${dirname}/restore`).then((r) => ctx.toast(`Przywrócono: ${r.restored.join(', ')}`)).catch((e) => ctx.toast(`Błąd: ${e.message}`));
       });
+      return true;
+    }
+    case 'ai-generate':
+    case 'ai-edit': {
+      const prompt = document.getElementById('ai-prompt')?.value?.trim();
+      if (!prompt) return ctx.toast('Wpisz opis projektu'), true;
+      const resultDiv = document.getElementById('ai-result');
+      if (resultDiv) resultDiv.innerHTML = '<p class="hint"><span class="spin"></span> Generuję...</p>';
+      api.post('api/ai/generate', { description: prompt, edit: a === 'ai-edit' }).then((r) => {
+        if (r.error) {
+          if (resultDiv) resultDiv.innerHTML = `<p class="hint err" style="color:var(--err)">${ctx.h(r.error)}</p>`;
+          return;
+        }
+        if (resultDiv) resultDiv.innerHTML = `<div class="card" style="background:var(--panel2)">
+          <p><b>Podgląd:</b> ${ctx.h(r.summary)}</p>
+          <details><summary>Pokaż JSON</summary><pre class="code" style="max-height:200px;overflow:auto">${ctx.h(JSON.stringify(r.project, null, 2))}</pre></details>
+          <div class="row" style="margin-top:12px"><button class="btn primary" data-act="ai-apply">Zastosuj projekt</button><button class="btn ghost" data-act="ai-cancel">Anuluj</button></div>
+        </div>`;
+        D.aiPreview = r.project;
+      }).catch((e) => {
+        if (resultDiv) resultDiv.innerHTML = `<p class="hint err" style="color:var(--err)">Błąd: ${ctx.h(e.message || e.body)}</p>`;
+      });
+      return true;
+    }
+    case 'ai-apply': {
+      if (!D.aiPreview) return ctx.toast('Brak podglądu do zastosowania'), true;
+      ctx.ask(`<h2>Zastosować projekt z AI?</h2><p>Obecny projekt zostanie zastąpiony. Możesz to cofnąć przyciskiem „Cofnij".</p>`).then((ok) => {
+        if (ok && D.aiPreview) {
+          ctx.setProject(D.aiPreview);
+          D.aiPreview = null;
+          ctx.toast('Projekt zastosowany');
+          location.hash = '#sterowniki';
+        }
+      });
+      return true;
+    }
+    case 'ai-cancel': {
+      D.aiPreview = null;
+      const resultDiv = document.getElementById('ai-result');
+      if (resultDiv) resultDiv.innerHTML = '';
       return true;
     }
     default: return false;

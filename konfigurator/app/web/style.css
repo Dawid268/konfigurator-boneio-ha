@@ -299,3 +299,45 @@ th .i{width:15px;height:15px;vertical-align:-3px}
 @media(max-width:980px){.wz-grid,.dep-grid{grid-template-columns:minmax(0,1fr)}.wz-side{position:static}.set3{grid-template-columns:minmax(0,1fr)}}
 @media(max-width:980px){.cab,.exp,.logic-grid{grid-template-columns:minmax(0,1fr)}.ctrl-list{flex-direction:row;overflow-x:auto}.ctrl-card{min-width:200px}.rules{max-height:none}.bk-wrap{height:62vh}}
 @media(max-width:600px){table{font-size:13px}.stack thead{display:none}.stack tr{display:grid;padding-block:10px}.stack td{display:flow-root;border:0;padding:3px 0;padding-inline-start:8em;text-align:start}.stack td::before{content:attr(data-l);float:inline-start;width:7.5em;margin-inline-start:-8em;white-space:normal;color:var(--muted);font-size:13px}.stack td:empty{display:none}.terms{grid-template-columns:repeat(auto-fill,minmax(96px,1fr))}.f2{grid-template-columns:1fr}.top{padding:10px 14px}}
+
+/* Mobile and tablet improvements */
+@media(max-width:768px){
+  .tabs{padding:0 12px;gap:0;overflow-x:auto}
+  .tabs a{padding:10px 12px;font-size:14px}
+  main{padding:16px 12px 40px}
+  h1{font-size:22px}
+  .lede{font-size:14px}
+  .wz-grid{gap:12px}
+  .wz-side{position:static;order:-1}
+  .dep-grid{gap:12px}
+  .card{padding:12px}
+  .btn.big{min-height:44px;padding:6px 16px;font-size:16px}
+  .drawer{width:100vw;border-left:0}
+  .pickbar{top:52px;padding:8px 10px}
+  .pk-choices{gap:4px}
+  .pk-choices .btn{padding:4px 8px;font-size:13px}
+}
+
+/* Touch-friendly targets */
+@media(pointer:coarse){
+  .btn{min-height:44px}
+  .btn.small{min-height:38px}
+  .term{min-height:80px}
+  td input,td select{min-height:40px}
+  .check input{width:24px;height:24px}
+  .tabs a{padding:12px 14px}
+}
+
+/* Validation problems highlight */
+.problem{animation:problem-flash 0.3s ease-out}
+@keyframes problem-flash{from{background:color-mix(in srgb,var(--c,var(--err)) 20%,var(--panel))}}
+.has-error{border-color:var(--err)!important;box-shadow:0 0 0 1px var(--err)}
+.has-warn{border-color:var(--warn)!important}
+
+/* AI panel styling */
+.ai-panel textarea{min-height:100px}
+.ai-panel .spin{display:inline-block;width:14px;height:14px;border-width:2px;vertical-align:-2px;margin-right:6px}
+
+/* Better form feedback */
+input:invalid,select:invalid,textarea:invalid{border-color:var(--warn)}
+input:focus,select:focus,textarea:focus{border-color:var(--focus);box-shadow:0 0 0 2px color-mix(in srgb,var(--focus) 20%,transparent)}

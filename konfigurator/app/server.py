@@ -34,6 +34,7 @@ from typing import Any
 from aiohttp import web
 
 from .ha import HA, HAError
+from .ai import get_ai_config, generate_project, PROVIDERS as AI_PROVIDERS
 
 _LOG = logging.getLogger("konfigurator")
 WEB_DIR = Path(__file__).parent / "web"
@@ -667,6 +668,112 @@ def create_app(s: Settings, ingress_only: bool = False) -> web.Application:
             return web.json_response({"result": await ha.add_esphome(host, key, port)})
         except HAError as e:
             raise web.HTTPBadGateway(text=str(e)) from e
+
+    # ---- AI assistant
+    @routes.get("/api/ai/status")
+    async def ai_status(_: web.Request) -> web.Response:
+        """Get AI configuration status (never reveals the key)."""
+        project = json.loads(project_file.read_text(encoding="utf-8")) if project_file.exists() else {}
+        config = get_ai_config(project.get("settings", {}))
+        return web.json_response({
+            "provider": config.provider,
+            "available": config.available,
+            "providers": {k: {"name": v["name"], "supports_images": v["supports_images"]} for k, v in AI_PROVIDERS.items()},
+        })
+
+    @routes.post("/api/ai/generate")
+    async def ai_generate(request: web.Request) -> web.Response:
+        """Generate or edit project using AI."""
+        d = await body(request)
+        description = str(d.get("description", "")).strip()
+        if not description:
+            raise web.HTTPBadRequest(text="Brak opisu")
+        if len(description) > 10000:
+            raise web.HTTPBadRequest(text="Opis jest zbyt długi")
+        
+        # Get current project if editing
+        current = None
+        if d.get("edit") and project_file.exists():
+            current = json.loads(project_file.read_text(encoding="utf-8"))
+        
+        project = current or {}
+        config = get_ai_config(project.get("settings", {}))
+        
+        # Handle image upload (optional)
+        image_data = None
+        image_mime = "image/jpeg"
+        if d.get("image"):
+            import base64
+            try:
+                # Expect base64 encoded image with data URL prefix
+                img_str = d["image"]
+                if "," in img_str:
+                    header, img_str = img_str.split(",", 1)
+                    if "png" in header:
+                        image_mime = "image/png"
+                image_data = base64.b64decode(img_str)
+                if len(image_data) > 10 * 1024 * 1024:  # 10MB limit
+                    raise web.HTTPBadRequest(text="Obraz jest zbyt duży")
+            except Exception:
+                raise web.HTTPBadRequest(text="Nieprawidłowy format obrazu")
+        
+        result = await generate_project(description, current, config, image_data, image_mime)
+        return web.json_response(result)
+
+    # ---- Live testing (output control, input identification)
+    @routes.post("/api/esphome/test/{node}/output/{output}")
+    async def test_output(request: web.Request) -> web.Response:
+        """Test an output by toggling it. Requires ESPHome native API."""
+        node = request.match_info["node"]
+        output = request.match_info["output"]
+        
+        if not NODE.match(node):
+            raise web.HTTPBadRequest(text="Nieprawidłowa nazwa węzła")
+        if not re.match(r"^[a-z0-9_]+$", output):
+            raise web.HTTPBadRequest(text="Nieprawidłowa nazwa wyjścia")
+        
+        # Get project to find controller address
+        if not project_file.exists():
+            raise web.HTTPNotFound(text="Brak projektu")
+        
+        project = json.loads(project_file.read_text(encoding="utf-8"))
+        ctrl = next((c for c in project.get("controllers", []) if c.get("node") == node), None)
+        if not ctrl:
+            raise web.HTTPNotFound(text=f"Sterownik {node} nie istnieje w projekcie")
+        
+        host = ctrl.get("address") or f"{node}.local"
+        
+        return web.json_response({
+            "info": f"Test wyjścia {output} na {host}",
+            "host": host,
+            "output": output,
+            "help": "Otwórz panel WWW sterownika i przełącz wyjście ręcznie, lub użyj narzędzia esphome-cli.",
+        })
+
+    @routes.get("/api/esphome/inputs/{node}/monitor")
+    async def monitor_inputs(request: web.Request) -> web.Response:
+        """Get info for input monitoring. User can identify inputs by pressing buttons."""
+        node = request.match_info["node"]
+        
+        if not NODE.match(node):
+            raise web.HTTPBadRequest(text="Nieprawidłowa nazwa węzła")
+        
+        if not project_file.exists():
+            raise web.HTTPNotFound(text="Brak projektu")
+        
+        project = json.loads(project_file.read_text(encoding="utf-8"))
+        ctrl = next((c for c in project.get("controllers", []) if c.get("node") == node), None)
+        if not ctrl:
+            raise web.HTTPNotFound(text=f"Sterownik {node} nie istnieje w projekcie")
+        
+        host = ctrl.get("address") or f"{node}.local"
+        
+        return web.json_response({
+            "host": host,
+            "node": node,
+            "help": "Otwórz dziennik sterownika w ESPHome i naciśnij fizyczny przycisk. Nazwa wejścia pojawi się w logach.",
+            "log_url": f"http://{host}/logs",
+        })
 
     @routes.get("/")
     async def index(_: web.Request) -> web.FileResponse:

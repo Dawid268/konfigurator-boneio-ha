@@ -6,6 +6,7 @@ import sys
 from pathlib import Path
 
 import pytest
+import aiohttp
 from aiohttp import web
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "konfigurator"))
@@ -389,3 +390,167 @@ async def test_input_validation_ha_add(aiohttp_server, aiohttp_client, settings:
     # Invalid port (out of range)
     r = await c.post("/api/ha/add", json={"host": "valid-host", "key": "abc", "port": 99999})
     assert r.status == 400
+
+
+async def test_backup_restore_loads_project(aiohttp_client, settings: Settings) -> None:
+    """Test that restoring a backup actually loads the restored project."""
+    c = await aiohttp_client(create_app(settings))
+    
+    # Save original project
+    original = {"name": "Original", "controllers": [{"id": "c1", "node": "boneio-r1"}], "circuits": [], "inputs": []}
+    r = await c.put("/api/project", json=original)
+    assert r.status == 200
+    
+    # Create manual backup
+    r = await c.post("/api/backups/projects")
+    assert r.status == 200
+    
+    # List backups and get filename
+    r = await c.get("/api/backups/projects")
+    backups = await r.json()
+    original_backup = backups[0]["filename"]
+    
+    # Save a different project
+    modified = {"name": "Modified", "controllers": [{"id": "c2", "node": "boneio-r2"}], "circuits": [], "inputs": []}
+    r = await c.put("/api/project", json=modified)
+    assert r.status == 200
+    
+    # Verify modified project is current
+    r = await c.get("/api/project")
+    current = await r.json()
+    assert current["name"] == "Modified"
+    
+    # Restore original backup
+    r = await c.post(f"/api/backups/projects/{original_backup}/restore")
+    assert r.status == 200
+    
+    # Verify project was actually restored
+    r = await c.get("/api/project")
+    restored = await r.json()
+    assert restored["name"] == "Original"
+    assert restored["controllers"][0]["node"] == "boneio-r1"
+
+
+async def test_ai_status_no_key(aiohttp_client, settings: Settings) -> None:
+    """Test AI status endpoint without API key."""
+    c = await aiohttp_client(create_app(settings))
+    
+    # Save project with AI provider
+    project = {"name": "Test", "controllers": [], "circuits": [], "inputs": [], "settings": {"ai": {"provider": "meta"}}}
+    r = await c.put("/api/project", json=project)
+    assert r.status == 200
+    
+    # Check AI status
+    r = await c.get("/api/ai/status")
+    assert r.status == 200
+    data = await r.json()
+    assert data["provider"] == "meta"
+    assert data["available"] is False  # No API key set
+    assert "meta" in data["providers"]
+
+
+async def test_ai_generate_no_description(aiohttp_client, settings: Settings) -> None:
+    """Test AI generate endpoint without description."""
+    c = await aiohttp_client(create_app(settings))
+    
+    r = await c.post("/api/ai/generate", json={})
+    assert r.status == 400
+
+
+async def test_ai_generate_no_config(aiohttp_client, settings: Settings) -> None:
+    """Test AI generate endpoint without AI configured."""
+    c = await aiohttp_client(create_app(settings))
+    
+    r = await c.post("/api/ai/generate", json={"description": "Test dom"})
+    assert r.status == 200
+    data = await r.json()
+    assert "error" in data
+    assert "nie jest skonfigurowany" in data["error"].lower()
+
+
+async def test_ha_sync_identically_named_circuits(aiohttp_server, aiohttp_client, settings: Settings) -> None:
+    """Test that identically named circuits (like 'Sufit') get assigned to correct areas."""
+    # Track device updates
+    device_updates = []
+    
+    class FakeHAWithDevices:
+        def __init__(self):
+            # Two 'Sufit' devices, both without area yet
+            self.devices = [
+                {"id": "main", "name": "boneio-r1", "config_entries": ["entry1"], "via_device_id": None, "area_id": None, "labels": []},
+                {"id": "dev1", "name": "Sufit", "via_device_id": "main", "area_id": None, "labels": []},
+                {"id": "dev2", "name": "Sufit", "via_device_id": "main", "area_id": None, "labels": []},
+            ]
+        
+        def app(self):
+            app = web.Application()
+            app.router.add_get("/api/websocket", self.ws_handler)
+            app.router.add_get("/api/states", self.states)
+            return app
+        
+        async def states(self, request):
+            return web.json_response([])
+        
+        async def ws_handler(self, request):
+            ws = web.WebSocketResponse()
+            await ws.prepare(request)
+            await ws.send_json({"type": "auth_required"})
+            await ws.receive_json()
+            await ws.send_json({"type": "auth_ok"})
+            
+            async for msg in ws:
+                if msg.type == aiohttp.WSMsgType.TEXT:
+                    data = json.loads(msg.data)
+                    result = None
+                    if data["type"] == "config/floor_registry/list":
+                        result = [{"floor_id": "f1", "name": "Parter"}]
+                    elif data["type"] == "config/area_registry/list":
+                        result = [
+                            {"area_id": "salon", "name": "Salon", "floor_id": "f1"},
+                            {"area_id": "kuchnia", "name": "Kuchnia", "floor_id": "f1"},
+                        ]
+                    elif data["type"] == "config/area_registry/create":
+                        result = {"area_id": data.get("name", "").lower(), "name": data.get("name")}
+                    elif data["type"] == "config/label_registry/list":
+                        result = []
+                    elif data["type"] == "config/device_registry/list":
+                        result = self.devices
+                    elif data["type"] == "config/device_registry/update":
+                        # Track what areas are being assigned
+                        device_updates.append({"device_id": data.get("device_id"), "area_id": data.get("area_id")})
+                        result = {}
+                    else:
+                        result = []
+                    await ws.send_json({"id": data["id"], "type": "result", "success": True, "result": result})
+            return ws
+    
+    fake = FakeHAWithDevices()
+    srv = await aiohttp_server(fake.app())
+    settings.ha_url, settings.ha_token = str(srv.make_url("")).rstrip("/"), "tok"
+    c = await aiohttp_client(create_app(settings))
+    
+    # Send sync request with two 'Sufit' circuits in different areas
+    payload = {
+        "controllers": [{
+            "name": "boneio-r1",
+            "node": "boneio-r1",
+            "entry": "entry1",
+            "children": [
+                {"name": "Sufit", "area": "Salon"},
+                {"name": "Sufit", "area": "Kuchnia"},
+            ]
+        }]
+    }
+    
+    r = await c.post("/api/ha/sync", json=payload)
+    assert r.status == 200
+    
+    # Both devices should be updated, with different area_ids
+    assert len(device_updates) == 2
+    area_ids = {u["area_id"] for u in device_updates}
+    assert "salon" in area_ids
+    assert "kuchnia" in area_ids
+    
+    # Each device should get a unique area
+    device_ids = [u["device_id"] for u in device_updates]
+    assert len(set(device_ids)) == 2  # Two different devices

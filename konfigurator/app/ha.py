@@ -131,19 +131,59 @@ class HA:
                     if want_area and main.get("area_id") != want_area:
                         await ws.call("config/device_registry/update", device_id=main["id"], area_id=want_area)
                     kids = [d for d in devices if d.get("via_device_id") == main["id"]]
+                    # Group children by name for smarter matching when names repeat
+                    children_by_name: dict[str, list[dict]] = {}
+                    for child in c.get("children", []):
+                        name = child["name"]
+                        children_by_name.setdefault(name, []).append(child)
+                    
+                    # First pass: match children that already have correct area (no change needed)
+                    matched_kids: set[str] = set()
                     for child in c.get("children", []):
                         area_id = areas.get(child.get("area") or "", {}).get("area_id")
-                        # Match by name AND area (for circuits with same name in different rooms like "Sufit")
-                        # Priority: 1) exact name + exact area, 2) exact name + no area yet, 3) exact name only
-                        match = next((d for d in kids if d.get("name") == child["name"] and d.get("area_id") == area_id), None) \
-                            or next((d for d in kids if d.get("name") == child["name"] and not d.get("area_id")), None) \
-                            or next((d for d in kids if d.get("name") == child["name"]), None)
+                        for d in kids:
+                            if d["id"] in matched_kids:
+                                continue
+                            if d.get("name") == child["name"] and d.get("area_id") == area_id:
+                                matched_kids.add(d["id"])
+                                child["_matched_device"] = d
+                                break
+                    
+                    # Second pass: match remaining children to devices without area
+                    for child in c.get("children", []):
+                        if "_matched_device" in child:
+                            continue
+                        area_id = areas.get(child.get("area") or "", {}).get("area_id")
+                        for d in kids:
+                            if d["id"] in matched_kids:
+                                continue
+                            if d.get("name") == child["name"] and not d.get("area_id"):
+                                matched_kids.add(d["id"])
+                                child["_matched_device"] = d
+                                break
+                    
+                    # Third pass: match any remaining by name only (fallback)
+                    for child in c.get("children", []):
+                        if "_matched_device" in child:
+                            continue
+                        for d in kids:
+                            if d["id"] in matched_kids:
+                                continue
+                            if d.get("name") == child["name"]:
+                                matched_kids.add(d["id"])
+                                child["_matched_device"] = d
+                                break
+                    
+                    # Now process all matched children
+                    for child in c.get("children", []):
+                        match = child.pop("_matched_device", None)
                         if not match:
                             continue
-                        kids.remove(match)
+                        # Get the area_id for THIS child (not the one from previous iteration!)
+                        child_area_id = areas.get(child.get("area") or "", {}).get("area_id")
                         upd: dict[str, Any] = {}
-                        if area_id and match.get("area_id") != area_id:
-                            upd["area_id"] = area_id
+                        if child_area_id and match.get("area_id") != child_area_id:
+                            upd["area_id"] = child_area_id
                         lab = sorted({labels[n]["label_id"] for n in child.get("labels", []) if n in labels} | set(match.get("labels", [])))
                         if lab != sorted(match.get("labels", [])):
                             upd["labels"] = lab
