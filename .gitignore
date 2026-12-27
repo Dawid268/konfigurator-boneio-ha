@@ -8,3 +8,5 @@ out*/
 secrets.yaml
 projekt.json
 .venv/
+test-results/
+.pw-browsers/

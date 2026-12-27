@@ -5,7 +5,8 @@ import assert from 'node:assert/strict';
 import { sampleProject, buildFromWizard, emptyProject } from '../konfigurator/app/web/js/model.js';
 import { parseCircuitsCSV, profileFromDevice, genHASync, genESPHome, applyHASyncMappings, genFiles, secretsMap, validate, slug } from '../konfigurator/app/web/js/gen.js';
 import { generateAutoProposal } from '../konfigurator/app/web/js/auto.js';
-import { buildAiSelection, applyButtonTemplate } from '../konfigurator/app/web/js/wdrozenie.js';
+import { buildAiSelection, applyButtonTemplate, FIRST_ROOMS, applyFirstRoomChoice } from '../konfigurator/app/web/js/wdrozenie.js';
+import { describeInputState } from '../konfigurator/app/web/js/io.js';
 
 let n = 0; const t = (name, fn) => { fn(); n++; console.log(`ok  ${name}`); };
 t('przykładowy projekt bez błędów', () => assert.deepEqual(validate(sampleProject()).filter((x) => x.level === 'error'), []));
@@ -154,5 +155,41 @@ t('szablon przycisków rolety: para góra/dół zamiast dwóch razy w górę', (
   assert.match(b.single, /^cover_down_hold:/);
   assert.equal(a.single.split(':')[1], b.single.split(':')[1]); // ta sama roleta
   assert.deepEqual(validate(P).filter((x) => x.level === 'error'), []);
+});
+t('przegląd domu: czujnik drzwi pokazuje otwarte/zamknięte, nie off', () => {
+  const inp = { kind: 'contact', deviceClass: 'door' };
+  const b = (state) => ({ entity_id: 'binary_sensor.czujnik_drzwi', state, available: true, entities: [] });
+  assert.equal(describeInputState(inp, b('off')).text, 'zamknięte');
+  assert.equal(describeInputState(inp, b('on')).text, 'otwarte');
+  const motion = { kind: 'contact', deviceClass: 'motion' };
+  assert.equal(describeInputState(motion, b('on')).text, 'aktywny');
+  assert.equal(describeInputState(motion, b('off')).text, 'nieaktywny');
+});
+t('przegląd domu: przycisk pokazuje rodzaj naciśnięcia i lokalny czas, nie surowy znacznik', () => {
+  const inp = { kind: 'button' };
+  const withType = { entity_id: 'event.salon_wejscie', state: '2026-01-01T10:05:00+00:00', available: true, event_type: 'single', entities: [] };
+  const txt = describeInputState(inp, withType).text;
+  assert.match(txt, /^pojedyncze naciśnięcie · \d{2}\.\d{2}\.\d{4}/);
+  assert.doesNotMatch(txt, /T10:05|\+00:00/);
+  const noType = { entity_id: 'event.salon_wejscie', state: '2026-01-01T10:05:00+00:00', available: true, entities: [] };
+  assert.match(describeInputState(inp, noType).text, /^naciśnięcie · \d{2}\.\d{2}\.\d{4}/);
+  assert.equal(describeInputState(inp, { entity_id: 'event.x', state: 'hold', available: true, entities: [] }).text, 'przytrzymanie naciśnięcie');
+  assert.equal(describeInputState(inp, null).text, 'brak danych z HA');
+  assert.equal(describeInputState(inp, { entity_id: 'event.x', state: 'unavailable', available: false }).text, 'niedostępna');
+});
+t('pierwszy start: gotowe pokoje zaznaczają się jednym kliknięciem, odznaczenie usuwa', () => {
+  assert.deepEqual(FIRST_ROOMS.map((r) => r.name), ['Salon', 'Kuchnia', 'Sypialnia', 'Łazienka', 'Hol']);
+  const floors = [{ name: 'Parter', rooms: [] }];
+  applyFirstRoomChoice(floors, 'Salon', true);
+  applyFirstRoomChoice(floors, 'Salon', true); // ponowne zaznaczenie nie dubluje
+  assert.equal(floors[0].rooms.length, 1);
+  assert.deepEqual(
+    [floors[0].rooms[0].lights, floors[0].rooms[0].sockets, floors[0].rooms[0].covers, floors[0].rooms[0].buttons],
+    [2, 2, 1, 1]);
+  floors[0].rooms[0].lights = 5; // edytowana liczba przetrwa ponowny render/check
+  applyFirstRoomChoice(floors, 'Salon', true);
+  assert.equal(floors[0].rooms[0].lights, 5);
+  applyFirstRoomChoice(floors, 'Salon', false);
+  assert.equal(floors[0].rooms.length, 0);
 });
 console.log(`${n} testów OK`);

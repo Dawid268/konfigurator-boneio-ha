@@ -9,6 +9,28 @@ const BONEIO = PROFILES.filter((p) => p.vendor === 'boneIO' || p.id.startsWith('
 const cap = (profile) => { const c = { profile, gpioOut: ['GPIO16', 'GPIO17', 'GPIO18', 'GPIO19'], gpioIn: ['GPIO25', 'GPIO26', 'GPIO27', 'GPIO32'] }; return { out: outputs(c).length, in: inputs(c).length }; };
 const room = (name, o = {}) => ({ name, lights: 1, sockets: 0, covers: 0, buttons: 1, ...o });
 
+// Guided first start: ready-made rooms the new user ticks in one click and
+// then fine-tunes (lights / sockets / covers / buttons counts).
+export const FIRST_ROOMS = [
+  { name: 'Salon', lights: 2, sockets: 2, covers: 1, buttons: 1 },
+  { name: 'Kuchnia', lights: 1, sockets: 2, covers: 1, buttons: 1 },
+  { name: 'Sypialnia', lights: 1, sockets: 1, covers: 1, buttons: 1 },
+  { name: 'Łazienka', lights: 1, sockets: 1, covers: 0, buttons: 1 },
+  { name: 'Hol', lights: 1, sockets: 0, covers: 0, buttons: 1 },
+];
+
+/** Tick/untick a ready-made room on the first wizard floor (idempotent, keeps edited counts). */
+export function applyFirstRoomChoice(floors, name, on) {
+  const preset = FIRST_ROOMS.find((r) => r.name === name);
+  if (!preset) return floors;
+  if (!floors.length) floors.push({ name: 'Parter', rooms: [] });
+  const rooms = floors[0].rooms ||= [];
+  const idx = rooms.findIndex((r) => r.name === name);
+  if (on && idx < 0) rooms.push(room(name, { lights: preset.lights, sockets: preset.sockets, covers: preset.covers, buttons: preset.buttons }));
+  if (!on && idx >= 0) rooms.splice(idx, 1);
+  return floors;
+}
+
 // ---------------------------------------------------------------- wizard state
 function emptyWizard() {
   return {
@@ -90,8 +112,22 @@ async function buildProposal(ctx) {
   const hasWizardCtrl = W.controllers.length > 0;
   const hasFoundCtrl = (W.found || []).some((d) => profileFromDevice(d)?.profile);
   const imports = selectedImports();
+  // Guided first start: never build a proposal out of thin air. With no
+  // rooms ticked/described, no controller, no HA device and no imported
+  // file (and an empty project) there is nothing real to propose — send the
+  // user to the room/controller steps instead of creating an empty shell.
+  const hasWizardRooms = W.floors.some((f) => (f.rooms || []).some((r) => r.name));
+  const hasProjectData = ctx.P().controllers.length > 0 || ctx.P().circuits.length > 0 || ctx.P().areas.length > 0;
+  if (!hasWizardRooms && !hasWizardCtrl && !hasFoundCtrl && !imports.some((p) => p?.node) && !hasProjectData) {
+    ctx.toast('Najpierw zaznacz pokoje i wybierz sterownik poniżej');
+    const panel = document.getElementById('first-start') || document.getElementById('wz');
+    panel?.scrollIntoView({ behavior: 'smooth' });
+    panel?.querySelector('input[type=checkbox]')?.focus({ preventScroll: true });
+    return;
+  }
   const hasAnyCtrl = ctx.P().controllers.length > 0 || hasWizardCtrl || hasFoundCtrl || imports.some((p) => p?.node);
-  const defaultProfile = hasAnyCtrl ? null : (document.getElementById('auto-profile')?.value || 'boneio-gen1-v07');
+  const defaultProfile = hasAnyCtrl ? null
+    : (document.getElementById('first-profile')?.value || document.getElementById('auto-profile')?.value || D.firstProfile || 'boneio-gen1-v07');
   const proposal = generateAutoProposal({
     project: ctx.P(),
     found: W.found || [],
@@ -109,6 +145,7 @@ async function buildProposal(ctx) {
   D.proposalRules = new Set(proposal.suggestedRules.map((r) => r.id));
   ctx.render();
   ctx.toast('Propozycja gotowa — sprawdź i zatwierdź');
+  document.getElementById('proposal-preview')?.scrollIntoView({ behavior: 'smooth' });
 }
 
 function renderProposalPreview(ctx) {
@@ -641,16 +678,42 @@ export function vStart(ctx) {
         </div>` : ''}
     </div>`;
 
-  const welcomeHtml = ctx.firstRun?.() ? `<div class="card" style="margin-bottom:24px;border-left:4px solid var(--ok)">
+  const guidedRooms = W.floors[0]?.rooms || [];
+  const guidedCanGenerate = guidedRooms.some((r) => r.name)
+    || W.controllers.length > 0 || foundUsable > 0
+    || (D.esphomeFiles || []).some((f) => f.parsed?.node && (!D.selectedEsphomeFiles || D.selectedEsphomeFiles.has(f.path)))
+    || (D.pastedImports || []).length > 0;
+  const firstCount = (ri, k, label, roomName) => `<label class="first-count"><span>${label}</span><input type="number" min="0" max="20" data-w="0:${ri}:${k}" value="${h(guidedRooms[ri][k])}" aria-label="${h(roomName)}: ${label}"></label>`;
+  const firstRoomsHtml = FIRST_ROOMS.map((preset) => {
+    const ri = guidedRooms.findIndex((r) => r.name === preset.name);
+    const picked = ri >= 0;
+    return `<div class="first-room${picked ? ' picked' : ''}">
+      <label class="check first-room-name"><input type="checkbox" data-first-room="${h(preset.name)}"${picked ? ' checked' : ''}> <b>${h(preset.name)}</b></label>
+      ${picked ? `<div class="first-counts">${firstCount(ri, 'lights', 'Światła', preset.name)}${firstCount(ri, 'sockets', 'Gniazda', preset.name)}${firstCount(ri, 'covers', 'Rolety', preset.name)}${firstCount(ri, 'buttons', 'Przyciski', preset.name)}</div>` : ''}
+    </div>`;
+  }).join('');
+  const guidedFoundHtml = foundUsable ? `<p class="hint">Znalezione w Home Assistant — kliknij „Użyj”, aby dodać sterownik do projektu:</p>${(W.found || []).filter((d) => profileFromDevice(d)?.profile && !W.controllers.some((c) => c.haEntry === d.entry_id)).map((d) => `<div class="wz-ctrl"><b>${h(d.name || d.title)}</b><span class="meta">${h(d.model || '?')} · ${h(d.host)}</span><button class="btn small" data-act="w-use" data-e="${h(d.entry_id)}">Użyj</button></div>`).join('')}` : '';
+  const welcomeHtml = ctx.firstRun?.() ? `<div class="card highlight" id="first-start" style="margin-bottom:24px;border-left:4px solid var(--ok)">
       <h2 style="margin-top:0">Jak zacząć?</h2>
-      <p class="lede" style="margin-bottom:12px">To jest pusty projekt — przykładowy dom nie jest tu wczytany jako Twój. Wybierz:</p>
-      <div class="row wrap" style="gap:8px">
-        <button class="btn primary" data-act="auto-setup">⚡ Automatycznie</button>
-        <button class="btn" data-act="start-manual">✍️ Ręcznie (kreator poniżej)</button>
-        <button class="btn" data-act="auto-scan">📁 Import z katalogu ESPHome</button>
-        <button class="btn ghost" data-act="start-sample">Zobacz przykładowy dom</button>
-      </div>
-      <p class="hint" style="margin-top:8px">Automatycznie: użyje pokoi i sterowników z kreatora, urządzeń z Home Assistant i plików ESPHome. Ręcznie: opisujesz dom w kreatorze poniżej. Import: zeskanuj katalog ESPHome lub wklej plik YAML. Przykładowy dom otworzysz tylko do podglądu — cofnięcie przywraca pusty projekt.</p>
+      <p class="lede" style="margin-bottom:12px">To jest pusty projekt — przykładowy dom nie jest tu wczytany jako Twój. Opisz swój dom w trzech krokach, a konfigurator przygotuje propozycję obwodów i przycisków. Nic nie wymyślamy bez Twojej wiedzy: propozycję najpierw zobaczysz w podglądzie.</p>
+      <h3>1. Pokoje</h3>
+      <p class="hint" style="margin-top:0">Zaznacz gotowe pokoje jednym kliknięciem i dopasuj liczby: ile świateł, gniazd, rolet i przycisków ma być w każdym pokoju. Własny pokój dodasz w kreatorze poniżej.</p>
+      <div class="first-rooms">${firstRoomsHtml}</div>
+      <h3>2. Sterownik</h3>
+      ${guidedFoundHtml}
+      <label class="f" style="max-width:420px"><span>Model sterownika</span>
+        <select id="first-profile">${PROFILES.map((p) => `<option value="${h(p.id)}"${p.id === (D.firstProfile || 'boneio-gen1-v07') ? ' selected' : ''}>${h(p.label)}</option>`).join('')}</select></label>
+      <p class="hint">Jeśli sterownik jest już dodany w Home Assistant, użyj przycisku „Użyj” powyżej — model wybierzesz tylko, gdy nie ma go w HA. Więcej sterowników dodasz w kreatorze poniżej.</p>
+      <h3>3. Wygeneruj propozycję</h3>
+      <button class="btn primary big" data-act="auto-setup"${guidedCanGenerate ? '' : ' disabled'}>Wygeneruj propozycję</button>
+      <p class="hint">${guidedCanGenerate ? 'Powstanie propozycja z zaznaczonymi pokojami i wybranym sterownikiem — sprawdzisz ją przed zatwierdzeniem.' : 'Najpierw zaznacz co najmniej jeden pokój powyżej albo zaimportuj istniejącą konfigurację poniżej.'}</p>
+      <details style="margin-top:8px"><summary><b>Masz już pliki ESPHome albo urządzenia w Home Assistant?</b></summary>
+        <p class="hint" style="margin-top:8px">Zeskanuj katalog ESPHome albo wklej plik YAML w panelu „Szybka konfiguracja” poniżej — konfigurator zaimportuje prawdziwe obwody i przyciski z pliku, bez zgadywania. Urządzenia z Home Assistant możesz też dodać przyciskiem „Użyj” w kroku 2.</p>
+        <div class="row wrap" style="gap:8px">
+          <button class="btn" data-act="auto-scan">📁 Skanuj katalog ESPHome</button>
+          <button class="btn" data-act="start-manual">✍️ Ręcznie (kreator poniżej)</button>
+          <button class="btn ghost" data-act="start-sample">Zobacz przykładowy dom</button>
+        </div></details>
     </div>` : '';
 
   const proposalHtml = renderProposalPreview(ctx);
@@ -1271,6 +1334,12 @@ export function onChange(ctx, t) {
     if (t.checked) D.selectedEsphomeFiles.add(t.dataset.esphomeFile); else D.selectedEsphomeFiles.delete(t.dataset.esphomeFile);
     return true;
   }
+  if (t.dataset.firstRoom !== undefined) {
+    applyFirstRoomChoice(W.floors, t.dataset.firstRoom, t.checked);
+    markInitialized();
+    return ctx.render(), true;
+  }
+  if (t.id === 'first-profile' || t.id === 'auto-profile') { D.firstProfile = v; return true; }
   if (t.dataset.w) {
     const [fi, ri, k] = t.dataset.w.split(':');
     if (k === 'name' && ri === '') W.floors[fi].name = v;
@@ -1341,10 +1410,14 @@ export function onClick(ctx, b) {
         <p>Obecny projekt zostanie zastąpiony propozycją${selectedRules.length ? ` wraz z ${selectedRules.length} automatyzacjami` : ''}. Przedtem powstanie kopia zapasowa, a zmianę cofniesz przyciskiem „Cofnij”.</p>`).then(async (ok) => {
         if (ok && D.autoProposal && await backupBeforeReplace(ctx)) {
           applySuggestedRules(D.autoProposal.project, selectedRules);
-          ctx.setProject(D.autoProposal.project);
+          const applied = D.autoProposal.project;
+          ctx.setProject(applied);
           D.autoProposal = null;
           D.pastedImports = [];
-          ctx.toast('Projekt zastosowany');
+          const nButtons = applied.inputs.filter((i) => i.kind === 'button').length;
+          const summary = `${applied.areas.length} pokoi, ${applied.circuits.length} obwodów, ${nButtons} przycisków na ${applied.controllers.length} sterowniku`;
+          ctx.setNotice?.(`<b>Propozycja zastosowana.</b> Utworzono: ${ctx.h(summary)}. Następny krok: sprawdź rozdzielnicę, dopisz brakujące obwody, a potem przejdź do zakładki <a href="#wdrozenie">Wdrożenie</a>, aby zapisać pliki i wgrać sterowniki.`);
+          ctx.toast(`Gotowe: ${summary}`);
           location.hash = '#sterowniki';
         }
       });
@@ -1712,6 +1785,8 @@ async function doBuild(ctx) {
       if (r?.key && atob(r.key).length === 32) ctx.mutate(() => { ctx.P().keys[c.node] = r.key; }, { render: false });
     }).catch(() => {});
   }
+  const nButtons = project.inputs.filter((i) => i.kind === 'button').length;
+  ctx.setNotice?.(`<b>Projekt utworzony.</b> Utworzono: ${ctx.h(`${project.areas.length} pokoi, ${project.circuits.length} obwodów, ${nButtons} przycisków na ${project.controllers.length} sterowniku`)}. Następny krok: sprawdź rozdzielnicę, a potem przejdź do zakładki <a href="#wdrozenie">Wdrożenie</a>, aby zapisać pliki i wgrać sterowniki.`);
   ctx.toast(warnings.length ? `Projekt utworzony z uwagami: ${warnings.length}` : 'Projekt gotowy — sprawdź rozdzielnicę');
   if (warnings.length) ctx.ask(`<h2>Projekt utworzony, ale…</h2><ul>${warnings.map((w) => `<li>${ctx.h(w)}</li>`).join('')}</ul><p>Dodaj sterownik albo zmniejsz liczby i utwórz projekt ponownie.</p>`);
   location.hash = '#sterowniki';

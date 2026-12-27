@@ -12,7 +12,10 @@ export default defineConfig({
     baseURL: 'http://localhost:8099',
     trace: 'on-first-retry',
     screenshot: 'only-on-failure',
-    video: 'retain-on-failure',
+    // Recording needs ffmpeg, which is often absent locally and used to fail
+    // every test ("Executable doesn't exist ... ffmpeg"). Off by default;
+    // opt in with E2E_VIDEO=1 (locally with ffmpeg, or in CI).
+    video: process.env.E2E_VIDEO ? 'retain-on-failure' : 'off',
     // Locally there may be no downloaded Playwright browser; CI installs
     // Chromium (`npx playwright install --with-deps chromium`). To use a
     // system Chrome instead: PLAYWRIGHT_CHANNEL=chrome npx playwright test

@@ -5,12 +5,12 @@ import { sampleProject, emptyProject } from './model.js';
 import { defineBlocks, TOOLBOX, compileWorkspace, irToState, triggerText } from './blocks.js';
 import { server, detect, api } from './api.js';
 import * as W from './wdrozenie.js';
-import { icon, describe, linkMap, GESTURES, GESTURE_SHORT, openPicker, closePicker, pickerOpen } from './io.js';
+import { icon, describe, linkMap, GESTURES, GESTURE_SHORT, openPicker, closePicker, pickerOpen, describeInputState, formatLocalDateTime } from './io.js';
 
 const KEY = 'konfigurator.project.v1';
 const VIEWS = ['start', 'asystent', 'przeglad', 'sterowniki', 'obwody', 'przyciski', 'logika', 'pokoje', 'wdrozenie', 'eksport', 'ustawienia'];
 const MODE_KEY = 'konfigurator.mode';
-const ui = { pick: null, focus: null, view: 'sterowniki', ctrl: null, sel: null, file: null, fCtrl: '', fArea: '', q: '', unused: false, rule: null, haStatus: null, ovQ: '', ovErr: '', ovByCircuit: {}, ovByInput: {}, ovBusy: {} };
+const ui = { pick: null, focus: null, view: 'sterowniki', ctrl: null, sel: null, file: null, fCtrl: '', fArea: '', q: '', unused: false, rule: null, haStatus: null, ovQ: '', ovErr: '', ovByCircuit: {}, ovByInput: {}, ovBusy: {}, notice: null, noticeView: null };
 let ovTimer = null; let ovInFlight = false; let ovGen = 0; let ovPrevInputStates = {}; const ovLastPresses = [];
 let P; let ws = null; let loadingWs = false; let blockProblems = []; const hist = [];
 const $ = (s) => document.querySelector(s);
@@ -87,7 +87,8 @@ function setProject(np) {
   });
   if (ws) loadWorkspace();
 }
-const ctx = { P: () => P, h, mutate, render: () => render(), toast: (m) => toast(m), keyFor: (n) => keyFor(n), ask, setProject, view: () => ui.view, firstRun: () => firstRun };
+const ctx = { P: () => P, h, mutate, render: () => render(), toast: (m) => toast(m), keyFor: (n) => keyFor(n), ask, setProject, view: () => ui.view, firstRun: () => firstRun,
+  setNotice: (html, view = 'sterowniki') => { ui.notice = html; ui.noticeView = view; } };
 function setMode(adv) {
   document.body.classList.toggle('simple', !adv);
   try { localStorage.setItem(MODE_KEY, adv ? 'adv' : 'simple'); } catch { /* ignore */ }
@@ -145,22 +146,23 @@ function renderSteps() {
     { name: 'Mój dom', href: '#przeglad', done: anyOnline },
   ];
   const next = steps.find((s) => !s.done);
-  el.innerHTML = `<span class="step-label">Twój postęp:</span> ${steps.map((s, i) => {
-    const mark = s.done ? '✓' : s.ready && s === next ? 'gotowe' : '';
-    const cur = STEP_OF[ui.view] === s.href ? ' aria-current="step"' : '';
-    return `<span class="step${s.done ? ' done' : ''}${s === next ? ' next-step' : ''}"><a href="${s.href}"${cur}>${i + 1}. ${h(s.name)}</a>${mark ? ` <span class="step-mark">${mark}</span>` : ''}</span>`;
-  }).join('<span class="step-sep" aria-hidden="true">→</span>')}
-  ${next ? `<span class="step-next">Następny krok: <a href="${next.href}">${h(next.name)}</a></span>` : '<span class="step-next">Wszystko gotowe — zajrzyj do „Mój dom”.</span>'}`;
+  const curIdx = steps.findIndex((s) => s.href === STEP_OF[ui.view]);
+  const dots = steps.map((s, i) => `<span class="step-dot${s.done ? ' done' : ''}${i === curIdx ? ' current' : ''}"></span>`).join('');
+  el.innerHTML = `<span class="step-label">Krok ${curIdx >= 0 ? curIdx + 1 : 1} z ${steps.length}</span>`
+    + `<span class="step-dots" aria-hidden="true">${dots}</span>`
+    + (next ? `<span class="step-next">Następny krok: <a href="${next.href}">${h(next.name)}</a></span>` : '<span class="step-next">Wszystko gotowe — zajrzyj do „Mój dom”.</span>');
 }
 function render() {
   document.querySelectorAll('#tabs a').forEach((a) => a.setAttribute('aria-current', a.hash === STEP_OF[ui.view] ? 'page' : 'false'));
   document.querySelectorAll('#subtabs a').forEach((a) => a.setAttribute('aria-current', a.hash === `#${ui.view}` ? 'page' : 'false'));
   renderSteps();
+  if (ui.noticeView && ui.view !== ui.noticeView) { ui.notice = null; ui.noticeView = null; }
   const logic = ui.view === 'logika';
   $('#logic').hidden = !logic;
   const m = $('#main'); m.classList.toggle('tight', logic);
-  m.innerHTML = { start: () => W.vStart(ctx), asystent: () => W.vAi(ctx), przeglad: vOverview, sterowniki: vCabinet, obwody: vCircuits, przyciski: vInputs, logika: vLogicHead, pokoje: vRooms,
+  const viewHtml = { start: () => W.vStart(ctx), asystent: () => W.vAi(ctx), przeglad: vOverview, sterowniki: vCabinet, obwody: vCircuits, przyciski: vInputs, logika: vLogicHead, pokoje: vRooms,
     wdrozenie: () => W.vDeploy(ctx), eksport: vExport, ustawienia: () => W.vSettings(ctx) }[ui.view]();
+  m.innerHTML = (ui.notice ? `<div class="card applied-notice" role="status"><span>${ui.notice}</span><button class="btn small ghost" data-act="notice-close">Zamknij</button></div>` : '') + viewHtml;
   if (logic) showLogic();
   if (ui.view === 'start') W.discover(ctx);
   if (ui.view === 'asystent' || ui.view === 'ustawienia') W.ensureAiStatus(ctx);
@@ -188,12 +190,8 @@ function ovStateInfo(b) {
   if (b.state == null || b.state === '') return { text: 'nieznane', cls: 'unknown', ok: false };
   return { text: OV_STATE_PL[b.state] || String(b.state), cls: 'known', ok: true };
 }
-function ovInputStateInfo(b) {
-  if (!b) return { text: 'brak danych z HA', cls: 'unknown' };
-  if (!b.entity_id) return { text: 'brak encji w HA', cls: 'unknown' };
-  if (!b.available || b.state === 'unavailable') return { text: 'niedostępna', cls: 'unavailable' };
-  if (b.state == null || b.state === '') return { text: '—', cls: 'unknown' };
-  return { text: String(b.state), cls: 'known' };
+function ovInputStateInfo(inp, b) {
+  return describeInputState(inp, b);
 }
 function ovCtrlInfo(entry) {
   if (!entry) return { text: 'brak danych z HA', cls: '' };
@@ -221,16 +219,16 @@ function ovControlButtons(c) {
 function ovCircuitRow(c) {
   const b = ovBindingOf(c); const info = ovStateInfo(b);
   return `<div class="ov-circuit" data-ov-circuit="${h(c.id)}">${icon(c.type)}
-    <span class="ov-name">${h(c.name)}</span>
+    <span class="ov-name" title="${h(c.name)}">${h(c.name)}</span>
     <span class="ov-state ov-st-${info.cls}" data-ov-state role="status">${h(info.text)}</span>
     ${ovHaOn() ? ovControlButtons(c) : ''}</div>`;
 }
 function ovInputRow(inp) {
-  const key = `${inp.ctrl}:${inp.ch}`; const b = ui.ovByInput[key] || null; const info = ovInputStateInfo(b);
+  const key = `${inp.ctrl}:${inp.ch}`; const b = ui.ovByInput[key] || null; const info = ovInputStateInfo(inp, b);
   const last = ovLastPresses.find((pr) => pr.input_id === key);
   return `<div class="ov-circuit ov-input" data-ov-input="${h(key)}">${icon(inp.kind)}
-    <span class="ov-name">${h(inp.name || inp.ch)}</span>
-    <span class="meta ov-last">${last ? `ostatnie: ${h(last.at)}` : ''}</span>
+    <span class="ov-name-wrap"><span class="ov-name" title="${h(inp.name || inp.ch)}">${h(inp.name || inp.ch)}</span>
+    <span class="meta ov-last">${last ? `ostatnie: ${h(last.detail)} · ${h(last.at)}` : ''}</span></span>
     <span class="ov-state ov-st-${info.cls}" data-ov-input-state role="status">${h(info.text)}</span></div>`;
 }
 function ovListHtml() {
@@ -345,10 +343,12 @@ async function fetchHaStatus() {
         const prev = ovPrevInputStates[b.input_id];
         const cur = b.state ?? null;
         if (prev !== undefined && cur !== null && prev !== cur) {
-          const inp = P.inputs.find((i) => `${i.ctrl}:${i.ch}` === b.input_id);
+          const inp = P.inputs.find((i) => `${i.ctrl}:${i.ch}` === b.input_id) || { kind: b.kind };
+          const label = describeInputState(inp, { ...b, state: cur }).text;
+          const sep = label.indexOf(' · ');
           ovLastPresses.unshift({ input_id: b.input_id, name: b.name || inp?.name || b.input_id,
-            detail: `${b.kind === 'contact' ? 'czujnik' : 'przycisk'}: ${prev ?? '—'} → ${cur}`,
-            at: new Date().toLocaleTimeString('pl-PL') });
+            detail: sep > 0 ? label.slice(0, sep) : label,
+            at: (sep > 0 ? label.slice(sep + 3) : null) || formatLocalDateTime(new Date()) || '' });
           if (ovLastPresses.length > 10) ovLastPresses.length = 10;
         }
         ovPrevInputStates[b.input_id] = cur;
@@ -387,12 +387,12 @@ function updateOverviewLive() {
     const key = `${inp.ctrl}:${inp.ch}`;
     const row = document.querySelector(`[data-ov-input="${CSS.escape(key)}"]`);
     if (!row) continue;
-    const info = ovInputStateInfo(ui.ovByInput[key] || null);
+    const info = ovInputStateInfo(inp, ui.ovByInput[key] || null);
     const st = row.querySelector('[data-ov-input-state]');
     if (st) { st.textContent = info.text; st.className = `ov-state ov-st-${info.cls}`; }
     const last = ovLastPresses.find((pr) => pr.input_id === key);
     const lastEl = row.querySelector('.ov-last');
-    if (lastEl) lastEl.textContent = last ? `ostatnie: ${last.at}` : '';
+    if (lastEl) lastEl.textContent = last ? `ostatnie: ${last.detail} · ${last.at}` : '';
   }
   for (const c of P.controllers) {
     const card = document.querySelector(`[data-ov-ctrl="${CSS.escape(c.id)}"]`);
@@ -859,6 +859,7 @@ function onClick(e) {
   if (W.onClick(ctx, b)) return;
   switch (a) {
     case 'mode': return setMode(document.body.classList.contains('simple'));
+    case 'notice-close': ui.notice = null; ui.noticeView = null; return render();
     case 'pick-ctrl': ui.ctrl = b.dataset.id; ui.sel = null; return render();
     case 'sel': ui.sel = { kind: b.dataset.kind, id: b.dataset.id }; return render();
     case 'close': ui.sel = null; return render();

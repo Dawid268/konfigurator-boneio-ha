@@ -30,6 +30,57 @@ export const icon = (name, cls = '') => `<svg class="i${cls ? ` ${cls}` : ''}" v
 export const GESTURES = [['single', 'Kliknięcie'], ['double', 'Podwójne kliknięcie'], ['hold', 'Przytrzymanie']];
 export const GESTURE_SHORT = { single: 'klik', double: '2× klik', hold: 'trzymaj' };
 
+// ---------------------------------------------------------------- readable HA input states (home overview)
+// HA event entities report the last press as a raw timestamp and binary
+// sensors as on/off. The overview must show Polish labels, never the raw
+// value: buttons -> press kind (when the entity reports it) + local time,
+// opening sensors -> otwarte/zamknięte, other contacts -> aktywny/nieaktywny.
+export const CLICK_PL = { single: 'pojedyncze', double: 'podwójne', hold: 'przytrzymanie' };
+const OPENING_CLASSES = new Set(['opening', 'door', 'window', 'garage_door']);
+
+export function formatLocalDateTime(state) {
+  const d = new Date(state);
+  if (Number.isNaN(d.getTime())) return null;
+  return d.toLocaleString('pl-PL', { day: '2-digit', month: '2-digit', year: 'numeric', hour: '2-digit', minute: '2-digit' });
+}
+
+function pressKindOf(b) {
+  const fromEntities = (b.entities || []).find((e) => e.entity_id === b.entity_id);
+  const raw = b.event_type || b.attributes?.event_type || fromEntities?.event_type
+    || fromEntities?.attributes?.event_type || null;
+  if (raw && CLICK_PL[raw]) return raw;
+  return CLICK_PL[b.state] ? b.state : null;
+}
+
+/** Polish, readable state of one HA input binding. inp: {kind, deviceClass}; b: binding or null. */
+export function describeInputState(inp, b) {
+  if (!b) return { text: 'brak danych z HA', cls: 'unknown' };
+  if (!b.entity_id) return { text: 'brak encji w HA', cls: 'unknown' };
+  if (!b.available || b.state === 'unavailable') return { text: 'niedostępna', cls: 'unavailable' };
+  if (b.state == null || b.state === '') return { text: '—', cls: 'unknown' };
+  const st = String(b.state);
+  if (inp?.kind === 'contact') {
+    if (OPENING_CLASSES.has(inp.deviceClass || 'opening')) {
+      if (st === 'on') return { text: 'otwarte', cls: 'known' };
+      if (st === 'off') return { text: 'zamknięte', cls: 'known' };
+    } else {
+      if (st === 'on') return { text: 'aktywny', cls: 'known' };
+      if (st === 'off') return { text: 'nieaktywny', cls: 'known' };
+    }
+    return { text: st, cls: 'known' };
+  }
+  if (inp?.kind === 'button') {
+    const at = formatLocalDateTime(st);
+    const kind = pressKindOf(b);
+    if (kind) return { text: `${CLICK_PL[kind]} naciśnięcie${at ? ` · ${at}` : ''}`, cls: 'known' };
+    if (at) return { text: `naciśnięcie · ${at}`, cls: 'known' };
+    if (st === 'on') return { text: 'naciśnięty', cls: 'known' };
+    if (st === 'off') return { text: 'nie naciśnięty', cls: 'known' };
+    return { text: st, cls: 'known' };
+  }
+  return { text: st, cls: 'known' };
+}
+
 // Human description of an action value ("toggle:r1_o03", "cover_up_hold:...", "scope:light:area:salon", "ha", "").
 export function describe(P, v) {
   if (!v) return { icon: 'none', text: 'Nic', sub: '' };

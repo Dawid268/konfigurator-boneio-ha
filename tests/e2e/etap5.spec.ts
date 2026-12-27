@@ -2,11 +2,13 @@ import { test, expect, type Page } from '@playwright/test';
 import { existsSync, mkdirSync, readFileSync, rmSync } from 'node:fs';
 
 const BASE_URL = 'http://localhost:8099';
-const SHOT_DIR = process.env.E2E_SCREENSHOT_DIR || '/home/dawid/Projekty/konfigurator-boneio-ha-ember-work/screens';
+// Screenshots land in the gitignored test-results/screens by default;
+// override with E2E_SCREENSHOT_DIR (CI points it at a temp dir).
+const SHOT_DIR = process.env.E2E_SCREENSHOT_DIR || 'test-results/screens';
 
 function shotPath(name: string): string {
-  try { mkdirSync(SHOT_DIR, { recursive: true }); return `${SHOT_DIR}/${name}`; }
-  catch { const fb = 'test-results/screens'; mkdirSync(fb, { recursive: true }); return `${fb}/${name}`; }
+  mkdirSync(SHOT_DIR, { recursive: true });
+  return `${SHOT_DIR}/${name}`;
 }
 
 const GEN_MARK = '# Test — wygenerowane przez Konfigurator instalacji.\n';
@@ -23,6 +25,7 @@ function dom(name = 'Dom testowy') {
     areas: [
       { id: 'salon', name: 'Salon', floor: 'parter' },
       { id: 'kuchnia', name: 'Kuchnia', floor: 'parter' },
+      { id: 'garaz', name: 'Garaż', floor: 'parter' },
       { id: 'sypialnia', name: 'Sypialnia', floor: 'poddasze' },
     ],
     controllers: [
@@ -34,6 +37,7 @@ function dom(name = 'Dom testowy') {
       { id: 'r1_o06', ctrl: 'r1', type: 'light', out: 'out_06', name: 'Blat', area: 'kuchnia', labels: ['oświetlenie'], fuse: 'F13' },
       { id: 'r1_o11', ctrl: 'r1', type: 'switch', out: 'out_11', name: 'Gniazdo tarasowe', area: 'salon', labels: ['gniazda'], fuse: 'F17' },
       { id: 'r1_o25', ctrl: 'r1', type: 'cover', out: 'out_25', out2: 'out_26', name: 'Roleta salon', area: 'salon', labels: ['rolety'], open_s: 20, close_s: 20, fuse: 'F20' },
+      { id: 'r1_o12', ctrl: 'r1', type: 'switch', out: 'out_12', name: 'Gniazdo garażowe', area: 'garaz', labels: ['gniazda'], fuse: 'F14' },
       { id: 'r2_o01', ctrl: 'r2', type: 'light', out: 'out_01', name: 'Sufit sypialni', area: 'sypialnia', labels: ['oświetlenie'], fuse: 'F31' },
     ],
     inputs: [
@@ -71,10 +75,11 @@ function bindingsPayload(second: boolean) {
           { circuit_id: 'r1_o06', name: 'Blat', type: 'light', entity_id: 'light.kuchnia_blat', state: 'off', available: true, entities: [] },
           { circuit_id: 'r1_o11', name: 'Gniazdo tarasowe', type: 'switch', entity_id: 'switch.gniazdo_tarasowe', state: 'unavailable', available: false, entities: [] },
           { circuit_id: 'r1_o25', name: 'Roleta salon', type: 'cover', entity_id: 'cover.roleta_salon', state: 'closed', available: true, entities: [] },
+          { circuit_id: 'r1_o12', name: 'Gniazdo garażowe', type: 'switch', entity_id: 'switch.gniazdo_garazowe', state: 'off', available: true, entities: [] },
         ],
         inputs: [
-          { input_id: 'r1:in_02', ctrl: 'r1', ch: 'in_02', name: 'Salon wejście', kind: 'button', entity_id: 'event.salon_wejscie', state: second ? '2026-01-01T10:05:00+00:00' : '2026-01-01T10:00:00+00:00', available: true, entities: [] },
-          { input_id: 'r1:in_25', ctrl: 'r1', ch: 'in_25', name: 'Roleta góra', kind: 'button', entity_id: 'event.roleta_gora', state: '2026-01-01T09:00:00+00:00', available: true, entities: [] },
+          { input_id: 'r1:in_02', ctrl: 'r1', ch: 'in_02', name: 'Salon wejście', kind: 'button', entity_id: 'event.salon_wejscie', state: second ? '2026-01-01T10:05:00+00:00' : '2026-01-01T10:00:00+00:00', available: true, event_type: second ? 'double' : 'single', entities: [] },
+          { input_id: 'r1:in_25', ctrl: 'r1', ch: 'in_25', name: 'Roleta góra', kind: 'button', entity_id: 'event.roleta_gora', state: '2026-01-01T09:00:00+00:00', available: true, event_type: 'hold', entities: [] },
           { input_id: 'r1:in_32', ctrl: 'r1', ch: 'in_32', name: 'Czujnik drzwi', kind: 'contact', entity_id: 'binary_sensor.czujnik_drzwi', state: 'off', available: true, entities: [] },
         ],
       },
@@ -112,19 +117,51 @@ async function stubHa(page: Page): Promise<HaStub> {
 }
 
 test.describe('Etap 5 — prowadzony interfejs i przegląd domu', () => {
-  test('pierwszy start: automatyczna konfiguracja nowego domu', async ({ page }) => {
+  test('pierwszy start: prowadzony wybór pokoi, sterownika i propozycji', async ({ page }) => {
+    test.setTimeout(90000);
     const projFile = '/tmp/ks-e2e/data/projekt.json';
     if (existsSync(projFile)) rmSync(projFile);
     await page.addInitScript(() => { try { localStorage.clear(); } catch { /* ignore */ } });
     await page.goto(`${BASE_URL}/#start`);
-    await expect(page.getByText('Jak zacząć?')).toBeVisible({ timeout: 10000 });
-    await page.locator('[data-act="auto-setup"]').first().click();
+    await expect(page.locator('#first-start')).toBeVisible({ timeout: 10000 });
+    await expect(page.getByText('Jak zacząć?')).toBeVisible();
+    // Bez pokoju przycisk generowania jest wyłączony — pustej propozycji nie będzie.
+    const generate = page.locator('#first-start [data-act="auto-setup"]');
+    await expect(generate).toBeDisabled();
+    await expect(page.locator('#proposal-preview')).toHaveCount(0);
+    // Gotowe pokoje jednym kliknięciem + edytowalne liczby.
+    await page.locator('[data-first-room="Salon"]').check();
+    await page.locator('[data-first-room="Kuchnia"]').check();
+    await page.locator('#first-start [data-w="0:0:lights"]').fill('3');
+    await page.locator('#first-start [data-w="0:0:lights"]').press('Tab');
+    await expect(generate).toBeEnabled();
+    await page.selectOption('#first-profile', 'boneio-gen1-v07');
+    await page.screenshot({ path: shotPath('etap5-start-wybor-pokoi.png'), fullPage: true });
+    await generate.click();
     await expect(page.locator('#proposal-preview')).toBeVisible({ timeout: 15000 });
+    await expect(page.locator('#proposal-preview')).toContainText('Salon');
+    await expect(page.locator('#proposal-preview')).toContainText('Kuchnia');
+    await page.screenshot({ path: shotPath('etap5-start-propozycja.png'), fullPage: true });
     await page.locator('[data-act="proposal-apply"]').click();
     await page.locator('#dlg button[value="ok"]').click();
     await expect(page.locator('h1')).toContainText('Rozdzielnica', { timeout: 10000 });
-    const ctrlCount = await page.evaluate(() => JSON.parse(localStorage.getItem('konfigurator.project.v1') || '{}').controllers?.length || 0);
-    expect(ctrlCount).toBeGreaterThan(0);
+    // Po zastosowaniu widać wynik i następny krok.
+    await expect(page.locator('.applied-notice')).toContainText('Propozycja zastosowana');
+    await expect(page.locator('.applied-notice')).toContainText('Następny krok');
+    const saved = await page.evaluate(() => JSON.parse(localStorage.getItem('konfigurator.project.v1') || '{}'));
+    expect(saved.controllers).toHaveLength(1);
+    expect(saved.controllers[0].profile).toBe('boneio-gen1-v07');
+    expect(saved.areas.map((a: { name: string }) => a.name)).toEqual(expect.arrayContaining(['Salon', 'Kuchnia']));
+    const salon = saved.areas.find((a: { name: string }) => a.name === 'Salon');
+    const kuchnia = saved.areas.find((a: { name: string }) => a.name === 'Kuchnia');
+    expect(saved.circuits.filter((c: { area: string; type: string }) => c.area === salon.id && c.type === 'light')).toHaveLength(3);
+    expect(saved.circuits.filter((c: { area: string; type: string }) => c.area === salon.id && c.type === 'switch')).toHaveLength(2);
+    expect(saved.circuits.filter((c: { area: string; type: string }) => c.area === salon.id && c.type === 'cover')).toHaveLength(1);
+    expect(saved.circuits.filter((c: { area: string }) => c.area === kuchnia.id).length).toBeGreaterThan(0);
+    const buttons = saved.inputs.filter((i: { kind: string }) => i.kind === 'button');
+    expect(buttons.length).toBeGreaterThan(0);
+    expect(buttons.some((i: { single: string }) => String(i.single).startsWith('toggle:'))).toBe(true);
+    expect(buttons.some((i: { single: string }) => String(i.single).startsWith('cover_up_hold:'))).toBe(true);
     await page.screenshot({ path: shotPath('etap5-start-po-konfiguracji.png'), fullPage: true });
   });
 
@@ -199,6 +236,16 @@ test.describe('Etap 5 — prowadzony interfejs i przegląd domu', () => {
     await page.goto(`${BASE_URL}/#przeglad`);
     const salon = page.locator('[data-ov-circuit="r1_o03"]');
     await expect(salon.locator('[data-ov-state]')).toHaveText('włączone', { timeout: 10000 });
+    // Czytelne polskie stany wejść: rodzaj naciśnięcia + lokalny czas, czujnik drzwi = zamknięte.
+    await expect(page.locator('[data-ov-input="r1:in_02"] [data-ov-input-state]')).toContainText('pojedyncze naciśnięcie');
+    await expect(page.locator('[data-ov-input="r1:in_25"] [data-ov-input-state]')).toContainText('przytrzymanie naciśnięcie');
+    await expect(page.locator('[data-ov-input="r1:in_32"] [data-ov-input-state]')).toHaveText('zamknięte');
+    await expect(page.locator('body')).not.toContainText('2026-01-01T');
+    // Pokój bez świateł (tylko gniazdo) nie pokazuje akcji „Wyłącz wszystkie światła”.
+    const garaz = page.locator('section.ov-area[aria-label="Pokój Garaż"]');
+    await expect(garaz.locator('[data-ov-circuit="r1_o12"]')).toBeVisible();
+    await expect(garaz.locator('[data-act="ov-area-off"]')).toHaveCount(0);
+    await expect(page.locator('section.ov-area[aria-label="Pokój Salon"] [data-act="ov-area-off"]')).toHaveCount(1);
     // niedostępne gniazdo: przyciski sterowania wyłączone
     await expect(page.getByRole('button', { name: 'Włącz gniazdo Gniazdo tarasowe' })).toBeDisabled();
     // sterownik r2 offline
@@ -214,8 +261,11 @@ test.describe('Etap 5 — prowadzony interfejs i przegląd domu', () => {
     expect(await q.inputValue()).toBe('salon');
     // brak pętli: po ~5 s oczekiwania co najwyżej kilka pobrań, nie dziesiątki
     expect(stub.bindingsCalls).toBeLessThanOrEqual(4);
-    // zmiana stanu wejścia między pollami = ostatnie naciśnięcie
+    // zmiana stanu wejścia między pollami = ostatnie naciśnięcie (też po polsku, bez surowych znaczników)
     await expect(page.locator('#ov-presses')).toContainText('Salon wejście');
+    await expect(page.locator('#ov-presses')).toContainText('podwójne naciśnięcie');
+    await expect(page.locator('#ov-presses')).not.toContainText('2026-01-01T');
+    await expect(page.locator('[data-ov-input="r1:in_02"] [data-ov-input-state]')).toContainText('podwójne naciśnięcie');
 
     // sterowanie: wyłączenie światła trafia do dokładnej encji przez endpoint testowy
     await q.fill('');
@@ -249,6 +299,10 @@ test.describe('Etap 5 — prowadzony interfejs i przegląd domu', () => {
     await expect(page.locator('[data-ov-circuit="r1_o03"] [data-ov-state]')).toHaveText('włączone', { timeout: 10000 });
     const overflow = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
     expect(overflow).toBeLessThanOrEqual(1);
+    // Nagłówek + nawigacja + podnawigacja + pasek postępu nie mogą zjadać ekranu.
+    const chromeHeight = await page.evaluate(() => ['.top', '#tabs', '#subtabs', '#stepbar']
+      .reduce((sum, sel) => sum + (document.querySelector(sel)?.getBoundingClientRect().height || 0), 0));
+    expect(chromeHeight).toBeLessThan(170);
     await page.screenshot({ path: shotPath('etap5-przeglad-mobilny.png'), fullPage: true });
     await page.goto(`${BASE_URL}/#start`);
     await page.waitForTimeout(800);
