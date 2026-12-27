@@ -10,7 +10,8 @@ import { icon, describe, linkMap, GESTURES, GESTURE_SHORT, openPicker, closePick
 const KEY = 'konfigurator.project.v1';
 const VIEWS = ['start', 'asystent', 'przeglad', 'sterowniki', 'obwody', 'przyciski', 'logika', 'pokoje', 'wdrozenie', 'eksport', 'ustawienia'];
 const MODE_KEY = 'konfigurator.mode';
-const ui = { pick: null, focus: null, view: 'sterowniki', ctrl: null, sel: null, file: null, fCtrl: '', fArea: '', q: '', unused: false, rule: null, haStatus: null };
+const ui = { pick: null, focus: null, view: 'sterowniki', ctrl: null, sel: null, file: null, fCtrl: '', fArea: '', q: '', unused: false, rule: null, haStatus: null, ovQ: '', ovErr: '', ovByCircuit: {}, ovByInput: {}, ovBusy: {} };
+let ovTimer = null; let ovInFlight = false; let ovGen = 0; let ovPrevInputStates = {}; const ovLastPresses = [];
 let P; let ws = null; let loadingWs = false; let blockProblems = []; const hist = [];
 const $ = (s) => document.querySelector(s);
 const h = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -91,7 +92,7 @@ function setMode(adv) {
   document.body.classList.toggle('simple', !adv);
   try { localStorage.setItem(MODE_KEY, adv ? 'adv' : 'simple'); } catch { /* ignore */ }
   const b = $('#mode'); if (b) { b.setAttribute('aria-pressed', String(adv)); b.textContent = adv ? 'Tryb: zaawansowany' : 'Tryb: prosty'; }
-  if (!adv && ['obwody', 'logika', 'eksport', 'ustawienia'].includes(ui.view)) location.hash = '#sterowniki';
+  if (!adv && ['obwody', 'eksport'].includes(ui.view)) location.hash = '#sterowniki';
 }
 function toast(msg) {
   const t = $('#toast'); t.textContent = msg; t.classList.add('on');
@@ -126,11 +127,35 @@ function stats() {
     <span class="chip"><b>${P.inputs.filter((i) => i.kind !== 'unused').length}</b> wejść</span><span class="chip"><b>${local}</b> z ${rules.length} reguł lokalnie</span>
     ${err ? `<a class="chip err" href="#eksport"><b>${err}</b> błędy</a>` : ''}${warn ? `<a class="chip warn" href="#eksport"><b>${warn}</b> uwagi</a>` : ''}`;
   const pn = $('#pname'); if (document.activeElement !== pn) pn.value = P.name;
+  renderSteps();
 }
 
 // ---------- views ----------
+const STEP_OF = { start: '#start', sterowniki: '#sterowniki', obwody: '#sterowniki', przyciski: '#sterowniki',
+  pokoje: '#sterowniki', logika: '#logika', wdrozenie: '#wdrozenie', eksport: '#wdrozenie', przeglad: '#przeglad' };
+function renderSteps() {
+  const el = $('#stepbar'); if (!el) return;
+  const errors = validate(P).filter((x) => x.level === 'error').length;
+  const anyOnline = Object.values(ui.ovCtrlEntries || {}).some((e) => e.status === 'online' || e.online === true);
+  const steps = [
+    { name: 'Start', href: '#start', done: P.areas.length > 0 },
+    { name: 'Pokoje i urządzenia', href: '#sterowniki', done: P.controllers.length > 0 && P.circuits.length > 0 },
+    { name: 'Automatyzacje', href: '#logika', done: P.inputs.some((i) => i.kind === 'button' && (i.single || i.double || i.hold)) || (P.ruleIR || []).length > 0 },
+    { name: 'Wdrożenie', href: '#wdrozenie', done: false, ready: P.controllers.length > 0 && !errors },
+    { name: 'Mój dom', href: '#przeglad', done: anyOnline },
+  ];
+  const next = steps.find((s) => !s.done);
+  el.innerHTML = `<span class="step-label">Twój postęp:</span> ${steps.map((s, i) => {
+    const mark = s.done ? '✓' : s.ready && s === next ? 'gotowe' : '';
+    const cur = STEP_OF[ui.view] === s.href ? ' aria-current="step"' : '';
+    return `<span class="step${s.done ? ' done' : ''}${s === next ? ' next-step' : ''}"><a href="${s.href}"${cur}>${i + 1}. ${h(s.name)}</a>${mark ? ` <span class="step-mark">${mark}</span>` : ''}</span>`;
+  }).join('<span class="step-sep" aria-hidden="true">→</span>')}
+  ${next ? `<span class="step-next">Następny krok: <a href="${next.href}">${h(next.name)}</a></span>` : '<span class="step-next">Wszystko gotowe — zajrzyj do „Mój dom”.</span>'}`;
+}
 function render() {
-  document.querySelectorAll('#tabs a').forEach((a) => a.setAttribute('aria-current', a.hash === `#${ui.view}` ? 'page' : 'false'));
+  document.querySelectorAll('#tabs a').forEach((a) => a.setAttribute('aria-current', a.hash === STEP_OF[ui.view] ? 'page' : 'false'));
+  document.querySelectorAll('#subtabs a').forEach((a) => a.setAttribute('aria-current', a.hash === `#${ui.view}` ? 'page' : 'false'));
+  renderSteps();
   const logic = ui.view === 'logika';
   $('#logic').hidden = !logic;
   const m = $('#main'); m.classList.toggle('tight', logic);
@@ -140,126 +165,258 @@ function render() {
   if (ui.view === 'start') W.discover(ctx);
   if (ui.view === 'asystent' || ui.view === 'ustawienia') W.ensureAiStatus(ctx);
   if (ui.view === 'wdrozenie') W.onDeployShown(ctx);
-  if (ui.view === 'przeglad') fetchHaStatus();
+  if (ui.view === 'przeglad') startOverviewPoll(); else stopOverviewPoll();
   renderDrawer();
   if (ui.focus) { const f = document.querySelector(ui.focus); ui.focus = null; f?.focus(); f?.select?.(); }
 }
 
-// Overview view - shows home status by room and controller
-function vOverview() {
-  const floors = P.floors.map(f => {
-    const areas = P.areas.filter(a => a.floor === f.id);
-    const areaCards = areas.map(a => {
-      const circuits = P.circuits.filter(c => c.area === a.id);
-      const inputs = P.inputs.filter(i => i.area === a.id && i.kind !== 'unused');
-      const lights = circuits.filter(c => c.type === 'light');
-      const covers = circuits.filter(c => c.type === 'cover');
-      const switches = circuits.filter(c => c.type === 'switch');
-      
-      const lightCount = lights.length;
-      const coverCount = covers.length;
-      const switchCount = switches.length;
-      const buttonCount = inputs.filter(i => i.kind === 'button').length;
-      
-      // Show live status if available
-      const getLiveStatus = (circuit) => {
-        if (!ui.haStatus?.states) return null;
-        const entity = ui.haStatus.states.find(s => 
-          s.entity_id.includes(circuit.id.replace(/_/g, '_')) || 
-          s.attributes?.friendly_name?.toLowerCase() === circuit.name.toLowerCase()
-        );
-        return entity?.state;
-      };
-      
-      const circuitRows = circuits.map(c => {
-        const state = getLiveStatus(c);
-        const stateClass = state === 'on' ? 'on' : state === 'off' ? 'off' : '';
-        return `<div class="ov-circuit ${stateClass}" data-type="${c.type}">
-          ${icon(c.type)}<span>${h(c.name)}</span>
-          ${state ? `<span class="ov-state ${stateClass}">${state === 'on' ? '●' : '○'}</span>` : ''}
-        </div>`;
-      }).join('');
-      
-      return `<div class="ov-area card">
-        <h3>${h(a.name)}</h3>
-        <div class="ov-stats">
-          ${lightCount ? `<span class="ov-stat" title="Światła">${icon('light')} ${lightCount}</span>` : ''}
-          ${coverCount ? `<span class="ov-stat" title="Rolety">${icon('cover')} ${coverCount}</span>` : ''}
-          ${switchCount ? `<span class="ov-stat" title="Gniazda">${icon('switch')} ${switchCount}</span>` : ''}
-          ${buttonCount ? `<span class="ov-stat" title="Przyciski">${icon('button')} ${buttonCount}</span>` : ''}
-        </div>
-        <div class="ov-circuits">${circuitRows || '<span class="meta">Brak obwodów</span>'}</div>
-      </div>`;
-    }).join('');
-    
-    return areas.length ? `<section class="ov-floor">
-      <h2>${h(f.name)}</h2>
-      <div class="ov-areas">${areaCards}</div>
-    </section>` : '';
+// ---------- Home overview ("Mój dom"): exact HA bindings, in-place refresh ----------
+// States come from GET api/ha/bindings (stage 3): the backend resolves every
+// circuit/input to its exact HA entity through the registries. Refreshing
+// polls that endpoint while the view is open and updates only the live bits
+// of the DOM — the view itself is never re-rendered, so focus, scroll and
+// the search box survive, and leaving the view stops the polling.
+const OV_POLL_MS = 5000;
+const OV_STATE_PL = { on: 'włączone', off: 'wyłączone', open: 'otwarte', closed: 'zamknięte',
+  opening: 'otwiera się', closing: 'zamyka się', unavailable: 'niedostępne', unknown: 'nieznane' };
+const ovHaOn = () => !!(server.on && server.ha);
+const ovBindingOf = (c) => ui.ovByCircuit[c.id] || null;
+function ovStateInfo(b) {
+  if (!b) return { text: 'brak danych z HA', cls: 'unknown', ok: false };
+  if (!b.entity_id) return { text: 'brak encji w HA', cls: 'unknown', ok: false };
+  if (!b.available || b.state === 'unavailable') return { text: 'niedostępna', cls: 'unavailable', ok: false };
+  if (b.state == null || b.state === '') return { text: 'nieznane', cls: 'unknown', ok: false };
+  return { text: OV_STATE_PL[b.state] || String(b.state), cls: 'known', ok: true };
+}
+function ovInputStateInfo(b) {
+  if (!b) return { text: 'brak danych z HA', cls: 'unknown' };
+  if (!b.entity_id) return { text: 'brak encji w HA', cls: 'unknown' };
+  if (!b.available || b.state === 'unavailable') return { text: 'niedostępna', cls: 'unavailable' };
+  if (b.state == null || b.state === '') return { text: '—', cls: 'unknown' };
+  return { text: String(b.state), cls: 'known' };
+}
+function ovCtrlInfo(entry) {
+  if (!entry) return { text: 'brak danych z HA', cls: '' };
+  if (entry.status === 'online' || entry.online === true) return { text: 'online', cls: 'online' };
+  if (entry.status === 'offline' || entry.online === false) return { text: 'offline', cls: 'offline' };
+  return { text: 'nieznany', cls: '' };
+}
+function ovPressesHtml() {
+  if (!ovLastPresses.length) return '<p class="hint" style="margin:0">Brak wykrytych naciśnięć w tej sesji — naciśnij przycisk, a pojawi się tutaj.</p>';
+  return `<ul class="ov-presses">${ovLastPresses.map((pr) => `<li>${icon('button')}<span><b>${h(pr.name)}</b><small>${h(pr.detail)} · ${h(pr.at)}</small></span></li>`).join('')}</ul>`;
+}
+function ovControlButtons(c) {
+  const b = ovBindingOf(c); const info = ovStateInfo(b);
+  const dis = !info.ok || ui.ovBusy[c.id] ? ' disabled' : '';
+  const why = !b?.entity_id ? 'Ten obwód nie ma encji w Home Assistant' : !info.ok ? 'Encja jest niedostępna (sterownik offline?)' : '';
+  const title = why ? ` title="${h(why)}"` : '';
+  if (c.type === 'cover') return `<span class="ov-actions">
+    <button class="btn small" data-act="ov-out" data-c="${h(c.id)}" data-a="on" aria-label="Otwórz roletę ${h(c.name)}"${dis}${title}>Otwórz</button>
+    <button class="btn small" data-act="ov-out" data-c="${h(c.id)}" data-a="off" aria-label="Zamknij roletę ${h(c.name)}"${dis}${title}>Zamknij</button></span>`;
+  const label = c.type === 'switch' ? 'gniazdo' : 'światło';
+  return `<span class="ov-actions">
+    <button class="btn small" data-act="ov-out" data-c="${h(c.id)}" data-a="on" aria-label="Włącz ${label} ${h(c.name)}"${dis}${title}>Włącz</button>
+    <button class="btn small" data-act="ov-out" data-c="${h(c.id)}" data-a="off" aria-label="Wyłącz ${label} ${h(c.name)}"${dis}${title}>Wyłącz</button></span>`;
+}
+function ovCircuitRow(c) {
+  const b = ovBindingOf(c); const info = ovStateInfo(b);
+  return `<div class="ov-circuit" data-ov-circuit="${h(c.id)}">${icon(c.type)}
+    <span class="ov-name">${h(c.name)}</span>
+    <span class="ov-state ov-st-${info.cls}" data-ov-state role="status">${h(info.text)}</span>
+    ${ovHaOn() ? ovControlButtons(c) : ''}</div>`;
+}
+function ovInputRow(inp) {
+  const key = `${inp.ctrl}:${inp.ch}`; const b = ui.ovByInput[key] || null; const info = ovInputStateInfo(b);
+  const last = ovLastPresses.find((pr) => pr.input_id === key);
+  return `<div class="ov-circuit ov-input" data-ov-input="${h(key)}">${icon(inp.kind)}
+    <span class="ov-name">${h(inp.name || inp.ch)}</span>
+    <span class="meta ov-last">${last ? `ostatnie: ${h(last.at)}` : ''}</span>
+    <span class="ov-state ov-st-${info.cls}" data-ov-input-state role="status">${h(info.text)}</span></div>`;
+}
+function ovListHtml() {
+  const q = (ui.ovQ || '').toLowerCase();
+  const match = (...texts) => !q || texts.join(' ').toLowerCase().includes(q);
+  const floors = P.floors.map((f) => {
+    const areaCards = P.areas.filter((a) => a.floor === f.id).map((a) => {
+      const circuits = P.circuits.filter((c) => c.area === a.id && match(c.name, a.name, f.name));
+      const inputs = P.inputs.filter((i) => i.area === a.id && i.kind !== 'unused' && match(i.name, i.ch, a.name));
+      if (q && !circuits.length && !inputs.length) return '';
+      const lights = P.circuits.filter((c) => c.area === a.id && c.type === 'light');
+      const offBtn = ovHaOn() && lights.length
+        ? `<button class="btn small ghost" data-act="ov-area-off" data-area="${h(a.id)}"${lights.some((c) => !ovStateInfo(ovBindingOf(c)).ok) ? '' : ''}>Wyłącz wszystkie światła</button>` : '';
+      return `<section class="ov-area card" aria-label="Pokój ${h(a.name)}">
+        <div class="ov-area-head"><h3>${h(a.name)}</h3>${offBtn}</div>
+        <div class="ov-circuits">${circuits.map(ovCircuitRow).join('') || '<p class="hint" style="margin:0">Brak urządzeń</p>'}</div>
+        ${inputs.length ? `<div class="ov-circuits ov-inputs">${inputs.map(ovInputRow).join('')}</div>` : ''}
+      </section>`;
+    }).filter(Boolean).join('');
+    return areaCards ? `<section class="ov-floor"><h2>${h(f.name)}</h2><div class="ov-areas">${areaCards}</div></section>` : '';
   }).join('');
-  
-  // Controller status
-  const ctrlCards = P.controllers.map(c => {
-    const circuitCount = P.circuits.filter(x => x.ctrl === c.id).length;
-    const inputCount = P.inputs.filter(x => x.ctrl === c.id && x.kind !== 'unused').length;
+  const orphanCircuits = P.circuits.filter((c) => !areaById(P, c.area) && match(c.name));
+  const orphanInputs = P.inputs.filter((i) => !areaById(P, i.area) && i.kind !== 'unused' && match(i.name, i.ch));
+  const orphan = (orphanCircuits.length || orphanInputs.length) ? `<section class="ov-floor"><h2>Bez pokoju</h2>
+    <div class="ov-areas"><section class="ov-area card"><div class="ov-circuits">${orphanCircuits.map(ovCircuitRow).join('')}${orphanInputs.map(ovInputRow).join('')}</div></section></div></section>` : '';
+  return (floors + orphan) || (q ? '<p class="hint">Nic nie pasuje do wyszukiwania.</p>' : '<p class="hint">Brak pięter i pokoi. Opisz dom w zakładce Start.</p>');
+}
+function ovCounts() {
+  let on = 0; let unavailable = 0;
+  for (const c of P.circuits) {
+    const b = ovBindingOf(c); if (!b?.entity_id) continue;
+    if (!b.available || b.state === 'unavailable') unavailable++;
+    else if (c.type === 'light' && b.state === 'on') on++;
+  }
+  return { on, unavailable };
+}
+function ovSummaryHtml() {
+  const { on, unavailable } = ovCounts();
+  const ha = ovHaOn() && ui.haStatus;
+  return `<div class="ov-sum-row"><span>Obwodów</span><b>${P.circuits.length}</b></div>
+    <div class="ov-sum-row"><span>Pokoi</span><b>${P.areas.length}</b></div>
+    <div class="ov-sum-row"><span>Sterowników</span><b>${P.controllers.length}</b></div>
+    ${ha ? `<div class="ov-sum-row"><span>Świateł włączonych</span><b data-ov-on>${on}</b></div>
+    <div class="ov-sum-row"><span>Encji niedostępnych</span><b data-ov-unavail>${unavailable}</b></div>` : ''}`;
+}
+function vOverview() {
+  const ha = ovHaOn();
+  const ctrlCards = P.controllers.map((c) => {
+    const entry = (ui.haStatus?.controllers || []).find((x) => x.id === c.id) || null;
+    const info = ha ? ovCtrlInfo(entry) : { text: 'brak połączenia z HA', cls: '' };
+    const circuitCount = P.circuits.filter((x) => x.ctrl === c.id).length;
+    const inputCount = P.inputs.filter((x) => x.ctrl === c.id && x.kind !== 'unused').length;
     const prof = profileOf(c);
-    const cap = { out: outputs(c).length, in: inputs(c).length };
-    const online = ui.haStatus?.controllers?.[c.node];
-    
-    return `<div class="ov-ctrl card">
-      <div class="ov-ctrl-head">
-        <span class="ov-ctrl-status ${online === true ? 'online' : online === false ? 'offline' : ''}"></span>
-        <b>${h(c.name)}</b>
-      </div>
+    return `<div class="ov-ctrl card" data-ov-ctrl="${h(c.id)}">
+      <div class="ov-ctrl-head"><span class="ov-ctrl-status ${info.cls}" data-ov-dot aria-hidden="true"></span>
+        <b>${h(c.name)}</b><span class="ov-ctrl-state" data-ov-ctrl-state>${h(info.text)}</span></div>
       <div class="meta">${h(prof.short)} · ${h(c.node)}</div>
-      <div class="ov-ctrl-stats">
-        <span>${circuitCount}/${cap.out} wyjść</span>
-        <span>${inputCount}/${cap.in} wejść</span>
-      </div>
-      ${c.address ? `<div class="meta"><a href="http://${h(c.address || c.node + '.local')}" target="_blank">Panel WWW</a></div>` : ''}
+      <div class="ov-ctrl-stats"><span>${circuitCount}/${outputs(c).length} wyjść</span><span>${inputCount}/${inputs(c).length} wejść</span></div>
+      ${c.address ? `<div class="meta"><a href="http://${h(c.address || c.node + '.local')}" target="_blank" rel="noopener">Panel WWW sterownika</a></div>` : ''}
     </div>`;
   }).join('');
-  
-  const hasHa = server.on && server.ha;
-  const statusHint = hasHa 
-    ? (ui.haStatus ? `<span class="tag local">Home Assistant połączony</span>` : '<span class="meta">Ładowanie statusu...</span>')
-    : '<span class="meta">Home Assistant niedostępny — status offline</span>';
-  
-  return `<h1>Przegląd domu</h1>
-    <p class="lede">Podgląd konfiguracji z podziałem na pomieszczenia i sterowniki. ${statusHint}</p>
-    ${hasHa ? `<div class="row" style="margin-bottom:16px"><button class="btn small" data-act="refresh-status">🔄 Odśwież status</button></div>` : ''}
+  const banner = ha
+    ? `<p class="ov-banner" id="ov-status" role="status">${ui.ovErr ? `Błąd pobierania stanu z Home Assistant: ${h(ui.ovErr)}` : ui.haStatus ? 'Połączono z Home Assistant — stany odświeżają się automatycznie.' : 'Łączenie z Home Assistant…'}</p>`
+    : `<p class="ov-banner warn" id="ov-status" role="status">Home Assistant nie jest połączony — poniżej pokazuję wyłącznie konfigurację projektu, bez udawanych stanów na żywo. Otwórz tę stronę w dodatku do Home Assistant, aby sterować urządzeniami.</p>`;
+  return `<h1>Mój dom — przegląd na żywo</h1>
+    <p class="lede">Urządzenia pogrupowane według pięter i pokoi. Stany pochodzą z dokładnych encji Home Assistant; sterowanie trafia do encji danego obwodu.</p>
+    ${banner}
+    <div class="row ov-tools">
+      <label class="ov-search"><span class="vh">Szukaj urządzeń i pokoi</span>
+        <input type="search" id="ov-q" data-ov-q placeholder="Szukaj urządzenia lub pokoju…" value="${h(ui.ovQ)}" aria-label="Szukaj urządzeń i pokoi"></label>
+      ${ha ? `<button class="btn small" data-act="ov-refresh">Odśwież status</button><span class="meta" id="ov-updated" aria-live="polite"></span>` : ''}
+    </div>
     <div class="ov-grid">
-      <div class="ov-main">${floors || '<p class="hint">Brak pięter i pokoi. Opisz dom w zakładce Start.</p>'}</div>
+      <div class="ov-main" id="ov-list">${ovListHtml()}</div>
       <aside class="ov-side">
         <h2>Sterowniki</h2>
         ${ctrlCards || '<p class="hint">Brak sterowników</p>'}
-        <div class="ov-summary card" style="margin-top:16px">
-          <h3>Podsumowanie</h3>
-          <div class="ov-stats">
-            <div>${P.circuits.length} obwodów</div>
-            <div>${P.inputs.filter(i => i.kind !== 'unused').length} wejść</div>
-            <div>${P.areas.length} pokoi</div>
-            <div>${P.controllers.length} sterowników</div>
-          </div>
-        </div>
+        <div class="ov-summary card"><h3>Podsumowanie</h3><div data-ov-summary>${ovSummaryHtml()}</div></div>
+        <div class="card"><h3>Ostatnie naciśnięcia przycisków</h3><div id="ov-presses">${ovPressesHtml()}</div></div>
       </aside>
     </div>`;
 }
-
+function stopOverviewPoll() {
+  if (ovTimer) { clearInterval(ovTimer); ovTimer = null; }
+  ovGen++;
+}
+function startOverviewPoll() {
+  stopOverviewPoll();
+  if (!ovHaOn()) return;
+  fetchHaStatus();
+  ovTimer = setInterval(() => fetchHaStatus(), OV_POLL_MS);
+}
 async function fetchHaStatus() {
-  if (!server.on || !server.ha) return;
+  if (!ovHaOn() || ui.view !== 'przeglad' || ovInFlight) return;
+  const gen = ovGen;
+  ovInFlight = true;
   try {
-    const states = await api.get('api/ha/states');
-    const controllers = {};
-    for (const c of P.controllers) {
-      const prefix = c.node.replace(/-/g, '_');
-      const hasEntity = states.some(s => s.entity_id.includes(prefix));
-      controllers[c.node] = hasEntity;
+    const bindings = await api.get('api/ha/bindings');
+    if (gen !== ovGen || ui.view !== 'przeglad') return;
+    if (!bindings || !Array.isArray(bindings.controllers)) throw new Error('nieprawidłowa odpowiedź Home Assistant');
+    ui.haStatus = bindings; ui.ovErr = '';
+    ui.ovByCircuit = {}; ui.ovByInput = {}; ui.ovCtrlEntries = {};
+    for (const entry of bindings.controllers) {
+      ui.ovCtrlEntries[entry.id] = entry;
+      for (const b of entry.circuits || []) if (b.circuit_id) ui.ovByCircuit[b.circuit_id] = b;
+      for (const b of entry.inputs || []) if (b.input_id) ui.ovByInput[b.input_id] = b;
     }
-    ui.haStatus = { states, controllers };
-    render();
+    // Record button presses as state changes between polls (this session only).
+    for (const entry of bindings.controllers) {
+      for (const b of entry.inputs || []) {
+        if (!b.input_id || b.kind === 'unused') continue;
+        const prev = ovPrevInputStates[b.input_id];
+        const cur = b.state ?? null;
+        if (prev !== undefined && cur !== null && prev !== cur) {
+          const inp = P.inputs.find((i) => `${i.ctrl}:${i.ch}` === b.input_id);
+          ovLastPresses.unshift({ input_id: b.input_id, name: b.name || inp?.name || b.input_id,
+            detail: `${b.kind === 'contact' ? 'czujnik' : 'przycisk'}: ${prev ?? '—'} → ${cur}`,
+            at: new Date().toLocaleTimeString('pl-PL') });
+          if (ovLastPresses.length > 10) ovLastPresses.length = 10;
+        }
+        ovPrevInputStates[b.input_id] = cur;
+      }
+    }
+    updateOverviewLive();
   } catch (e) {
-    ui.haStatus = null;
+    if (gen !== ovGen || ui.view !== 'przeglad') return;
+    ui.ovErr = e.body || e.message || 'nie udało się pobrać stanu';
+    updateOverviewLive();
+  } finally {
+    ovInFlight = false;
+  }
+}
+function updateOverviewLive() {
+  if (ui.view !== 'przeglad') return;
+  const banner = document.getElementById('ov-status');
+  if (banner && ovHaOn()) {
+    banner.className = `ov-banner${ui.ovErr ? ' warn' : ''}`;
+    banner.textContent = ui.ovErr
+      ? `Błąd pobierania stanu z Home Assistant: ${ui.ovErr} — ponawiam automatycznie.`
+      : 'Połączono z Home Assistant — stany odświeżają się automatycznie.';
+  }
+  const upd = document.getElementById('ov-updated');
+  if (upd) upd.textContent = ui.haStatus && !ui.ovErr ? `zaktualizowano ${new Date().toLocaleTimeString('pl-PL')}` : '';
+  for (const c of P.circuits) {
+    const row = document.querySelector(`[data-ov-circuit="${CSS.escape(c.id)}"]`);
+    if (!row) continue;
+    const info = ovStateInfo(ovBindingOf(c));
+    const st = row.querySelector('[data-ov-state]');
+    if (st) { st.textContent = info.text; st.className = `ov-state ov-st-${info.cls}`; }
+    for (const btn of row.querySelectorAll('[data-act=ov-out]')) btn.disabled = !info.ok || !!ui.ovBusy[c.id];
+  }
+  for (const inp of P.inputs) {
+    if (inp.kind === 'unused') continue;
+    const key = `${inp.ctrl}:${inp.ch}`;
+    const row = document.querySelector(`[data-ov-input="${CSS.escape(key)}"]`);
+    if (!row) continue;
+    const info = ovInputStateInfo(ui.ovByInput[key] || null);
+    const st = row.querySelector('[data-ov-input-state]');
+    if (st) { st.textContent = info.text; st.className = `ov-state ov-st-${info.cls}`; }
+    const last = ovLastPresses.find((pr) => pr.input_id === key);
+    const lastEl = row.querySelector('.ov-last');
+    if (lastEl) lastEl.textContent = last ? `ostatnie: ${last.at}` : '';
+  }
+  for (const c of P.controllers) {
+    const card = document.querySelector(`[data-ov-ctrl="${CSS.escape(c.id)}"]`);
+    if (!card) continue;
+    const info = ovCtrlInfo(ui.ovCtrlEntries?.[c.id] || null);
+    const dot = card.querySelector('[data-ov-dot]');
+    if (dot) dot.className = `ov-ctrl-status ${info.cls}`;
+    const tx = card.querySelector('[data-ov-ctrl-state]');
+    if (tx) tx.textContent = info.text;
+  }
+  const sum = document.querySelector('[data-ov-summary]');
+  if (sum) sum.innerHTML = ovSummaryHtml();
+  const presses = document.getElementById('ov-presses');
+  if (presses) presses.innerHTML = ovPressesHtml();
+}
+async function ovSendOutput(circuitId, action) {
+  const circuit = circuitById(P, circuitId);
+  const ctrl = circuit && ctrlById(P, circuit.ctrl);
+  if (!circuit || !ctrl) return { ok: false, msg: 'Nie znaleziono obwodu w projekcie' };
+  try {
+    const r = await api.post(`api/esphome/test/${ctrl.node}/output/${circuit.out}`, { circuit_id: circuit.id, action, project: P });
+    return { ok: true, msg: r?.message || 'Wykonano' };
+  } catch (e) {
+    return { ok: false, msg: e.body || e.message || 'Błąd sterowania' };
   }
 }
 
@@ -487,7 +644,7 @@ function vRooms() {
 }
 
 function vLogicHead() {
-  return `<h1>Logika z klocków</h1><p class="lede" style="margin-bottom:0">Ułóż regułę z klocków „Kiedy” i akcji. Narzędzie samo decyduje, gdzie ją uruchomić: na sterowniku (działa bez HA), gdy wszystko jest na jednym sterowniku, albo w Home Assistant, gdy reguła obejmuje kilka sterowników. Proste przypisania przycisków ustawiasz w zakładce Przyciski.</p>`;
+  return `<h1>Automatyzacje</h1><p class="lede" style="margin-bottom:0">Ułóż regułę z klocków „Kiedy” i akcji. Narzędzie samo decyduje, gdzie ją uruchomić: na sterowniku (działa bez HA), gdy wszystko jest na jednym sterowniku, albo w Home Assistant, gdy reguła obejmuje kilka sterowników. Proste przypisania przycisków ustawiasz w zakładce Przyciski.</p>`;
 }
 
 const FILES = () => [
@@ -747,7 +904,34 @@ function onClick(e) {
     case 'copy-file': { const f = FILES().find((x) => x.id === ui.file); return copy(f.get(), f.name); }
     case 'copy-json': return copy(JSON.stringify(P, null, 1), 'projekt (JSON)');
     case 'undo': return undo();
-    case 'refresh-status': ui.haStatus = null; render(); return fetchHaStatus();
+    case 'refresh-status':
+    case 'ov-refresh': return fetchHaStatus();
+    case 'ov-out': {
+      const id = b.dataset.c; const act = b.dataset.a;
+      if (ui.ovBusy[id]) return;
+      ui.ovBusy[id] = true; updateOverviewLive();
+      const circuit = circuitById(P, id);
+      ovSendOutput(id, act).then(async (r) => {
+        delete ui.ovBusy[id];
+        toast(r.ok ? `${circuit?.name || 'Obwód'}: wykonano` : `Nie udało się sterować (${circuit?.name || id}): ${r.msg}`);
+        await fetchHaStatus();
+      });
+      return;
+    }
+    case 'ov-area-off': {
+      const area = areaById(P, b.dataset.area);
+      const lights = P.circuits.filter((c) => c.area === area?.id && c.type === 'light' && ovStateInfo(ovBindingOf(c)).ok);
+      if (!area || !lights.length) return toast('W tym pokoju nie ma świateł z dostępną encją w Home Assistant');
+      ask(`<h2>Wyłączyć wszystkie światła?</h2><p>W pokoju <b>${h(area.name)}</b> wyłączę ${lights.length} ${lights.length === 1 ? 'światło' : 'świateł'} przez Home Assistant: ${lights.map((c) => h(c.name)).join(', ')}.</p>
+        <p class="hint">Światła bez dostępnej encji zostaną pominięte.</p>`).then(async (ok) => {
+        if (!ok) return;
+        let done = 0; const fails = [];
+        for (const c of lights) { const r = await ovSendOutput(c.id, 'off'); if (r.ok) done++; else fails.push(`${c.name}: ${r.msg}`); }
+        toast(`Wyłączono świateł: ${done}${fails.length ? ` — błędy: ${fails.join('; ')}` : ''}`);
+        await fetchHaStatus();
+      });
+      return;
+    }
     case 'rule': { ui.rule = b.dataset.id; const blk = ws?.getBlockById(b.dataset.block); if (blk) { blk.select(); ws.centerOnBlock(blk.id); } return renderRules(); }
     case 'dlg-import': return dialog(`<h2>Wczytaj projekt</h2><label class="f"><span>Plik projektu (.json)</span><input type="file" name="jf" accept=".json,application/json"></label><p class="hint">albo wklej tekst skopiowany przyciskiem „Kopiuj projekt”:</p><textarea name="j" required></textarea>`, (fd) => {
       try { const np = JSON.parse(fd.get('j')); if (!Array.isArray(np.controllers)) throw new Error(); mutate(() => { P = np; normalise(); }); if (ws) loadWorkspace(); toast('Wczytano projekt'); } catch { return 'To nie jest prawidłowy projekt'; }
@@ -791,6 +975,12 @@ function onSubmit(e) {
   if (server.on) document.body.classList.add('server');
   document.addEventListener('click', onClick);
   document.addEventListener('change', onChange);
+  document.addEventListener('input', (e) => {
+    if (e.target.id !== 'ov-q') return;
+    ui.ovQ = e.target.value;
+    const list = document.getElementById('ov-list');
+    if (list) list.innerHTML = ovListHtml();
+  });
   document.addEventListener('submit', onSubmit);
   document.addEventListener('keydown', (e) => {
     if ((e.ctrlKey || e.metaKey) && e.key === 'z' && !e.target.closest('input,textarea,#bk')) { e.preventDefault(); undo(); }

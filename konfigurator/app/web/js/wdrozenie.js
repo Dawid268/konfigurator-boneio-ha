@@ -658,6 +658,14 @@ export function vStart(ctx) {
   return `<h1>Start — opisz swój dom</h1>
   <p class="lede">Konfigurator automatycznie rozłoży obwody na sterowniki, podłączy przyciski i przygotuje wszystko dla ESPHome i Home Assistant.</p>
   ${welcomeHtml}
+  <div class="card" style="margin-bottom:24px"><h2 style="margin-top:0">Szybki dostęp</h2>
+    <div class="row wrap">
+      <a class="btn" href="#ustawienia">Kopie zapasowe i przywracanie</a>
+      <a class="btn" href="#ustawienia">Import pliku YAML</a>
+      <a class="btn" href="#asystent">Asystent AI</a>
+      <a class="btn" href="#przeglad">Mój dom</a>
+    </div>
+    <p class="hint" style="margin-bottom:0">Kopie projektu powstają też automatycznie przed większymi zmianami. Import YAML uzupełnia projekt o sterownik opisany w pliku ESPHome.</p></div>
   ${autoSetupHtml}
   ${proposalHtml}
   <div class="wz-grid" id="wz"><div>
@@ -753,6 +761,9 @@ export function vDeploy(ctx) {
       <button class="btn ghost" data-act="d-list-ha-backups"${server.ha ? '' : ' disabled'}>Pokaż kopie automatyzacji ks_</button></div>
       <div id="ha-backups-list" style="margin-top:8px"></div>
       <p class="hint">Przed synchronizacją konfigurator zapisuje kopię automatyzacji <code>ks_</code>, które zmieni lub usunie — możesz ją tu przywrócić.</p></div></div>
+    ${D.results?.length ? `<div class="card"><h2>Wynik wdrożenia</h2><table class="tbl"><thead><tr><th>Sterownik</th><th>Etap</th><th>Wynik</th></tr></thead><tbody>
+      ${D.results.map((r) => `<tr><td><b>${h(r.name)}</b><br><small class="meta">${h(r.node || '')}</small></td><td>${h(r.stage)}</td><td>${r.ok ? '<span class="tag local">OK</span>' : '<span class="tag err">nie powiodło się</span>'}</td></tr>`).join('')}
+      </tbody></table>${server.ha ? '<p class="hint" style="margin-top:10px">Po wgraniu firmware synchronizacja z Home Assistant przypisuje urządzenia do pokoi i zapisuje automatyzacje — uruchom ją przyciskiem powyżej, jeśli jeszcze tego nie zrobiono.</p>' : ''}</div>` : ''}
     <div class="card"><h2>Dziennik</h2><pre class="code log" id="joblog">${h(D.log.join('\n') || 'Tu pojawią się komunikaty.')}</pre></div></div>`;
 }
 
@@ -1008,7 +1019,8 @@ async function sync(ctx, opts = {}) {
 }
 
 async function doAll(ctx) {
-  const p = ctx.P(); D.log = []; D.addErrors = [];
+  const p = ctx.P(); D.log = []; D.addErrors = []; D.results = [];
+  const rec = (c, stage, ok) => D.results.push({ name: c?.name || 'Home Assistant', node: c?.node || '', stage, ok: !!ok });
   const partial = [];
   const finishPartial = (msg) => {
     say(`Wdrożenie częściowe${partial.length ? ` — ${partial.join('; ')}` : ''}${msg ? ` (${msg})` : ''}`);
@@ -1036,8 +1048,15 @@ async function doAll(ctx) {
       : 'Brak połączenia z Home Assistant — krok HA zostanie pominięty; wynik będzie częściowy.',
   ].join('</li><li>');
   const staleKs = server.ha ? staleKsAutomations(ctx, await fetchHaAutomations()) : [];
+  const warns = validate(p).filter((x) => x.level === 'warn');
+  const summaryCtrls = p.controllers.length ? `<ul>${p.controllers.map((c) => {
+    const f = pl.find((x) => x.path === `${c.node}.yaml`);
+    return `<li><b>${ctx.h(c.name)}</b> (<code>${ctx.h(c.node)}</code>) — plik ${f ? (f.status === 'new' ? 'nowy, zostanie zapisany' : f.status === 'same' ? 'bez zmian' : 'do zapisania') : 'brak w planie'}; ${server.esphome ? 'zostanie sprawdzony i wgrany (sterownik się zrestartuje)' : 'wgrasz ręcznie w ESPHome Device Builder'}</li>`;
+  }).join('')}</ul>` : '<p>Brak sterowników w projekcie.</p>';
   const confirmed = await ctx.ask(`<h2>Wdrożyć zmiany?</h2>
     <p><b>Pliki do zapisania:</b></p>${summaryFiles}
+    <p><b>Sterowniki:</b></p>${summaryCtrls}
+    ${warns.length ? `<p class="hint warn">Ostrzeżenia projektu:</p><ul>${warns.map((w) => `<li>${ctx.h(w.msg)}</li>`).join('')}</ul>` : ''}
     ${foreign.length ? `<p class="hint warn">Pliki pisane ręcznie (${foreign.map(ctx.h).join(', ')}) zostaną zastąpione; ich kopie trafią do <code>.konfigurator-kopie</code>.</p>` : ''}
     ${staleKs.length ? `<p class="hint warn">Automatyzacje ks_ w HA spoza tego projektu zostaną <b>usunięte</b>: ${staleKs.map(ctx.h).join(', ')}. Potwierdzenie poniżej usuwa też je — bez potwierdzenia ich nie usuwamy.</p>` : ''}
     <p><b>Kolejne kroki:</b></p><ul><li>${summarySteps}</li></ul>
@@ -1048,14 +1067,18 @@ async function doAll(ctx) {
 
   if (server.esphome) {
     for (const c of p.controllers) {
-      if (!(await step(ctx, `Sprawdzam ${c.name}…`, () => job(ctx, 'validate', c.node)))) {
+      const okV = await step(ctx, `Sprawdzam ${c.name}…`, () => job(ctx, 'validate', c.node));
+      rec(c, 'Sprawdzenie plików', okV);
+      if (!okV) {
         partial.push(`nieudane sprawdzenie ${c.name}`);
         finishPartial();
         return say('Popraw błędy w projekcie i spróbuj ponownie');
       }
     }
     for (const c of p.controllers) {
-      if (!(await step(ctx, `Wgrywam ${c.name}…`, () => job(ctx, 'install', c.node)))) {
+      const okI = await step(ctx, `Wgrywam ${c.name}…`, () => job(ctx, 'install', c.node));
+      rec(c, 'Wgranie firmware', okI);
+      if (!okI) {
         partial.push(`nieudane wgranie ${c.name}`);
         finishPartial();
         return say(`Nie udało się wgrać ${c.name} — sprawdź adres w ustawieniach sterownika`);
@@ -1076,12 +1099,14 @@ async function doAll(ctx) {
   for (const c of p.controllers) {
     if (!findHa(devs, c)) {
       const ok = await step(ctx, `Dodaję ${c.name} do HA…`, () => addToHa(ctx, c));
+      rec(c, 'Dodanie do Home Assistant', ok);
       if (!ok) allAdded = false;
-    }
+    } else rec(c, 'Dodanie do Home Assistant', true);
   }
   if (!allAdded || D.addErrors.length) partial.push(`nie dodano do HA: ${D.addErrors.length} sterowników`);
   const syncLog = await step(ctx, 'Synchronizuję HA…', () => sync(ctx, { confirmDeleteStale: staleKs.length > 0 }));
   const missingInHa = (syncLog || []).filter((x) => x.includes('nie ma jeszcze w HA'));
+  rec(null, 'Synchronizacja z Home Assistant', !missingInHa.length);
   if (missingInHa.length) partial.push(`brak sterownika w HA podczas synchronizacji: ${missingInHa.join('; ')}`);
   await haDevices();
 
@@ -1117,7 +1142,7 @@ export function vSettings(ctx) {
   <div class="card"><h2>Szablony przycisków</h2><p class="hint">Zastosuj standardowe przypisania do wszystkich wolnych przycisków w wybranym pokoju lub na całym sterowniku.</p>
     <div class="f2"><label class="f"><span>Szablon</span><select id="btn-template">
       <option value="room">Pokój: 1× światło, 2× drugie, przytrzymanie = gasi pokój</option>
-      <option value="cover">Roleta: 1× góra/dół (trzymaj), 2× całkowicie</option>
+      <option value="cover">Roleta: przyciski góra i dół (przytrzymaj, jak w kreatorze)</option>
       <option value="toggle">Prosty: 1× przełącz przypisane światło</option>
     </select></label>
     <label class="f"><span>Zakres</span><select id="btn-scope">
@@ -1134,6 +1159,61 @@ export function vSettings(ctx) {
     ${aiPanelHtml(ctx)}</div>
   <div class="card"><h2>Projekt</h2><div class="row wrap"><button class="btn" data-act="s-download">Pobierz plik projektu</button><button class="btn" data-act="copy-json">Kopiuj projekt</button></div>
     <p class="hint">Plik projektu zawiera klucze API sterowników — traktuj go jak hasło.</p></div></div></div>`;
+}
+
+// Button templates (Settings): assign gestures to free buttons only.
+// Successive buttons map to successive lights/covers (like buildFromWizard
+// in model.js); cover buttons alternate up/down in pairs per cover.
+export function applyButtonTemplate(p, template, scopeKind = '', scopeId = '') {
+  let targetInputs = p.inputs.filter((i) => i.kind === 'button' || i.kind === 'unused');
+  if (scopeKind === 'ctrl') targetInputs = targetInputs.filter((i) => i.ctrl === scopeId);
+  else if (scopeKind === 'area') targetInputs = targetInputs.filter((i) => i.area === scopeId);
+  const freeInputs = targetInputs.filter((i) => i.kind === 'unused' || (!i.single && !i.double && !i.hold));
+  const groupOf = (inp) => inp.area || `ctrl:${inp.ctrl}`;
+  const groupCounts = new Map();
+  for (const inp of freeInputs) groupCounts.set(groupOf(inp), (groupCounts.get(groupOf(inp)) || 0) + 1);
+  const btnIdx = new Map(); const coverIdx = new Map();
+  const nextIdx = (map, key) => { const i = map.get(key) || 0; map.set(key, i + 1); return i; };
+  const prepButton = (inp) => {
+    if (inp.kind === 'unused') inp.kind = 'button';
+    inp.name ||= String(inp.ch || '').replace('in_', 'IN ');
+    inp.mode ||= 'local';
+    if (inp.toHA === undefined) inp.toHA = true;
+    inp.single ||= ''; inp.double ||= ''; inp.hold = '';
+  };
+  let assigned = 0;
+  for (const inp of freeInputs) {
+    const areaCircuits = inp.area ? p.circuits.filter((c) => c.area === inp.area) : p.circuits.filter((c) => c.ctrl === inp.ctrl);
+    const lights = areaCircuits.filter((c) => c.type === 'light');
+    const covers = areaCircuits.filter((c) => c.type === 'cover');
+    const group = groupOf(inp);
+    if (template === 'cover') {
+      if (!covers.length) continue;
+      const idx = nextIdx(coverIdx, group);
+      const cover = covers[Math.floor(idx / 2)] || covers[0];
+      const dir = idx % 2 === 0 ? 'up' : 'down';
+      prepButton(inp);
+      inp.single = `cover_${dir}_hold:${cover.id}`;
+      assigned++;
+    } else if (template === 'room') {
+      if (!lights.length) continue;
+      const idx = nextIdx(btnIdx, group);
+      prepButton(inp);
+      inp.single = `toggle:${(lights[idx] || lights[0]).id}`;
+      const second = lights[idx + (groupCounts.get(group) || 1)];
+      inp.double = second ? `toggle:${second.id}` : '';
+      const area = p.areas.find((a) => a.id === inp.area);
+      if (area) inp.hold = `scope:light:area:${area.id}`;
+      assigned++;
+    } else if (template === 'toggle') {
+      if (!lights.length) continue;
+      const idx = nextIdx(btnIdx, group);
+      prepButton(inp);
+      inp.single = `toggle:${(lights[idx] || lights[0]).id}`;
+      assigned++;
+    }
+  }
+  return assigned;
 }
 
 // ---------------------------------------------------------------- events
@@ -1487,50 +1567,9 @@ export function onClick(ctx, b) {
       const scope = document.getElementById('btn-scope')?.value || '';
       const p = ctx.P();
       const [scopeKind, scopeId] = scope.split(':');
-      
-      // Find inputs that match the scope
-      let targetInputs = p.inputs.filter((i) => i.kind === 'button' || i.kind === 'unused');
-      if (scopeKind === 'ctrl') {
-        targetInputs = targetInputs.filter((i) => i.ctrl === scopeId);
-      } else if (scopeKind === 'area') {
-        targetInputs = targetInputs.filter((i) => i.area === scopeId);
-      }
-      
-      // Find inputs without assignments (or unused)
-      const freeInputs = targetInputs.filter((i) => i.kind === 'unused' || (!i.single && !i.double && !i.hold));
-      if (!freeInputs.length) {
-        ctx.toast('Brak wolnych przycisków w wybranym zakresie');
-        return true;
-      }
-      
       let assigned = 0;
-      ctx.mutate(() => {
-        for (const inp of freeInputs) {
-          // Find circuits in the same area or on the same controller
-          const areaCircuits = inp.area ? p.circuits.filter((c) => c.area === inp.area) : p.circuits.filter((c) => c.ctrl === inp.ctrl);
-          const lights = areaCircuits.filter((c) => c.type === 'light');
-          const covers = areaCircuits.filter((c) => c.type === 'cover');
-          
-          if (inp.kind === 'unused') inp.kind = 'button';
-          
-          if (template === 'room' && lights.length > 0) {
-            inp.single = `toggle:${lights[0].id}`;
-            if (lights.length > 1) inp.double = `toggle:${lights[1].id}`;
-            const area = p.areas.find((a) => a.id === inp.area);
-            if (area) inp.hold = `scope:light:area:${area.id}`;
-            assigned++;
-          } else if (template === 'cover' && covers.length > 0) {
-            inp.single = `cover_up_hold:${covers[0].id}`;
-            inp.double = `cover_up:${covers[0].id}`;
-            assigned++;
-          } else if (template === 'toggle' && lights.length > 0) {
-            inp.single = `toggle:${lights[0].id}`;
-            assigned++;
-          }
-        }
-      });
-      
-      ctx.toast(assigned ? `Zastosowano szablon do ${assigned} przycisków` : 'Brak pasujących obwodów dla szablonu');
+      ctx.mutate(() => { assigned = applyButtonTemplate(p, template, scopeKind, scopeId); });
+      ctx.toast(assigned ? `Zastosowano szablon do ${assigned} przycisków` : 'Brak wolnych przycisków pasujących do szablonu w wybranym zakresie');
       return true;
     }
     case 's-download': {
@@ -1560,6 +1599,30 @@ export function onClick(ctx, b) {
       const filename = b.dataset.f;
       ctx.ask(`<h2>Usunąć kopię?</h2><p>Kopia <b>${ctx.h(filename)}</b> zostanie trwale usunięta.</p>`).then((ok) => {
         if (ok) api.del(`api/backups/projects/${filename}`).then(() => { ctx.toast('Usunięto kopię'); showProjectBackups(ctx); }).catch((e) => ctx.toast(`Błąd: ${e.message}`));
+      });
+      return true;
+    }
+    case 's-restore-esphome-full': {
+      const dirname = b.dataset.d; const projName = b.dataset.p;
+      ctx.ask(`<h2>Przywrócić pliki ESPHome i projekt?</h2>
+        <p>Jedna akcja przywróci spójny stan z czasu tego zapisu:</p>
+        <ul><li>projekt z kopii <b>${ctx.h(projName)}</b> zastąpi obecny projekt (przedtem powstanie kopia obecnego stanu),</li>
+        <li>pliki ESPHome z kopii <b>${ctx.h(dirname)}</b> zastąpią obecne w katalogu (pliki z tamtego zapisu zostaną odtworzone, obecne najpierw skopiowane).</li></ul>
+        <p class="hint warn">Przywrócenie nie wgrywa firmware na sterowniki — aby sterownik działał z tymi plikami, wgraj je potem w zakładce „Wdrożenie”. Po przywróceniu strona ładuje się ponownie z przywróconym projektem.</p>`).then(async (ok) => {
+        if (!ok) return;
+        try {
+          await api.post(`api/backups/projects/${projName}/restore`);
+        } catch (e) {
+          ctx.toast(`Nie udało się przywrócić projektu: ${e.body || e.message} — pliki ESPHome bez zmian`);
+          return;
+        }
+        try {
+          const r = await api.post(`api/backups/esphome/${dirname}/restore`);
+          ctx.toast(`Przywrócono projekt i pliki (bez wgrywania firmware): ${r.restored?.join(', ') || ''}`);
+        } catch (e) {
+          ctx.toast(`Projekt przywrócono, ale plików ESPHome nie udało się przywrócić: ${e.body || e.message}`);
+        }
+        setTimeout(() => location.reload(), 600);
       });
       return true;
     }
@@ -1631,9 +1694,10 @@ async function showEsphomeBackups(ctx) {
     list.innerHTML = `<table class="tbl"><thead><tr><th>Data</th><th>Pliki</th><th>Kopia projektu</th><th></th></tr></thead><tbody>
       ${backups.map((b) => `<tr><td><small>${ctx.h(b.time)}</small></td><td>${ctx.h(b.files.join(', '))}${b.created?.length ? `<br><small class="meta">utworzy ten zapis: ${ctx.h(b.created.join(', '))}</small>` : ''}</td>
         <td>${b.project_backup ? `<code>${ctx.h(b.project_backup)}</code>` : '<span class="meta">—</span>'}</td>
-        <td><button class="btn small" data-act="s-restore-esphome" data-d="${ctx.h(b.dirname)}" data-p="${ctx.h(b.project_backup || '')}">Przywróć</button></td></tr>`).join('')}
+        <td><button class="btn small" data-act="s-restore-esphome" data-d="${ctx.h(b.dirname)}" data-p="${ctx.h(b.project_backup || '')}">Przywróć pliki</button>
+        ${b.project_backup ? `<button class="btn small primary" data-act="s-restore-esphome-full" data-d="${ctx.h(b.dirname)}" data-p="${ctx.h(b.project_backup)}">Przywróć pliki i projekt</button>` : ''}</td></tr>`).join('')}
     </tbody></table>
-    <p class="hint warn">Przywrócenie plików nie wgrywa firmware na sterownik. Aby przywrócić też projekt powiązany z kopią, użyj przycisku „Przywróć” przy tej kopii projektu powyżej.</p>`;
+    <p class="hint warn">Przywrócenie plików nie wgrywa firmware na sterownik. Przy kopii z powiązanym projektem przycisk „Przywróć pliki i projekt” robi jedno i drugie jedną świadomą akcją.</p>`;
   } catch (e) {
     list.innerHTML = `<p class="hint err">Błąd: ${ctx.h(e.message)}</p>`;
   }

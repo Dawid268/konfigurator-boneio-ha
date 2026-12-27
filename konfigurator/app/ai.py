@@ -409,6 +409,13 @@ def restore_secrets(new_project: dict, old_project: dict | None) -> dict:
             old_item = old_by_key.get(k) if k else None
             if old_item is None and coll == "controllers" and item.get("node"):
                 old_item = old_ctrl_by_node.get(item["node"])
+            # An unchanged rule is restored exactly as it was, unknown fields
+            # included — never scrubbed or rebuilt from the stripped proposal.
+            if coll == "ruleIR" and old_item is not None and all(
+                    item.get(f, old_item.get(f)) == old_item.get(f)
+                    for f in _ENTITY_FIELDS[coll]):
+                items[idx] = copy.deepcopy(old_item)
+                continue
             if old_item is not None:
                 for field, value in old_item.items():
                     if field not in _ENTITY_FIELDS[coll] or field not in item:
@@ -670,6 +677,13 @@ def merge_project(original: dict | None, proposed: dict) -> dict:
             prop_item = prop_by_key.get(k) if k is not None else None
             if prop_item is not None and not prop_item.get("_delete"):
                 consumed.add(k)  # type: ignore[arg-type]
+                # An unchanged rule keeps its exact original form, including
+                # fields outside the AI allowlist (origin, blockId, ...).
+                if coll == "ruleIR" and all(
+                        prop_item.get(f, old_item.get(f)) == old_item.get(f)
+                        for f in _ENTITY_FIELDS[coll]):
+                    merged_items.append(copy.deepcopy(old_item))
+                    continue
                 new_item = copy.deepcopy(old_item)
                 for field in _ENTITY_FIELDS[coll]:
                     if field in prop_item:
@@ -978,9 +992,9 @@ def _normalize_project(project: dict, original: dict | None = None) -> dict:
         project["settings"] = copy.deepcopy(base["settings"]) if isinstance(base.get("settings"), dict) else {}
     orig_settings = base.get("settings") if isinstance(base.get("settings"), dict) else {}
     for key, default in (("esphomeMin", "2026.11.0"), ("timezone", "Europe/Warsaw")):
-        if key not in project["settings"]:
+        if key not in project["settings"] and (key in orig_settings or not base):
             project["settings"][key] = copy.deepcopy(orig_settings.get(key, default))
-    if "timing" not in project["settings"]:
+    if "timing" not in project["settings"] and ("timing" in orig_settings or not base):
         project["settings"]["timing"] = copy.deepcopy(orig_settings.get("timing", {"click": 0.4, "gap": 0.3, "hold": 0.7}))
 
     for coll in ("floors", "areas", "controllers", "circuits", "inputs", "ruleIR"):
@@ -1007,23 +1021,33 @@ def _normalize_project(project: dict, original: dict | None = None) -> dict:
                         if field not in item:
                             item[field] = copy.deepcopy(value)
 
-    for ctrl in project.get("controllers", []) if isinstance(project.get("controllers"), list) else []:
-        if isinstance(ctrl, dict):
+    # Defaults go only to brand-new elements. A matched original element keeps
+    # exactly the fields it had — an empty/no-op proposal must not add e.g.
+    # ``pairs: {}`` to a controller or ``mode``/``toHA`` to a contact sensor.
+    def _is_new(coll: str, item: dict, idx: int) -> bool:
+        if not base:
+            return True
+        orig_items = base.get(coll) if isinstance(base.get(coll), list) else []
+        orig_keys = {_entity_key(coll, it, i) for i, it in enumerate(orig_items) if isinstance(it, dict)}
+        return _entity_key(coll, item, idx) not in orig_keys
+
+    for idx, ctrl in enumerate(project.get("controllers", []) if isinstance(project.get("controllers"), list) else []):
+        if isinstance(ctrl, dict) and _is_new("controllers", ctrl, idx):
             ctrl.setdefault("web", True)
             ctrl.setdefault("address", "")
             ctrl.setdefault("area", "")
             ctrl.setdefault("pairs", {})
 
-    for cir in project.get("circuits", []) if isinstance(project.get("circuits"), list) else []:
-        if isinstance(cir, dict):
+    for idx, cir in enumerate(project.get("circuits", []) if isinstance(project.get("circuits"), list) else []):
+        if isinstance(cir, dict) and _is_new("circuits", cir, idx):
             cir.setdefault("labels", [])
             cir.setdefault("fuse", "")
             if cir.get("type") == "cover":
                 cir.setdefault("open_s", 20)
                 cir.setdefault("close_s", 20)
 
-    for inp in project.get("inputs", []) if isinstance(project.get("inputs"), list) else []:
-        if isinstance(inp, dict):
+    for idx, inp in enumerate(project.get("inputs", []) if isinstance(project.get("inputs"), list) else []):
+        if isinstance(inp, dict) and _is_new("inputs", inp, idx):
             inp.setdefault("mode", "local")
             inp.setdefault("toHA", True)
             if inp.get("kind") == "button":

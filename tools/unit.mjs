@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import { sampleProject, buildFromWizard, emptyProject } from '../konfigurator/app/web/js/model.js';
 import { parseCircuitsCSV, profileFromDevice, genHASync, genESPHome, applyHASyncMappings, genFiles, secretsMap, validate, slug } from '../konfigurator/app/web/js/gen.js';
 import { generateAutoProposal } from '../konfigurator/app/web/js/auto.js';
-import { buildAiSelection } from '../konfigurator/app/web/js/wdrozenie.js';
+import { buildAiSelection, applyButtonTemplate } from '../konfigurator/app/web/js/wdrozenie.js';
 
 let n = 0; const t = (name, fn) => { fn(); n++; console.log(`ok  ${name}`); };
 t('przykładowy projekt bez błędów', () => assert.deepEqual(validate(sampleProject()).filter((x) => x.level === 'error'), []));
@@ -127,5 +127,32 @@ t('AI: zastosowanie wybranych zmian usuwa obwód i czyści odwołania przyciskó
   // Bez wybrania usunięcia obwód zostaje.
   const kept = buildAiSelection(base, proposal, items, new Set([1]));
   assert.equal(kept.circuits.some((c) => c.id === 'r1_o01'), true);
+});
+t('szablon przycisków: kolejne przyciski biorą kolejne światła, przytrzymanie gasi pokój', () => {
+  const P = sampleProject();
+  P.inputs.push({ ctrl: 'r1', ch: 'in_20', kind: 'button', name: 'Wolny A', area: 'salon', mode: 'local', toHA: true, single: '', double: '', hold: '' });
+  P.inputs.push({ ctrl: 'r1', ch: 'in_21', kind: 'unused', area: 'salon' });
+  const before = P.inputs.find((i) => i.ch === 'in_01').single;
+  assert.equal(applyButtonTemplate(P, 'room', 'area', 'salon'), 2);
+  const a = P.inputs.find((i) => i.ch === 'in_20'); const b = P.inputs.find((i) => i.ch === 'in_21');
+  const salonLights = P.circuits.filter((c) => c.area === 'salon' && c.type === 'light').map((c) => c.id);
+  assert.equal(a.single, `toggle:${salonLights[0]}`);
+  assert.equal(b.single, `toggle:${salonLights[1]}`);
+  assert.equal(b.kind, 'button');
+  assert.equal(a.hold, 'scope:light:area:salon');
+  assert.equal(b.double, ''); // salon ma 3 światła: indeks 1+2 wykracza poza listę
+  assert.equal(P.inputs.find((i) => i.ch === 'in_01').single, before); // zajęte przyciski bez zmian
+  assert.deepEqual(validate(P).filter((x) => x.level === 'error'), []);
+});
+t('szablon przycisków rolety: para góra/dół zamiast dwóch razy w górę', () => {
+  const P = sampleProject();
+  P.inputs.push({ ctrl: 'r1', ch: 'in_22', kind: 'button', name: 'Roleta A', area: 'salon', mode: 'local', toHA: true, single: '', double: '', hold: '' });
+  P.inputs.push({ ctrl: 'r1', ch: 'in_23', kind: 'button', name: 'Roleta B', area: 'salon', mode: 'local', toHA: true, single: '', double: '', hold: '' });
+  assert.equal(applyButtonTemplate(P, 'cover', 'area', 'salon'), 2);
+  const a = P.inputs.find((i) => i.ch === 'in_22'); const b = P.inputs.find((i) => i.ch === 'in_23');
+  assert.match(a.single, /^cover_up_hold:/);
+  assert.match(b.single, /^cover_down_hold:/);
+  assert.equal(a.single.split(':')[1], b.single.split(':')[1]); // ta sama roleta
+  assert.deepEqual(validate(P).filter((x) => x.level === 'error'), []);
 });
 console.log(`${n} testów OK`);

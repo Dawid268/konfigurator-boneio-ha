@@ -53,11 +53,14 @@ test.describe('Konfigurator boneIO - główne funkcje', () => {
     const response = await page.request.get(`${BASE_URL}/api/ai/status`);
     const data = await response.json();
     
-    // Should not contain any key values
+    // Should not contain any key values (env var *names* like OPENAI_API_KEY
+    // in env_keys are fine — they are names, not secrets)
     const json = JSON.stringify(data);
     expect(json).not.toContain('sk-');
     expect(json).not.toContain('api_key":');
-    expect(json).not.toContain('API_KEY');
+    for (const p of Object.values(data.providers || {}) as Array<{ env_keys?: string[] }>) {
+      for (const name of p.env_keys || []) expect(name).toMatch(/^[A-Z_]+$/);
+    }
     
     // Should have expected structure
     expect(data).toHaveProperty('provider');
@@ -190,8 +193,8 @@ test.describe('Automatyczna konfiguracja', () => {
     await page.click('text=Start');
     await page.waitForTimeout(500);
     
-    // Check that quick setup panel is visible
-    const quickSetup = page.locator('text=Szybka konfiguracja');
+    // Check that quick setup panel is visible (heading, not the hint text)
+    const quickSetup = page.locator('h2:has-text("Szybka konfiguracja")');
     await expect(quickSetup).toBeVisible({ timeout: 5000 });
     
     // Check status items are shown (use more specific selectors)

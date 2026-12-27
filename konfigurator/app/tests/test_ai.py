@@ -628,6 +628,31 @@ class TestMergePreservesData:
         assert result["settings"]["ai"] == {"provider": "openai"}
         assert result["controllers"][0]["gpioOut"] == ["GPIO16", "GPIO17"]
 
+    def test_empty_proposal_changes_nothing(self):
+        """A no-op AI proposal ({} or the unchanged stripped project) must
+        round-trip exactly: no pairs/mode/toHA defaults added to matched
+        elements, and unchanged rules keep unknown fields (origin etc.)."""
+        original = _rich_project()
+        original["controllers"].append({
+            "id": "r2", "node": "boneio-r2", "name": "Rozdzielnica R2",
+            "profile": "boneio-8x10a-gen2", "area": "", "web": True, "address": "",
+        })
+        original["inputs"].append({
+            "ctrl": "r1", "ch": "in_02", "kind": "contact", "name": "Czujnik drzwi",
+            "area": "salon", "deviceClass": "door",
+        })
+        original["ruleIR"][0]["origin"] = "blocks"
+        original["ruleIR"][0]["blockId"] = "blk-1"
+        original["ruleIR"][0]["customField"] = {"x": 1}
+        for proposed in ({}, strip_secrets(original)):
+            result = restore_secrets(
+                _normalize_project(merge_project(original, proposed), original), original)
+            assert result == original
+            assert diff_change_items(original, result) == []
+        # The original object itself was not mutated.
+        assert "pairs" not in original["controllers"][1]
+        assert "mode" not in original["inputs"][1]
+
 
 class TestRestoreExtended:
     def test_restore_gpio_board_workspace_and_settings_ai(self):
