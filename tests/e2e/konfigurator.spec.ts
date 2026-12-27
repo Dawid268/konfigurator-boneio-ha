@@ -200,11 +200,11 @@ test.describe('Automatyczna konfiguracja', () => {
     await expect(page.locator('.status-item:has-text("Asystent AI")')).toBeVisible();
   });
 
-  test('API /api/ha/entities zwraca encje dla węzła', async ({ page }) => {
+  test('API /api/ha/bindings zwraca dokładne powiązania (albo błąd bez HA)', async ({ page }) => {
     // This will fail without HA but should return proper error
-    const response = await page.request.get(`${BASE_URL}/api/ha/entities/test-node`);
-    // Expect 503 (no HA connection) or proper response
-    expect([200, 503]).toContain(response.status());
+    const response = await page.request.get(`${BASE_URL}/api/ha/bindings`);
+    // Expect 503 (no HA connection), 404 (no project) or proper response
+    expect([200, 404, 503]).toContain(response.status());
   });
 
   test('synchronizacja HA zapisuje ha_device_id do projektu', async ({ page }) => {

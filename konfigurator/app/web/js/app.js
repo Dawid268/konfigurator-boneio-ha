@@ -406,7 +406,7 @@ function renderDrawer() {
     d.innerHTML = `<header class="dh"><h2>${h(io?.label || s.id)}</h2>${close}</header><p class="dsub">${h(ctrl.name)} · wolne wejście. Co jest do niego podłączone?</p>
       <div class="choose"><button data-act="ikind" data-k="button" data-type="button">${icon('button')}<b>Przycisk</b><small>łącznik w ścianie, klawisz</small></button>
       <button data-act="ikind" data-k="contact" data-type="contact">${icon('contact')}<b>Czujnik</b><small>kontaktron, ruch, zalanie</small></button></div>
-      <p class="hint">Nieużywane wejście trafia do HA jako wyłączona encja diagnostyczna.</p>`;
+      <p class="hint">Nieużywane wejście trafia do HA jako wyłączona encja diagnostyczna — albo włączona, gdy w ustawieniach włączysz „Udostępniaj nieużywane wejścia” (wtedy nasłuch rozpozna tu podłączony przycisk).</p>`;
     return;
   }
   const rules = rulesCache();

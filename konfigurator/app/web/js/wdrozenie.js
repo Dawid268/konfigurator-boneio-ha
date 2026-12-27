@@ -1,5 +1,5 @@
 // "Start" wizard (for non-technical users), "Wdrożenie" (one-click deploy through the add-on) and "Ustawienia".
-import { PROFILES, outputs, inputs, slug, genFiles, secretsMap, genHASync, genHAAutomations, profileFromDevice, parseCircuitsCSV, validate } from './gen.js';
+import { PROFILES, outputs, inputs, slug, genFiles, secretsMap, genHASync, applyHASyncMappings, genHAAutomations, profileFromDevice, parseCircuitsCSV, validate } from './gen.js';
 import { buildFromWizard, ROOM_PRESETS, sampleProject } from './model.js';
 import { generateAutoProposal, parseEsphomeYaml, diffProjects, projectHash, applyRoomTemplate, applySuggestedRules } from './auto.js';
 import { server, api, follow } from './api.js';
@@ -410,7 +410,7 @@ export function vDeploy(ctx) {
   const installDis = (dis || errs.length || !server.esphome) ? ' disabled' : '';
   const ctrlRows = p.controllers.map((c) => { const inHa = ha && findHa(ha, c); return `<tr><td><b>${h(c.name)}</b><br><small class="meta">${h(c.node)} · ${h(ctrlHost(c))}</small></td>
     <td><button class="btn small" data-act="d-validate" data-n="${h(c.node)}"${dis}>Sprawdź</button> <button class="btn small" data-act="d-install" data-n="${h(c.node)}"${installDis}>Wgraj</button>
-      <button class="btn small ghost" data-act="d-test" data-n="${h(c.node)}" title="Test wyjść">Test</button></td>
+      <button class="btn small ghost" data-act="d-test" data-n="${h(c.node)}" title="Test wyjść i rozpoznawanie wejść">Test wejść/wyjść</button></td>
     <td>${!server.ha ? '<span class="meta">brak połączenia z HA</span>' : inHa ? '<span class="tag local">w HA</span>' : `<button class="btn small" data-act="d-add" data-n="${h(c.node)}"${dis}>Dodaj do HA</button>`}</td></tr>`; }).join('');
   const addErrHtml = D.addErrors.length ? `<div class="problems">${D.addErrors.map((e) => `<div class="problem" style="--c:var(--warn)">${h(e)}</div>`).join('')}</div>` : '';
   return `<h1>Wdrożenie</h1><p class="lede">Jeden przycisk zapisuje pliki w ESPHome, sprawdza je, wgrywa na sterowniki, dodaje sterowniki do Home Assistant i ustawia piętra, pokoje, etykiety i automatyzacje. Każdy krok możesz też uruchomić osobno.</p>
@@ -422,7 +422,8 @@ export function vDeploy(ctx) {
     <div class="card"><h2>1. Pliki ESPHome</h2><p class="hint">Trafiają do <code>${h(server.info?.esphome_dir || 'esphome')}</code>. Zmieniane pliki są wcześniej kopiowane do <code>.konfigurator-kopie</code>.</p>
       <div class="row"><button class="btn" data-act="d-plan"${dis}>Pokaż zmiany</button><button class="btn" data-act="d-apply"${dis}>Zapisz pliki</button></div>${planHtml}</div>
     <div class="card"><h2>2. Sterowniki</h2><table class="tbl"><tbody>${ctrlRows}</tbody></table>
-      <p class="hint">Pierwsze wgranie trwa kilka minut (kompilacja). Sterownik musi być w sieci; gdy ma dziś inną nazwę, wpisz jego adres IP w ustawieniach sterownika.</p></div>
+      <p class="hint">Pierwsze wgranie trwa kilka minut (kompilacja). Sterownik musi być w sieci; gdy ma dziś inną nazwę, wpisz jego adres IP w ustawieniach sterownika.</p>
+      ${ioPanelHtml(ctx)}</div>
     <div class="card"><h2>3. Home Assistant</h2><p class="hint">Tworzy brakujące piętra, pokoje i etykiety, przypisuje urządzenia do pokoi i zapisuje automatyzacje z prefiksem <code>ks_</code>. Automatyzacje ks_ spoza projektu pokazuje przed synchronizacją i usuwa je dopiero po Twoim potwierdzeniu; Twoich automatyzacji nie rusza.</p>
       ${addErrHtml}
       <div class="row wrap"><button class="btn" data-act="d-sync"${dis || (server.ha ? '' : ' disabled')}>Synchronizuj z Home Assistant</button>
@@ -520,6 +521,147 @@ async function addToHa(ctx, c) {
   }
 }
 
+// ---- Live IO test panel: exact output switching + press-to-recognise input listening ----
+function stopIoListen() {
+  if (D.io?.timer) { clearInterval(D.io.timer); D.io.timer = null; }
+  if (D.io) D.io.listening = false;
+}
+
+function ioPanelHtml(ctx) {
+  const io = D.io;
+  if (!io) return '';
+  const { h, P } = ctx; const p = P();
+  const ctrl = p.controllers.find((c) => c.node === io.node);
+  if (!ctrl) return '';
+  const circuits = p.circuits.filter((c) => c.ctrl === ctrl.id);
+  const outBtn = (c, action, label) => `<button class="btn small" data-act="d-io-out" data-c="${h(c.id)}" data-a="${action}"${server.ha && server.on ? '' : ' disabled'}>${label}</button>`;
+  const outRows = circuits.length ? circuits.map((c) => `<tr><td>${h(c.name)}<br><small class="meta">${h(String(c.out).toUpperCase().replace('_', ' '))}${c.out2 ? ' + ' + h(String(c.out2).toUpperCase().replace('_', ' ')) : ''} · ${h(c.type)}</small></td>
+    <td style="white-space:nowrap">${c.type === 'cover'
+      ? `${outBtn(c, 'on', 'Otwórz')} ${outBtn(c, 'off', 'Zamknij')}`
+      : `${outBtn(c, 'on', 'Włącz')} ${outBtn(c, 'off', 'Wyłącz')} ${outBtn(c, 'toggle', 'Przełącz')}`}</td></tr>`).join('')
+    : '<tr><td colspan="2" class="hint">Ten sterownik nie ma obwodów w projekcie.</td></tr>';
+  const found = io.found ? `<div class="card" style="background:var(--panel2);margin-top:12px">
+      <b>Rozpoznano wejście ${h(String(io.found.ch).toUpperCase().replace('_', ' '))}</b>
+      <span class="meta">(${h(io.found.entity_id || 'bez encji HA')}${io.found.name && io.found.name !== io.found.ch ? ` · „${h(io.found.name)}”` : ''})</span>
+      <div class="f2" style="margin-top:8px">
+        <label class="f"><span>Nazwa wejścia</span><input type="text" id="io-found-name" value="${h(io.found.kind === 'unused' ? '' : (io.found.name || ''))}" placeholder="np. Przycisk przy drzwiach"></label>
+        <label class="f"><span>Pokój</span><select id="io-found-area"><option value="">— bez pokoju —</option>
+          ${p.areas.map((a) => `<option value="${h(a.id)}"${io.found.area === a.id ? ' selected' : ''}>${h(a.name)}</option>`).join('')}</select></label>
+      </div>
+      <div class="row wrap" style="margin-top:8px"><button class="btn primary small" data-act="d-io-assign">Przypisz nazwę i pokój</button>
+      <button class="btn small ghost" data-act="d-io-listen-start">Nasłuchaj ponownie</button></div></div>` : '';
+  const listenWarnings = (io.listenWarnings || []).map((w) => `<div class="problem" style="--c:var(--warn)">${h(w.message)}</div>`).join('');
+  return `<div class="card" id="io-panel" style="margin-top:16px;border:2px solid var(--accent)">
+    <div class="row wrap"><h2 style="margin:0">Test wejść i wyjść: ${h(ctrl.name)}</h2><span class="grow"></span>
+      <button class="btn small ghost" data-act="d-io-close">Zamknij</button></div>
+    ${!server.on ? '<p class="hint warn">Panel testowy działa w dodatku do Home Assistant (połączony serwer).</p>' : ''}
+    ${server.on && !server.ha ? '<p class="hint warn">Brak połączenia z Home Assistant — test wyjść i nasłuch wymagają HA.</p>' : ''}
+    <h3>Test wyjść</h3>
+    <p class="hint warn">Wyjścia sterują instalacją elektryczną. Każde przełączenie wymaga osobnego potwierdzenia i trafia do dokładnej encji obwodu w HA.</p>
+    <table class="tbl"><tbody>${outRows}</tbody></table>
+    <h3>Rozpoznawanie wejść</h3>
+    <p class="hint">Uruchom nasłuch, naciśnij fizyczny przycisk w ścianie — konfigurator wskaże konkretne wejście, a Ty je nazwiesz i przypiszesz do pokoju. Działają encje zdarzeń przycisków (gdy włączone jest wysyłanie kliknięć do HA), czujniki oraz wolne wejścia udostępnione opcją poniżej.</p>
+    <label class="check"><input type="checkbox" data-io-expose${p.settings?.exposeUnusedInputs ? ' checked' : ''}> Udostępniaj nieużywane wejścia (i przyciski rolety „trzymaj”) w HA, aby dało się je rozpoznać</label>
+    <p class="hint">Po zmianie tej opcji zapisz pliki i wgraj firmware na sterownik (krok „Zrób wszystko”), zanim rozpoczniesz nasłuch dla wolnych wejść.</p>
+    ${listenWarnings}
+    <div class="row wrap" style="margin-top:8px">
+      ${io.listening
+        ? `<span class="spin"></span><b>Nasłuch trwa — naciśnij przycisk…</b><button class="btn small" data-act="d-io-listen-stop">Zatrzymaj nasłuch</button>`
+        : `<button class="btn small primary" data-act="d-io-listen-start"${server.ha && server.on ? '' : ' disabled'}>▶ Nasłuch — naciśnij przycisk</button>`}
+    </div>
+    ${found}
+    ${io.msg ? `<p class="hint" style="margin-top:8px">${h(io.msg)}</p>` : ''}
+    ${io.err ? `<p class="hint err" style="margin-top:8px">${h(io.err)}</p>` : ''}
+  </div>`;
+}
+
+async function ioTestOutput(ctx, circuitId, action) {
+  const p = ctx.P();
+  const circuit = p.circuits.find((c) => c.id === circuitId);
+  const ctrl = circuit && p.controllers.find((c) => c.id === circuit.ctrl);
+  if (!circuit || !ctrl) return;
+  const verb = { on: circuit.type === 'cover' ? 'otworzyć' : 'włączyć', off: circuit.type === 'cover' ? 'zamknąć' : 'wyłączyć', toggle: 'przełączyć' }[action] || action;
+  const ok = await ctx.ask(`<h2>Przełączyć wyjście?</h2>
+    <p>Wyjścia sterują instalacją elektryczną. Czy na pewno chcesz ${verb} obwód <b>${ctx.h(circuit.name)}</b>
+    (${ctx.h(ctrl.name)}, ${ctx.h(String(circuit.out).toUpperCase().replace('_', ' '))}) przez Home Assistant?</p>`);
+  if (!ok) { D.io.msg = 'Anulowano — wyjścia bez zmian.'; D.io.err = ''; ctx.render(); return; }
+  try {
+    const r = await api.post(`api/esphome/test/${ctrl.node}/output/${circuit.out}`, { circuit_id: circuit.id, action, project: ctx.P() });
+    D.io.msg = `${r.message || 'Wykonano'} (encja ${r.entity_id || '?'})`;
+    D.io.err = '';
+    say(`Test wyjścia ${circuit.name}: ${D.io.msg}`);
+  } catch (e) {
+    D.io.err = e.body || e.message || 'Błąd testu wyjścia';
+    D.io.msg = '';
+    say(`Test wyjścia ${circuit.name} nie powiódł się: ${D.io.err}`);
+  }
+  ctx.render();
+}
+
+async function ioListenStart(ctx) {
+  const ctrl = ctx.P().controllers.find((c) => c.node === D.io?.node);
+  if (!ctrl) return;
+  stopIoListen();
+  D.io.channels = inputs(ctrl).map((i) => i.id);
+  try {
+    const r = await api.post(`api/esphome/inputs/${ctrl.node}/listen/start`, { project: ctx.P(), channels: D.io.channels });
+    D.io.snapshot = r.snapshot || {};
+    D.io.listenWarnings = r.warnings || [];
+    D.io.found = null; D.io.err = '';
+    D.io.msg = r.watch?.length ? 'Nasłuch uruchomiony — naciśnij przycisk w ścianie.' : 'Brak wejść do nasłuchu dla tego sterownika.';
+    D.io.listening = true;
+    const poll = async () => {
+      if (!D.io?.listening || D.io.pollBusy) return;
+      D.io.pollBusy = true;
+      try {
+        const pr = await api.post(`api/esphome/inputs/${ctrl.node}/listen/poll`, { project: ctx.P(), channels: D.io.channels, snapshot: D.io.snapshot });
+        D.io.snapshot = pr.snapshot || D.io.snapshot;
+        if (pr.changed?.length) {
+          stopIoListen();
+          D.io.found = { ...pr.changed[0], area: ctx.P().inputs.find((i) => i.ctrl === ctrl.id && i.ch === pr.changed[0].ch)?.area || '' };
+          D.io.msg = pr.changed.length > 1 ? `Rozpoznano ${pr.changed.length} wejść naraz — pokazano pierwsze (${pr.changed[0].ch}).` : '';
+          ctx.render();
+        }
+      } catch { /* transient HA hiccup: keep listening */ }
+      finally { D.io.pollBusy = false; }
+    };
+    D.io.timer = setInterval(poll, 1000);
+    ctx.render();
+    poll();
+  } catch (e) {
+    D.io.err = e.body || e.message || 'Nie udało się uruchomić nasłuchu';
+    D.io.msg = '';
+    ctx.render();
+  }
+}
+
+function ioAssignFound(ctx) {
+  const found = D.io?.found;
+  if (!found) return;
+  const name = document.getElementById('io-found-name')?.value?.trim() || '';
+  const area = document.getElementById('io-found-area')?.value || '';
+  const ctrl = ctx.P().controllers.find((c) => c.node === D.io.node);
+  if (!ctrl) return;
+  ctx.mutate(() => {
+    let inp = ctx.P().inputs.find((i) => i.ctrl === ctrl.id && i.ch === found.ch);
+    if (!inp) {
+      inp = { ctrl: ctrl.id, ch: found.ch, kind: 'button', name: name || found.ch, area, mode: 'local', toHA: true, single: '', double: '', hold: '' };
+      ctx.P().inputs.push(inp);
+    } else {
+      if (inp.kind === 'unused') { inp.kind = 'button'; inp.mode = inp.mode || 'local'; inp.toHA = inp.toHA !== false; inp.single ||= ''; inp.double ||= ''; inp.hold ||= ''; }
+      if (name) inp.name = name;
+      inp.area = area;
+    }
+    if (name) inp.name = name;
+    inp.area = area;
+  });
+  D.io.found = null;
+  D.io.msg = `Przypisano wejście ${String(found.ch).toUpperCase().replace('_', ' ')}${name ? ` jako „${name}”` : ''} — wgraj pliki na sterownik, aby nazwa trafiła do firmware.`;
+  D.io.err = '';
+  ctx.toast('Rozpoznane wejście zapisane w projekcie');
+  ctx.render();
+}
+
 function staleKsAutomations(ctx, existing) {
   const wanted = new Set([...genHAAutomations(ctx.P()).matchAll(/^- id: (ks_\S+)/gm)].map((m) => m[1]));
   return (existing || []).map((c) => c && c.id).filter((id) => id && !wanted.has(id));
@@ -527,11 +669,19 @@ function staleKsAutomations(ctx, existing) {
 
 async function sync(ctx, opts = {}) {
   const r = await api.post('api/ha/sync', { ...genHASync(ctx.P()), confirm_delete_stale: !!opts.confirmDeleteStale });
-  logLines(r.log.map((x) => `  ${x}`));
-  const missing = r.log.filter((x) => x.includes('nie ma jeszcze w HA'));
-  if (missing.length) say(`Home Assistant zsynchronizowany częściowo — brakuje sterownika w HA: ${missing.join('; ')}`);
+  const resp = (r && typeof r === 'object' && !Array.isArray(r)) ? r : { log: Array.isArray(r) ? r : [] };
+  const log = resp.log || [];
+  logLines(log.map((x) => `  ${x}`));
+  for (const w of resp.warnings || []) say(`⚠ ${w.message || w.code || 'ostrzeżenie synchronizacji'}`);
+  // Save the returned HA ids into the current project (autosave then keeps them).
+  if ((resp.mappings || []).length || (resp.floor_mappings || []).length || (resp.area_mappings || []).length) {
+    ctx.mutate(() => applyHASyncMappings(ctx.P(), resp));
+  }
+  const missing = log.filter((x) => x.includes('nie ma jeszcze w HA'));
+  if ((resp.warnings || []).length) ctx.toast(`Synchronizacja z ${resp.warnings.length} ostrzeżeniami — szczegóły w dzienniku`);
+  else if (missing.length) say(`Home Assistant zsynchronizowany częściowo — brakuje sterownika w HA: ${missing.join('; ')}`);
   else say('Home Assistant zsynchronizowany');
-  return r.log;
+  return log;
 }
 
 async function doAll(ctx) {
@@ -633,7 +783,9 @@ export function vSettings(ctx) {
     <label class="f"><span>Przerwa przy podwójnym [s]</span>${num('gap', t.gap)}</label><label class="f"><span>Przytrzymanie od [s]</span>${num('hold', t.hold)}</label></div>
     <p class="hint">Krótsze czasy = szybsza reakcja, ale trudniej trafić podwójne kliknięcie. Pojedyncze kliknięcie czeka na ewentualne drugie tylko wtedy, gdy przycisk ma przypisane podwójne.</p></div>
   <div class="card"><h2>ESPHome</h2><label class="f"><span>Minimalna wersja ESPHome</span><input type="text" data-set="esphomeMin" value="${h(p.settings.esphomeMin)}"></label>
-    <label class="f"><span>Strefa czasowa (reguły czasowe)</span><input type="text" data-set="timezone" value="${h(p.settings.timezone || 'Europe/Warsaw')}"></label></div>
+    <label class="f"><span>Strefa czasowa (reguły czasowe)</span><input type="text" data-set="timezone" value="${h(p.settings.timezone || 'Europe/Warsaw')}"></label>
+    <label class="check"><input type="checkbox" data-io-expose${p.settings.exposeUnusedInputs ? ' checked' : ''}> Udostępniaj nieużywane wejścia w HA (rozpoznawanie przycisków)</label>
+    <p class="hint">Wolne wejścia pojawią się jako encje diagnostyczne, a przyciski rolety w trybie „trzymaj” dostaną encję zdarzeń — dzięki temu nasłuch w zakładce Wdrożenie rozpozna naciśnięty przycisk. Wymaga zapisania plików i wgrania firmware.</p></div>
   <div class="card"><h2>Import obwodów z arkusza</h2><p class="hint">Wklej kolumny z Excela: <code>sterownik; wyjście; rodzaj; nazwa; pokój; etykiety; zabezpieczenie; otwieranie [s]; zamykanie [s]</code>. Istniejące obwody na tych samych wyjściach zostaną zastąpione.</p>
     <textarea id="csv" placeholder="R1;1;światło;Sufit;Salon;oświetlenie;F1"></textarea><button class="btn" data-act="s-csv">Importuj</button></div>
   <div class="card"><h2>Import istniejących plików ESPHome</h2><p class="hint">Wklej zawartość pliku YAML boneIO, aby zaimportować rozpoznane wyjścia i wejścia do projektu. Dodaje nowy sterownik lub aktualizuje istniejący.</p>
@@ -668,6 +820,11 @@ export function vSettings(ctx) {
 // ---------------------------------------------------------------- events
 export function onChange(ctx, t) {
   const v = t.value;
+  if (t.dataset.ioExpose !== undefined) {
+    ctx.mutate(() => { ctx.P().settings ||= {}; ctx.P().settings.exposeUnusedInputs = !!t.checked; }, { render: false });
+    ctx.toast(t.checked ? 'Wolne wejścia będą udostępnione w HA — wgraj firmware, aby zaczęły działać' : 'Wolne wejścia wrócą do encji wyłączonych');
+    return true;
+  }
   if (t.dataset.propCircuitName !== undefined) {
     const c = D.autoProposal?.project.circuits.find((x) => x.id === t.dataset.propCircuitName);
     if (c) c.name = v;
@@ -917,26 +1074,17 @@ export function onClick(ctx, b) {
     case 'd-all': doAll(ctx).catch((e) => { D.busy = ''; say(`Błąd: ${e.body || e.message}`); ctx.render(); }); return true;
     case 'd-stop': if (D.job) api.del(`api/jobs/${D.job}`); return true;
     case 'd-test': {
-      const node = b.dataset.n;
-      const ctrl = ctx.P().controllers.find((c) => c.node === node);
-      const host = ctrlHost(ctrl);
-      ctx.ask(`<h2>Test sterownika: ${ctx.h(ctrl.name)}</h2>
-        <div class="card" style="margin:12px 0">
-          <h3>Panel WWW sterownika</h3>
-          <p>Otwórz w przeglądarce, aby ręcznie przełączać wyjścia:</p>
-          <p><a href="http://${ctx.h(host)}" target="_blank" class="btn">http://${ctx.h(host)}</a></p>
-        </div>
-        <div class="card" style="margin:12px 0">
-          <h3>Identyfikacja wejść</h3>
-          <p>Aby sprawdzić które wejście odpowiada któremu przyciskowi:</p>
-          <ol class="steps">
-            <li>Otwórz dziennik sterownika: <a href="http://${ctx.h(host)}/logs" target="_blank">http://${ctx.h(host)}/logs</a></li>
-            <li>Naciśnij fizyczny przycisk w ścianie</li>
-            <li>W dzienniku pojawi się nazwa wejścia (np. <code>in_01</code>)</li>
-          </ol>
-        </div>`);
+      stopIoListen();
+      D.io = { node: b.dataset.n, msg: '', err: '', found: null, listening: false, listenWarnings: [], channels: [], snapshot: {}, timer: null, pollBusy: false };
+      ctx.render();
+      document.getElementById('io-panel')?.scrollIntoView({ block: 'nearest' });
       return true;
     }
+    case 'd-io-close': stopIoListen(); D.io = null; ctx.render(); return true;
+    case 'd-io-out': ioTestOutput(ctx, b.dataset.c, b.dataset.a).catch((e) => ctx.toast(`Błąd: ${e.body || e.message}`)); return true;
+    case 'd-io-listen-start': ioListenStart(ctx).catch((e) => ctx.toast(`Błąd: ${e.body || e.message}`)); return true;
+    case 'd-io-listen-stop': stopIoListen(); if (D.io) D.io.msg = 'Zatrzymano nasłuch.'; ctx.render(); return true;
+    case 'd-io-assign': ioAssignFound(ctx); return true;
     case 's-csv': {
       const p = ctx.P(); const { circuits, errors } = parseCircuitsCSV(p, document.getElementById('csv').value);
       if (circuits.length) ctx.mutate(() => { const keys = new Set(circuits.flatMap((c) => [`${c.ctrl}:${c.out}`, c.out2 && `${c.ctrl}:${c.out2}`])); p.circuits = p.circuits.filter((c) => !keys.has(`${c.ctrl}:${c.out}`) && !keys.has(`${c.ctrl}:${c.out2}`)).concat(circuits); });

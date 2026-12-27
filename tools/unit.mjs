@@ -2,8 +2,9 @@
 // Automatic-setup / import tests live in test-auto.mjs and run here too (CI runs this file).
 import './test-auto.mjs';
 import assert from 'node:assert/strict';
-import { sampleProject, buildFromWizard } from '../konfigurator/app/web/js/model.js';
-import { parseCircuitsCSV, profileFromDevice, genHASync, genFiles, secretsMap, validate, slug } from '../konfigurator/app/web/js/gen.js';
+import { sampleProject, buildFromWizard, emptyProject } from '../konfigurator/app/web/js/model.js';
+import { parseCircuitsCSV, profileFromDevice, genHASync, genESPHome, applyHASyncMappings, genFiles, secretsMap, validate, slug } from '../konfigurator/app/web/js/gen.js';
+import { generateAutoProposal } from '../konfigurator/app/web/js/auto.js';
 
 let n = 0; const t = (name, fn) => { fn(); n++; console.log(`ok  ${name}`); };
 t('przykładowy projekt bez błędów', () => assert.deepEqual(validate(sampleProject()).filter((x) => x.level === 'error'), []));
@@ -46,5 +47,61 @@ t('pliki i sekrety', () => {
   assert.deepEqual(f, ['boneio-r1.yaml', 'konfigurator/boneio-r1_wlasne.yaml', 'boneio-r2.yaml']);
   assert.match(genFiles(P)[0].content, /wlasne: !include konfigurator\/boneio-r1_wlasne\.yaml/);
   assert.deepEqual(Object.keys(secretsMap(P, () => 'k')), ['boneio_r1_api_key', 'boneio_r2_api_key']);
+});
+t('pakiet synchronizacji HA niesie identyfikatory ESPHome i HA pięter', () => {
+  const P = sampleProject();
+  P.floors[0].ha_id = 'ha-parter';
+  const s = genHASync(P);
+  assert.equal(s.floors[0].ha_id, 'ha-parter');
+  assert.equal(s.floors[0].id, 'parter');
+  const circ = s.controllers[0].children.find((x) => x.circuit_id === 'r1_o01');
+  assert.equal(circ.esphome_device_id, 'dev_r1_o01');
+  const inp = s.controllers[0].children.find((x) => x.input_id === 'r1:in_01');
+  assert.equal(inp.esphome_device_id, 'dev_r1_in_01');
+  assert.equal(s.areas[0].floor_ha_id, 'ha-parter');
+});
+t('applyHASyncMappings zapisuje mapowania urządzeń, pięter i pokoi', () => {
+  const P = sampleProject();
+  const changed = applyHASyncMappings(P, {
+    mappings: [
+      { circuit_id: 'r1_o01', ha_device_id: 'ha-dev-1' },
+      { input_id: 'r1:in_01', ha_device_id: 'ha-dev-2' },
+    ],
+    floor_mappings: [{ floor_id: 'parter', ha_id: 'ha-f1' }],
+    area_mappings: [{ area_id: 'salon', ha_id: 'ha-a1' }],
+  });
+  assert.equal(changed, 4);
+  assert.equal(P.circuits.find((c) => c.id === 'r1_o01').ha_device_id, 'ha-dev-1');
+  assert.equal(P.inputs.find((i) => i.ctrl === 'r1' && i.ch === 'in_01').ha_device_id, 'ha-dev-2');
+  assert.equal(P.floors.find((f) => f.id === 'parter').ha_id, 'ha-f1');
+  assert.equal(P.areas.find((a) => a.id === 'salon').ha_id, 'ha-a1');
+  assert.equal(applyHASyncMappings(P, { mappings: [{ circuit_id: 'r1_o01', ha_device_id: 'ha-dev-1' }] }), 0);
+});
+t('udostępnianie nieużywanych wejść zmienia firmware rozpoznawalnie', () => {
+  const P = sampleProject();
+  const ctrl = P.controllers[0];
+  const off = genESPHome(P, ctrl);
+  assert.match(off, /disabled_by_default: true/);
+  assert.doesNotMatch(off, /id: ev_r1_in_25/);
+  P.settings.exposeUnusedInputs = true;
+  const on = genESPHome(P, ctrl);
+  assert.doesNotMatch(on, /disabled_by_default/);
+  assert.match(on, /id: ev_r1_in_25/); // hold-move cover button gets an event entity
+  assert.match(on, /event\.trigger:/);
+});
+t('import z HA zapisuje ha_id piętra i nie duplikuje go przy ponownym imporcie', () => {
+  const args = {
+    project: emptyProject(),
+    haFloors: [{ floor_id: 'hf1', name: 'Piętro', level: 1 }],
+    haAreas: [{ area_id: 'ha1', name: 'Sypialnia', floor_id: 'hf1', floor_name: 'Piętro' }],
+    profileFromDeviceFn: profileFromDevice,
+  };
+  const first = generateAutoProposal(args);
+  const floor = first.project.floors.find((f) => f.name === 'Piętro');
+  assert.equal(floor.ha_id, 'hf1');
+  assert.equal(first.project.areas.find((a) => a.name === 'Sypialnia').ha_id, 'ha1');
+  const second = generateAutoProposal({ ...args, project: first.project });
+  assert.equal(second.project.floors.filter((f) => f.name === 'Piętro').length, 1);
+  assert.equal(second.project.areas.filter((a) => a.name === 'Sypialnia').length, 1);
 });
 console.log(`${n} testów OK`);

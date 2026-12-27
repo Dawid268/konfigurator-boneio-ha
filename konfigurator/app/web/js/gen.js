@@ -322,7 +322,10 @@ export function genESPHome(P, ctrl) {
       ? `    pin:\n      number: ${io.pin}\n      mode:\n        input: true\n        pullup: true\n      inverted: true`
       : `    pin:\n      pcf8574: ${io.expander}\n      number: ${io.number}\n      mode:\n        input: true\n      inverted: true`;
     if (!inp || inp.kind === 'unused') {
-      bs.push(`  - platform: gpio\n    id: ${io.id}\n    name: ${q(io.label)}\n    disabled_by_default: true\n    entity_category: diagnostic\n${pin}`);
+      // Opt-in (settings.exposeUnusedInputs): expose free inputs as enabled diagnostic
+      // binary_sensors so physical buttons can be recognised by listening in HA.
+      const disabled = P.settings?.exposeUnusedInputs === true ? '' : '    disabled_by_default: true\n';
+      bs.push(`  - platform: gpio\n    id: ${io.id}\n    name: ${q(io.label)}\n${disabled}    entity_category: diagnostic\n${pin}`);
       continue;
     }
     const dev = devId(`${ctrl.id}_${io.id}`);
@@ -358,7 +361,13 @@ function inputBlock(P, ctrl, inp, io, pin, rules, dev, ev) {
   const evTypes = new Set();
   if (hm) {
     const c = entId(hm.trigger.circuit);
-    b += `\n    on_press:\n${ind(gated([`- cover.${hm.trigger.dir}: ${c}`]).join('\n'), 6)}\n    on_release:\n${ind(gated([`- cover.stop: ${c}`]).join('\n'), 6)}`;
+    const pressActs = [];
+    if (P.settings?.exposeUnusedInputs === true) {
+      pressActs.push(`- event.trigger:\n    id: ev_${ctrl.id}_${io.id}\n    event_type: single`);
+      ev.push(`  - platform: template\n    id: ev_${ctrl.id}_${io.id}\n    name: None\n    device_id: ${dev}\n    device_class: button\n    event_types:\n      - single`);
+    }
+    pressActs.push(...gated([`- cover.${hm.trigger.dir}: ${c}`]));
+    b += `\n    on_press:\n${ind(pressActs.join('\n'), 6)}\n    on_release:\n${ind(gated([`- cover.stop: ${c}`]).join('\n'), 6)}`;
     return b;
   }
   const byClick = {};
@@ -547,27 +556,57 @@ export const secretsMap = (P, keyFor) => Object.fromEntries(P.controllers.map((c
 // What the backend needs to bring Home Assistant in line with the project (idempotent).
 export function genHASync(P) {
   const floorName = (id) => P.floors.find((f) => f.id === id)?.name;
+  const floorHaId = (id) => P.floors.find((f) => f.id === id)?.ha_id || null;
   const areaName = (id) => areaById(P, id)?.name || null;
   return {
-    floors: P.floors.map((f) => ({ name: f.name, level: f.level ?? 0 })),
-    areas: P.areas.map((a) => ({ name: a.name, floor: floorName(a.floor) || null })),
+    floors: P.floors.map((f) => ({ id: f.id, name: f.name, level: f.level ?? 0, ha_id: f.ha_id || null })),
+    areas: P.areas.map((a) => ({ id: a.id, name: a.name, floor: floorName(a.floor) || null, floor_ref: a.floor || null, floor_ha_id: floorHaId(a.floor), ha_id: a.ha_id || null })),
     labels: [...new Set(P.circuits.flatMap((c) => c.labels || []))],
     controllers: P.controllers.map((c) => ({
       node: c.node, name: c.name, entry: c.haEntry || null, area: areaName(c.area), address: c.address || `${c.node}.local`,
       id: c.id,
       children: [
-        ...P.circuits.filter((x) => x.ctrl === c.id).map((x) => ({ 
+        ...P.circuits.filter((x) => x.ctrl === c.id).map((x) => ({
           name: x.name, area: areaName(x.area), labels: x.labels || [],
-          circuit_id: x.id, ha_device_id: x.ha_device_id || null,
+          circuit_id: x.id, ha_device_id: x.ha_device_id || null, esphome_device_id: devId(x.id),
         })),
-        ...P.inputs.filter((i) => i.ctrl === c.id && (i.kind === 'button' || i.kind === 'contact')).map((i) => ({ 
+        ...P.inputs.filter((i) => i.ctrl === c.id && (i.kind === 'button' || i.kind === 'contact')).map((i) => ({
           name: i.name, area: areaName(i.area), labels: [],
-          input_id: `${i.ctrl}:${i.ch}`, ha_device_id: i.ha_device_id || null,
+          input_id: `${i.ctrl}:${i.ch}`, ha_device_id: i.ha_device_id || null, esphome_device_id: devId(`${i.ctrl}_${i.ch}`),
         })),
       ],
     })),
     automations: genHAAutomations(P),
   };
+}
+// Apply the ids returned by POST /api/ha/sync to the project (device, floor
+// and area mappings). Returns how many entries changed; the caller saves the
+// project (mutate/autosave) so a later autosave cannot drop the mappings.
+export function applyHASyncMappings(P, resp) {
+  let changed = 0;
+  for (const m of resp?.mappings || []) {
+    if (!m?.ha_device_id) continue;
+    if (m.circuit_id) for (const c of P.circuits || []) {
+      if (c.id === m.circuit_id && c.ha_device_id !== m.ha_device_id) { c.ha_device_id = m.ha_device_id; changed++; }
+    }
+    if (m.input_id) for (const i of P.inputs || []) {
+      const [ctrl, ch] = String(m.input_id).split(':');
+      if (i.ctrl === ctrl && i.ch === ch && i.ha_device_id !== m.ha_device_id) { i.ha_device_id = m.ha_device_id; changed++; }
+    }
+  }
+  for (const m of resp?.floor_mappings || []) {
+    if (!m?.floor_id || !m?.ha_id) continue;
+    for (const f of P.floors || []) {
+      if (f.id === m.floor_id && f.ha_id !== m.ha_id) { f.ha_id = m.ha_id; changed++; }
+    }
+  }
+  for (const m of resp?.area_mappings || []) {
+    if (!m?.area_id || !m?.ha_id) continue;
+    for (const a of P.areas || []) {
+      if (a.id === m.area_id && a.ha_id !== m.ha_id) { a.ha_id = m.ha_id; changed++; }
+    }
+  }
+  return changed;
 }
 // HA device registry entry of an ESPHome device -> profile guess. ESPHome reports project "boneio.<model>" as manufacturer/model.
 export function profileFromDevice(d) {

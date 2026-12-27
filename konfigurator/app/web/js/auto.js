@@ -1007,25 +1007,35 @@ function freshSlugId(items, base) {
   while (items.some((x) => x.id === `${slug(base)}_${n}`)) n++;
   return `${slug(base)}_${n}`;
 }
-function ensureFloor(P, name, level) {
-  const hit = P.floors.find((f) => f.name.toLowerCase() === String(name).toLowerCase() || f.id === slug(name));
-  if (hit) return hit;
-  const f = { id: freshSlugId(P.floors, name), name, level: level ?? P.floors.length };
+function ensureFloor(P, name, level, haId = null) {
+  const hit = P.floors.find((f) => (haId && f.ha_id === haId)
+    || f.name.toLowerCase() === String(name).toLowerCase() || f.id === slug(name));
+  if (hit) {
+    if (haId && !hit.ha_id) hit.ha_id = haId;
+    return hit;
+  }
+  const f = { id: freshSlugId(P.floors, name), name, level: level ?? P.floors.length, ...(haId ? { ha_id: haId } : {}) };
   P.floors.push(f);
   return f;
 }
-function ensureArea(P, name, floorId, preferredId = null) {
+function ensureArea(P, name, floorId, preferredId = null, haId = null) {
+  const byHaId = haId ? P.areas.find((a) => a.ha_id === haId) : null;
+  if (byHaId) {
+    if (!byHaId.floor && floorId) byHaId.floor = floorId;
+    return byHaId;
+  }
   const byName = P.areas.find((a) => a.name.toLowerCase() === String(name).toLowerCase());
   if (byName) {
     if (!byName.floor && floorId) byName.floor = floorId;
+    if (haId && !byName.ha_id) byName.ha_id = haId;
     return byName;
   }
   if (preferredId && !P.areas.some((a) => a.id === preferredId)) {
-    const a = { id: preferredId, name, floor: floorId };
+    const a = { id: preferredId, name, floor: floorId, ...(haId ? { ha_id: haId } : {}) };
     P.areas.push(a);
     return a;
   }
-  const a = { id: freshSlugId(P.areas, name), name, floor: floorId };
+  const a = { id: freshSlugId(P.areas, name), name, floor: floorId, ...(haId ? { ha_id: haId } : {}) };
   P.areas.push(a);
   return a;
 }
@@ -1040,12 +1050,12 @@ function haMapCircuit(raw, P, circuitMap) {
 }
 function haMapArea(v, P) {
   if (!v) return null;
-  const hit = P.areas.find((a) => a.id === v || slug(a.name) === v || slug(a.id) === v);
+  const hit = P.areas.find((a) => a.ha_id === v || a.id === v || slug(a.name) === v || slug(a.id) === v);
   return hit ? hit.id : null;
 }
 function haMapFloor(v, P) {
   if (!v) return null;
-  const hit = P.floors.find((f) => f.id === v || slug(f.name) === v || slug(f.id) === v);
+  const hit = P.floors.find((f) => f.ha_id === v || f.id === v || slug(f.name) === v || slug(f.id) === v);
   return hit ? hit.id : null;
 }
 function haCircuitByEntity(eid, P) {
@@ -1257,8 +1267,8 @@ export function generateAutoProposal(opts = {}) {
     if (!a?.name) continue;
     const haFloor = a.floor_id ? floorByHaId.get(a.floor_id) : null;
     const floorName = a.floor_name || haFloor?.name || null;
-    const floor = floorName ? ensureFloor(P, floorName, haFloor?.level) : (P.floors[0] || ensureFloor(P, 'Parter', 0));
-    ensureArea(P, a.name, floor.id, slug(a.name));
+    const floor = floorName ? ensureFloor(P, floorName, haFloor?.level, haFloor?.floor_id || a.floor_id || null) : (P.floors[0] || ensureFloor(P, 'Parter', 0));
+    ensureArea(P, a.name, floor.id, slug(a.name), a.area_id || null);
   }
 
   // --- Controllers discovered in HA

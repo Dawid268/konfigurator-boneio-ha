@@ -33,7 +33,7 @@ from typing import Any
 
 from aiohttp import web
 
-from .ha import HA, HAError, valid_automation_backup_name
+from .ha import HA, HAError, HAResolveError, valid_automation_backup_name
 from .ai import get_ai_config, generate_project, PROVIDERS as AI_PROVIDERS, strip_secrets
 from .esphome_yaml import parse_esphome_yaml
 
@@ -778,6 +778,41 @@ def read_esphome_file(s: Settings, rel: str) -> dict:
     return {"path": path.relative_to(s.esphome_dir).as_posix(), "content": text, "parsed": parsed}
 
 
+def _apply_sync_mappings(project: dict, mappings: list[dict],
+                         floor_mappings: list[dict], area_mappings: list[dict]) -> bool:
+    """Persist HA ids returned by a sync into a project dict. Returns True when anything changed."""
+    changed = False
+    for mapping in mappings or []:
+        if not isinstance(mapping, dict) or not mapping.get("ha_device_id"):
+            continue
+        if mapping.get("circuit_id"):
+            for c in project.get("circuits", []):
+                if c.get("id") == mapping["circuit_id"] and c.get("ha_device_id") != mapping["ha_device_id"]:
+                    c["ha_device_id"] = mapping["ha_device_id"]
+                    changed = True
+        if mapping.get("input_id"):
+            raw = str(mapping["input_id"])
+            if ":" in raw:
+                ctrl_id, ch = raw.split(":", 1)
+                for inp in project.get("inputs", []):
+                    if inp.get("ctrl") == ctrl_id and inp.get("ch") == ch and inp.get("ha_device_id") != mapping["ha_device_id"]:
+                        inp["ha_device_id"] = mapping["ha_device_id"]
+                        changed = True
+    for m in floor_mappings or []:
+        if isinstance(m, dict) and m.get("floor_id") and m.get("ha_id"):
+            for f in project.get("floors", []):
+                if f.get("id") == m["floor_id"] and f.get("ha_id") != m["ha_id"]:
+                    f["ha_id"] = m["ha_id"]
+                    changed = True
+    for m in area_mappings or []:
+        if isinstance(m, dict) and m.get("area_id") and m.get("ha_id"):
+            for a in project.get("areas", []):
+                if a.get("id") == m["area_id"] and a.get("ha_id") != m["ha_id"]:
+                    a["ha_id"] = m["ha_id"]
+                    changed = True
+    return changed
+
+
 # ---------------------------------------------------------------- app
 INGRESS_IP = "172.30.32.2"
 
@@ -1128,47 +1163,38 @@ def create_app(s: Settings, ingress_only: bool = False) -> web.Application:
     async def ha_sync(request: web.Request) -> web.Response:
         need_ha()
         try:
-            log = await ha.sync(await body(request))
-            
-            # Extract and persist device mappings from log
-            mappings_to_save = []
-            clean_log = []
-            for line in log:
-                if line.startswith("__MAPPINGS__:"):
+            result = await ha.sync(await body(request))
+        except HAError as e:
+            raise web.HTTPBadGateway(text=str(e)) from e
+        if isinstance(result, dict):
+            log = result.get("log", [])
+            mappings = result.get("mappings", [])
+            warnings = result.get("warnings", [])
+            floor_mappings = result.get("floor_mappings", [])
+            area_mappings = result.get("area_mappings", [])
+        else:  # legacy list-with-__MAPPINGS__ shape, kept for safety
+            log, mappings, warnings = [], [], []
+            floor_mappings, area_mappings = [], []
+            for line in result or []:
+                if isinstance(line, str) and line.startswith("__MAPPINGS__:"):
                     try:
-                        mappings_to_save.extend(json.loads(line[13:]))
+                        mappings.extend(json.loads(line[13:]))
                     except (ValueError, TypeError):
                         pass
                 else:
-                    clean_log.append(line)
-            
-            # Save mappings to project (persist ha_device_id for stable matching)
-            if mappings_to_save and project_file.exists():
+                    log.append(line)
+        # Persist into the server project file as well; the browser applies the
+        # same mappings to its current project so autosave cannot overwrite them.
+        try:
+            if (mappings or floor_mappings or area_mappings) and project_file.exists():
                 project = json.loads(project_file.read_text(encoding="utf-8"))
-                changed = False
-                for mapping in mappings_to_save:
-                    if mapping.get("circuit_id"):
-                        for c in project.get("circuits", []):
-                            if c.get("id") == mapping["circuit_id"]:
-                                if c.get("ha_device_id") != mapping["ha_device_id"]:
-                                    c["ha_device_id"] = mapping["ha_device_id"]
-                                    changed = True
-                    if mapping.get("input_id"):
-                        # input_id is "ctrl:ch" format
-                        ctrl_id, ch = mapping["input_id"].split(":", 1) if ":" in mapping.get("input_id", "") else (None, None)
-                        if ctrl_id and ch:
-                            for inp in project.get("inputs", []):
-                                if inp.get("ctrl") == ctrl_id and inp.get("ch") == ch:
-                                    if inp.get("ha_device_id") != mapping["ha_device_id"]:
-                                        inp["ha_device_id"] = mapping["ha_device_id"]
-                                        changed = True
-                if changed:
+                if isinstance(project, dict) and _apply_sync_mappings(project, mappings, floor_mappings, area_mappings):
                     _atomic_write_text(project_file, json.dumps(project, ensure_ascii=False, indent=1), 0o600)
-                    _LOG.info("Persisted %d device mappings to project", len(mappings_to_save))
-            
-            return web.json_response({"log": clean_log})
-        except HAError as e:
-            raise web.HTTPBadGateway(text=str(e)) from e
+                    _LOG.info("Persisted %d HA mappings to project", len(mappings) + len(floor_mappings) + len(area_mappings))
+        except (OSError, ValueError) as e:
+            _LOG.warning("Could not persist HA mappings to the project file (browser still receives them): %s", e)
+        return web.json_response({"log": log, "mappings": mappings, "warnings": warnings,
+                                  "floor_mappings": floor_mappings, "area_mappings": area_mappings})
 
     @routes.get("/api/ha/automations")
     async def ha_automations(_: web.Request) -> web.Response:
@@ -1197,34 +1223,28 @@ def create_app(s: Settings, ingress_only: bool = False) -> web.Application:
             raise web.HTTPBadGateway(text=str(e)) from e
         return web.json_response({"restored": restored, "from": filename})
 
-    @routes.get("/api/ha/entities/{node}")
-    async def ha_entities(request: web.Request) -> web.Response:
-        """Get actual HA entities for a controller node."""
-        need_ha()
-        node = request.match_info["node"]
-        if not NODE.match(node):
-            raise web.HTTPBadRequest(text="Nieprawidłowa nazwa węzła")
-        
+    def io_project(d: dict) -> dict:
+        """Project for IO tests: the browser's fresh copy when sent, else the server file."""
+        proj = d.get("project") if isinstance(d, dict) else None
+        if isinstance(proj, dict) and isinstance(proj.get("controllers"), list):
+            validate_project(proj)
+            return proj
+        if not project_file.exists():
+            raise web.HTTPNotFound(text="Brak projektu — najpierw zapisz projekt")
         try:
-            async with aiohttp.ClientSession() as session:
-                # Get all states from HA
-                states = await ha.rest(session, "GET", "states")
-                
-                # Filter entities belonging to this node
-                node_prefix = node.replace("-", "_")
-                entities = []
-                for state in states:
-                    entity_id = state.get("entity_id", "")
-                    # Match by entity_id pattern or device association
-                    if node_prefix in entity_id.replace("-", "_"):
-                        entities.append({
-                            "entity_id": entity_id,
-                            "state": state.get("state"),
-                            "friendly_name": state.get("attributes", {}).get("friendly_name"),
-                            "device_class": state.get("attributes", {}).get("device_class"),
-                        })
-                
-                return web.json_response({"entities": entities})
+            data = json.loads(project_file.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as e:
+            raise web.HTTPInternalServerError(text=f"Nie udało się odczytać projektu ({e})") from e
+        if not isinstance(data, dict):
+            raise web.HTTPInternalServerError(text="Uszkodzony plik projektu")
+        return data
+
+    @routes.get("/api/ha/bindings")
+    async def ha_bindings(_: web.Request) -> web.Response:
+        """Exact circuit/input -> HA entity bindings with states and controller availability."""
+        need_ha()
+        try:
+            return web.json_response(await ha.bindings(io_project({})))
         except HAError as e:
             raise web.HTTPBadGateway(text=str(e)) from e
 
@@ -1360,167 +1380,93 @@ def create_app(s: Settings, ingress_only: bool = False) -> web.Application:
         # The pasted content is never logged (it may contain references to secrets).
         return web.json_response(parse_esphome_yaml(content))
 
-    # ---- Live testing (output control, input identification)
+    # ---- Live testing (output control through the exact HA entity, input recognition by listening)
+    _RESOLVE_STATUS = {"not_found": 404, "ambiguous": 409, "unavailable": 409, "bad_request": 400}
+
     @routes.post("/api/esphome/test/{node}/output/{output}")
     async def test_output(request: web.Request) -> web.Response:
-        """Test an output by toggling it through Home Assistant."""
+        """Test one circuit output through its exact entity from the HA registries.
+
+        Never guesses an entity_id and never reports success when the entity
+        does not exist or is unavailable.
+        """
+        need_ha()
         node = request.match_info["node"]
         output = request.match_info["output"]
-        
         if not NODE.match(node):
             raise web.HTTPBadRequest(text="Nieprawidłowa nazwa węzła")
         if not re.match(r"^[a-z0-9_]+$", output):
             raise web.HTTPBadRequest(text="Nieprawidłowa nazwa wyjścia")
-        
         d = await body(request) if request.can_read_body else {}
-        action = d.get("action", "toggle")  # toggle, on, off
+        action = d.get("action", "toggle")
         if action not in ("toggle", "on", "off"):
             raise web.HTTPBadRequest(text="Nieprawidłowa akcja")
-        
-        if not project_file.exists():
-            raise web.HTTPNotFound(text="Brak projektu")
-        
-        project = json.loads(project_file.read_text(encoding="utf-8"))
+        project = io_project(d)
         ctrl = next((c for c in project.get("controllers", []) if c.get("node") == node), None)
         if not ctrl:
             raise web.HTTPNotFound(text=f"Sterownik {node} nie istnieje w projekcie")
-        
-        host = ctrl.get("address") or f"{node}.local"
-        
-        # Try to control through Home Assistant if available
-        if ha.available:
-            try:
-                # Find the circuit for this output
-                circuit = next((c for c in project.get("circuits", []) 
-                               if c.get("ctrl") == ctrl["id"] and (c.get("out") == output or c.get("out2") == output)), None)
-                
-                if circuit:
-                    async with aiohttp.ClientSession() as session:
-                        # First, find the actual entity from HA states
-                        states = await ha.rest(session, "GET", "states")
-                        node_prefix = node.replace("-", "_")
-                        circuit_id = circuit["id"]
-                        
-                        # Look for entity matching this circuit
-                        entity_id = None
-                        entity_type = None
-                        for state in states:
-                            eid = state.get("entity_id", "")
-                            # Match by circuit ID in entity name
-                            if node_prefix in eid and circuit_id in eid:
-                                entity_id = eid
-                                entity_type = eid.split(".")[0]
-                                break
-                        
-                        # Fallback: construct entity_id if not found
-                        if not entity_id:
-                            entity_type = "light" if circuit.get("type") == "light" else "switch" if circuit.get("type") == "switch" else "cover"
-                            entity_id = f"{entity_type}.{node_prefix}_{circuit_id}"
-                        
-                        # Call HA service
-                        if entity_type == "cover":
-                            service = "open_cover" if action == "on" else "close_cover" if action == "off" else "stop_cover"
-                            await ha.rest(session, "POST", f"services/cover/{service}", {"entity_id": entity_id})
-                        else:
-                            service = "turn_on" if action == "on" else "turn_off" if action == "off" else "toggle"
-                            await ha.rest(session, "POST", f"services/{entity_type}/{service}", {"entity_id": entity_id})
-                        
-                        return web.json_response({
-                            "success": True,
-                            "action": action,
-                            "entity_id": entity_id,
-                            "message": f"Wykonano {action} na {circuit.get('name', output)}",
-                        })
-            except HAError as e:
-                _LOG.warning("HA test failed, falling back to instructions: %s", e)
-        
-        # Fallback: return instructions for manual testing
-        return web.json_response({
-            "success": False,
-            "host": host,
-            "output": output,
-            "message": "Sterowanie przez HA niedostępne. Otwórz panel WWW sterownika i przełącz wyjście ręcznie.",
-            "web_url": f"http://{host}",
-        })
-
-    @routes.get("/api/esphome/inputs/{node}/monitor")
-    async def monitor_inputs(request: web.Request) -> web.Response:
-        """Get info for input monitoring and list of inputs to identify."""
-        node = request.match_info["node"]
-        
-        if not NODE.match(node):
-            raise web.HTTPBadRequest(text="Nieprawidłowa nazwa węzła")
-        
-        if not project_file.exists():
-            raise web.HTTPNotFound(text="Brak projektu")
-        
-        project = json.loads(project_file.read_text(encoding="utf-8"))
-        ctrl = next((c for c in project.get("controllers", []) if c.get("node") == node), None)
-        if not ctrl:
-            raise web.HTTPNotFound(text=f"Sterownik {node} nie istnieje w projekcie")
-        
-        host = ctrl.get("address") or f"{node}.local"
-        
-        # Get inputs for this controller
-        inputs_list = [
-            {"ch": inp["ch"], "name": inp.get("name", inp["ch"]), "kind": inp.get("kind", "unused")}
-            for inp in project.get("inputs", [])
-            if inp.get("ctrl") == ctrl["id"]
-        ]
-        
-        return web.json_response({
-            "host": host,
-            "node": node,
-            "inputs": inputs_list,
-            "log_url": f"http://{host}/logs",
-            "help": "Otwórz dziennik sterownika i naciśnij fizyczny przycisk. Nazwa wejścia (np. in_01) pojawi się w logach.",
-        })
-
-    @routes.post("/api/esphome/inputs/{node}/identify")
-    async def identify_input(request: web.Request) -> web.Response:
-        """Start input identification mode - watches HA events for button presses."""
-        node = request.match_info["node"]
-        
-        if not NODE.match(node):
-            raise web.HTTPBadRequest(text="Nieprawidłowa nazwa węzła")
-        
-        if not ha.available:
-            return web.json_response({
-                "success": False,
-                "message": "Identyfikacja wymaga połączenia z Home Assistant. Użyj logów sterownika.",
-            })
-        
-        # Get recent button events from HA for this node
+        circuit = None
+        if d.get("circuit_id"):
+            circuit = next((c for c in project.get("circuits", [])
+                            if c.get("id") == d["circuit_id"] and c.get("ctrl") == ctrl["id"]), None)
+        if circuit is None:
+            circuit = next((c for c in project.get("circuits", [])
+                            if c.get("ctrl") == ctrl["id"] and (c.get("out") == output or c.get("out2") == output)), None)
+        if circuit is None:
+            raise web.HTTPNotFound(text=f"Brak obwodu na wyjściu {output} sterownika {node}")
         try:
-            async with aiohttp.ClientSession() as session:
-                # Get binary_sensor states that might be inputs
-                states = await ha.rest(session, "GET", "states")
-                node_prefix = node.replace("-", "_")
-                
-                input_states = []
-                for state in states:
-                    eid = state.get("entity_id", "")
-                    if eid.startswith("binary_sensor.") and node_prefix in eid:
-                        # This is likely an input from this controller
-                        attrs = state.get("attributes", {})
-                        input_states.append({
-                            "entity_id": eid,
-                            "state": state.get("state"),
-                            "friendly_name": attrs.get("friendly_name"),
-                            "last_changed": state.get("last_changed"),
-                        })
-                
-                return web.json_response({
-                    "success": True,
-                    "message": "Naciśnij przycisk w ścianie. Obserwuj stan binary_sensor poniżej.",
-                    "inputs": input_states,
-                    "hint": "Wejście, które zmieni stan na 'on' po naciśnięciu, to szukany przycisk.",
-                })
+            return web.json_response(await ha.set_circuit_output(project, circuit, action))
+        except HAResolveError as e:
+            exc_cls = {400: web.HTTPBadRequest, 404: web.HTTPNotFound, 409: web.HTTPConflict}.get(
+                _RESOLVE_STATUS.get(e.code, 404), web.HTTPNotFound)
+            raise exc_cls(text=str(e)) from e
         except HAError as e:
-            return web.json_response({
-                "success": False,
-                "message": f"Błąd komunikacji z HA: {e}",
-            })
+            raise web.HTTPBadGateway(text=str(e)) from e
+
+    def _listen_channels(d: dict) -> list[str]:
+        raw = d.get("channels")
+        if not isinstance(raw, list):
+            return []
+        return [str(c) for c in raw if isinstance(c, str) and re.match(r"^[a-z0-9_]+$", c)][:200]
+
+    @routes.post("/api/esphome/inputs/{node}/listen/start")
+    async def listen_start(request: web.Request) -> web.Response:
+        """Start recognition: snapshot the observable input entities of one controller.
+
+        The browser polls listen/poll with this snapshot; whichever input's
+        event/binary_sensor changes after the snapshot is the pressed button.
+        """
+        need_ha()
+        node = request.match_info["node"]
+        if not NODE.match(node):
+            raise web.HTTPBadRequest(text="Nieprawidłowa nazwa węzła")
+        d = await body(request) if request.can_read_body else {}
+        project = io_project(d)
+        if not any(c.get("node") == node for c in project.get("controllers", [])):
+            raise web.HTTPNotFound(text=f"Sterownik {node} nie istnieje w projekcie")
+        try:
+            return web.json_response(await ha.listen_start(project, node, _listen_channels(d)))
+        except HAError as e:
+            raise web.HTTPBadGateway(text=str(e)) from e
+
+    @routes.post("/api/esphome/inputs/{node}/listen/poll")
+    async def listen_poll(request: web.Request) -> web.Response:
+        """Report inputs whose HA entity changed since the snapshot from listen/start."""
+        need_ha()
+        node = request.match_info["node"]
+        if not NODE.match(node):
+            raise web.HTTPBadRequest(text="Nieprawidłowa nazwa węzła")
+        d = await body(request) if request.can_read_body else {}
+        project = io_project(d)
+        if not any(c.get("node") == node for c in project.get("controllers", [])):
+            raise web.HTTPNotFound(text=f"Sterownik {node} nie istnieje w projekcie")
+        snapshot = d.get("snapshot")
+        if snapshot is not None and not isinstance(snapshot, dict):
+            raise web.HTTPBadRequest(text="Nieprawidłowa migawka nasłuchu")
+        try:
+            return web.json_response(await ha.listen_poll(project, node, _listen_channels(d), snapshot or {}))
+        except HAError as e:
+            raise web.HTTPBadGateway(text=str(e)) from e
 
     @routes.get("/")
     async def index(_: web.Request) -> web.FileResponse:

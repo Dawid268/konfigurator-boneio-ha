@@ -10,7 +10,7 @@ import aiohttp
 from aiohttp import web
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "konfigurator"))
-from app.ha import HA  # noqa: E402
+from app.ha import HA, fnv1a_32bit_hash, match_ha_children  # noqa: E402
 from app.server import Settings, create_app, merge_secrets  # noqa: E402
 
 GEN = "# Test — wygenerowane przez Konfigurator instalacji.\n"
@@ -95,15 +95,23 @@ class FakeHA:
         ]
         self.automations: dict[str, dict] = {"ks_old": {"id": "ks_old"}, "moja": {"id": "moja"}}
         self.flow_steps: list[dict] = []
+        self.entities: list[dict] = []
+        self.state_objects: list[dict] = []
+        self.service_calls: list[tuple[str, str, dict]] = []
 
     def app(self) -> web.Application:
         app = web.Application()
         app.router.add_get("/api/websocket", self.ws)
         app.router.add_get("/api/states", self.states)
+        app.router.add_post("/api/services/{domain}/{service}", self.service)
         app.router.add_route("*", "/api/config/automation/config/{id}", self.automation)
         app.router.add_post("/api/config/config_entries/flow", self.flow_start)
         app.router.add_post("/api/config/config_entries/flow/{fid}", self.flow_step)
         return app
+
+    async def service(self, request: web.Request) -> web.Response:
+        self.service_calls.append((request.match_info["domain"], request.match_info["service"], await request.json()))
+        return web.json_response([])
 
     async def ws(self, request: web.Request) -> web.WebSocketResponse:
         ws = web.WebSocketResponse()
@@ -134,6 +142,8 @@ class FakeHA:
                 self.labels.append(res)
             elif t == "config/device_registry/list":
                 res = self.devices
+            elif t == "config/entity_registry/list":
+                res = self.entities
             elif t == "config/device_registry/update":
                 d = next(d for d in self.devices if d["id"] == m["device_id"])
                 d.update({k: v for k, v in m.items() if k in ("area_id", "labels")})
@@ -142,7 +152,8 @@ class FakeHA:
         return ws
 
     async def states(self, _: web.Request) -> web.Response:
-        return web.json_response([{"entity_id": f"automation.{k}", "attributes": {"id": k}} for k in self.automations])
+        auto = [{"entity_id": f"automation.{k}", "attributes": {"id": k}} for k in self.automations]
+        return web.json_response(auto + self.state_objects)
 
     async def automation(self, request: web.Request) -> web.Response:
         aid = request.match_info["id"]
@@ -472,89 +483,272 @@ async def test_ai_generate_no_config(aiohttp_client, settings: Settings) -> None
     assert "nie jest skonfigurowany" in data["error"].lower()
 
 
-async def test_ha_sync_identically_named_circuits(aiohttp_server, aiohttp_client, settings: Settings) -> None:
-    """Test that identically named circuits (like 'Sufit') get assigned to correct areas."""
-    # Track device updates
-    device_updates = []
-    
-    class FakeHAWithDevices:
-        def __init__(self):
-            # Two 'Sufit' devices, both without area yet
-            self.devices = [
-                {"id": "main", "name": "boneio-r1", "config_entries": ["entry1"], "via_device_id": None, "area_id": None, "labels": []},
-                {"id": "dev1", "name": "Sufit", "via_device_id": "main", "area_id": None, "labels": []},
-                {"id": "dev2", "name": "Sufit", "via_device_id": "main", "area_id": None, "labels": []},
-            ]
-        
-        def app(self):
-            app = web.Application()
-            app.router.add_get("/api/websocket", self.ws_handler)
-            app.router.add_get("/api/states", self.states)
-            return app
-        
-        async def states(self, request):
-            return web.json_response([])
-        
-        async def ws_handler(self, request):
-            ws = web.WebSocketResponse()
-            await ws.prepare(request)
-            await ws.send_json({"type": "auth_required"})
-            await ws.receive_json()
-            await ws.send_json({"type": "auth_ok"})
-            
-            async for msg in ws:
-                if msg.type == aiohttp.WSMsgType.TEXT:
-                    data = json.loads(msg.data)
-                    result = None
-                    if data["type"] == "config/floor_registry/list":
-                        result = [{"floor_id": "f1", "name": "Parter"}]
-                    elif data["type"] == "config/area_registry/list":
-                        result = [
-                            {"area_id": "salon", "name": "Salon", "floor_id": "f1"},
-                            {"area_id": "kuchnia", "name": "Kuchnia", "floor_id": "f1"},
-                        ]
-                    elif data["type"] == "config/area_registry/create":
-                        result = {"area_id": data.get("name", "").lower(), "name": data.get("name")}
-                    elif data["type"] == "config/label_registry/list":
-                        result = []
-                    elif data["type"] == "config/device_registry/list":
-                        result = self.devices
-                    elif data["type"] == "config/device_registry/update":
-                        # Track what areas are being assigned
-                        device_updates.append({"device_id": data.get("device_id"), "area_id": data.get("area_id")})
-                        result = {}
-                    else:
-                        result = []
-                    await ws.send_json({"id": data["id"], "type": "result", "success": True, "result": result})
-            return ws
-    
-    fake = FakeHAWithDevices()
+
+MAC = "aa:bb:cc:dd:ee:ff"
+
+
+def _esp_ident(subdevice_id: str) -> list:
+    return ["esphome", f"{MAC}_{fnv1a_32bit_hash(subdevice_id)}"]
+
+
+def _main_device(link: str = "via_device_id") -> dict:
+    return {"id": "main", "name": "boneio-r1", "config_entries": ["entry1"],
+            "connections": [["mac", MAC]], "labels": [], "area_id": None}
+
+
+@pytest.mark.parametrize("link", ["via_device_id", "parent_device_id"])
+async def test_ha_sync_identically_named_circuits(aiohttp_server, aiohttp_client, settings: Settings, link: str) -> None:
+    """Two 'Sufit' circuits at first sync: the exact ESPHome identifier decides
+    which HA device lands in which room — even when HA lists them reversed and
+    the stored ha_device_id of the first circuit points at the wrong device."""
+    fake = FakeHA()
+    fake.devices = [
+        _main_device(link),
+        # reversed order: the Kuchnia circuit's device comes first in HA
+        {"id": "dev-kuchnia", "name": "Sufit", link: "main", "identifiers": [_esp_ident("dev_r1_o02")], "area_id": None, "labels": []},
+        {"id": "dev-salon", "name": "Sufit", link: "main", "identifiers": [_esp_ident("dev_r1_o01")], "area_id": None, "labels": []},
+    ]
     srv = await aiohttp_server(fake.app())
     settings.ha_url, settings.ha_token = str(srv.make_url("")).rstrip("/"), "tok"
     c = await aiohttp_client(create_app(settings))
-    
-    # Send sync request with two 'Sufit' circuits in different areas
+
     payload = {
+        "floors": [], "areas": [{"name": "Salon"}, {"name": "Kuchnia"}], "labels": [],
         "controllers": [{
-            "name": "boneio-r1",
-            "node": "boneio-r1",
-            "entry": "entry1",
+            "name": "boneio-r1", "node": "boneio-r1", "entry": "entry1", "id": "r1",
             "children": [
-                {"name": "Sufit", "area": "Salon"},
-                {"name": "Sufit", "area": "Kuchnia"},
-            ]
-        }]
+                {"name": "Sufit", "area": "Salon", "circuit_id": "r1_o01",
+                 "esphome_device_id": "dev_r1_o01", "ha_device_id": "dev-kuchnia"},  # stale, wrong on purpose
+                {"name": "Sufit", "area": "Kuchnia", "circuit_id": "r1_o02",
+                 "esphome_device_id": "dev_r1_o02", "ha_device_id": None},
+            ],
+        }],
+        "automations": "",
     }
-    
     r = await c.post("/api/ha/sync", json=payload)
-    assert r.status == 200
-    
-    # Both devices should be updated, with different area_ids
-    assert len(device_updates) == 2
-    area_ids = {u["area_id"] for u in device_updates}
-    assert "salon" in area_ids
-    assert "kuchnia" in area_ids
-    
-    # Each device should get a unique area
-    device_ids = [u["device_id"] for u in device_updates]
-    assert len(set(device_ids)) == 2  # Two different devices
+    assert r.status == 200, await r.text()
+    resp = await r.json()
+    by_id = {d["id"]: d for d in fake.devices}
+    assert by_id["dev-salon"]["area_id"] == "salon"
+    assert by_id["dev-kuchnia"]["area_id"] == "kuchnia"
+    assert resp["warnings"] == []
+    assert {(m["circuit_id"], m["ha_device_id"]) for m in resp["mappings"]} == {
+        ("r1_o01", "dev-salon"), ("r1_o02", "dev-kuchnia"),
+    }
+
+
+async def test_ha_sync_ambiguous_name_changes_nothing(aiohttp_server, aiohttp_client, settings: Settings) -> None:
+    """Same-name devices without ESPHome identifiers: no guessing, no area
+    changes, no mappings — only a structured warning."""
+    fake = FakeHA()
+    fake.devices = [
+        _main_device(),
+        {"id": "dev-a", "name": "Sufit", "via_device_id": "main", "identifiers": [], "area_id": None, "labels": []},
+        {"id": "dev-b", "name": "Sufit", "via_device_id": "main", "identifiers": [], "area_id": None, "labels": []},
+    ]
+    srv = await aiohttp_server(fake.app())
+    settings.ha_url, settings.ha_token = str(srv.make_url("")).rstrip("/"), "tok"
+    c = await aiohttp_client(create_app(settings))
+    payload = {
+        "floors": [], "areas": [{"name": "Salon"}, {"name": "Kuchnia"}], "labels": [],
+        "controllers": [{
+            "name": "boneio-r1", "node": "boneio-r1", "entry": "entry1", "id": "r1",
+            "children": [
+                {"name": "Sufit", "area": "Salon", "circuit_id": "r1_o01", "esphome_device_id": "dev_r1_o01"},
+                {"name": "Sufit", "area": "Kuchnia", "circuit_id": "r1_o02", "esphome_device_id": "dev_r1_o02"},
+            ],
+        }],
+        "automations": "",
+    }
+    r = await c.post("/api/ha/sync", json=payload)
+    assert r.status == 200, await r.text()
+    resp = await r.json()
+    assert resp["mappings"] == []
+    assert [w["code"] for w in resp["warnings"]] == ["ambiguous_name"]
+    assert resp["warnings"][0]["name"] == "Sufit"
+    assert set(resp["warnings"][0]["ha_device_ids"]) == {"dev-a", "dev-b"}
+    assert all(d["area_id"] is None for d in fake.devices[1:])
+
+
+async def test_ha_sync_returns_mappings_and_reuses_floor_id(aiohttp_server, aiohttp_client, settings: Settings) -> None:
+    """Sync returns device/floor/area mappings, persists them to the project
+    file, and never duplicates a floor that carries its HA id."""
+    fake = FakeHA()
+    fake.devices = [
+        _main_device(),
+        {"id": "dev-salon", "name": "Sufit", "via_device_id": "main", "identifiers": [_esp_ident("dev_r1_o01")], "area_id": None, "labels": []},
+    ]
+    srv = await aiohttp_server(fake.app())
+    settings.ha_url, settings.ha_token = str(srv.make_url("")).rstrip("/"), "tok"
+    c = await aiohttp_client(create_app(settings))
+    project = {
+        "name": "Dom", "controllers": [{"id": "r1", "node": "boneio-r1", "name": "boneio-r1"}],
+        "circuits": [{"id": "r1_o01", "ctrl": "r1", "type": "light", "out": "out_01", "name": "Sufit", "area": "salon"}],
+        "inputs": [], "floors": [{"id": "parter", "name": "Parter", "level": 0}],
+        "areas": [{"id": "salon", "name": "Salon", "floor": "parter"}],
+    }
+    assert (await c.put("/api/project", json=project)).status == 200
+    payload = {
+        "floors": [{"id": "parter", "name": "Parter", "level": 0, "ha_id": None}],
+        "areas": [{"id": "salon", "name": "Salon", "floor": "Parter", "floor_ref": "parter"}],
+        "labels": [],
+        "controllers": [{"id": "r1", "node": "boneio-r1", "name": "boneio-r1", "entry": "entry1", "area": "Salon",
+                         "children": [{"name": "Sufit", "area": "Salon", "circuit_id": "r1_o01",
+                                       "esphome_device_id": "dev_r1_o01"}]}],
+        "automations": "",
+    }
+    resp = await (await c.post("/api/ha/sync", json=payload)).json()
+    assert resp["mappings"] == [{"circuit_id": "r1_o01", "input_id": None, "ha_device_id": "dev-salon", "controller_id": "r1"}]
+    assert resp["floor_mappings"] == [{"floor_id": "parter", "ha_id": "parter"}]
+    assert resp["area_mappings"] == [{"area_id": "salon", "ha_id": "salon"}]
+    saved = await (await c.get("/api/project")).json()
+    assert saved["circuits"][0]["ha_device_id"] == "dev-salon"
+    assert saved["floors"][0]["ha_id"] == "parter"
+    assert saved["areas"][0]["ha_id"] == "salon"
+
+    # A renamed floor that still carries its HA id must not be duplicated.
+    payload2 = {**payload, "floors": [{"id": "parter", "name": "Parter po remoncie", "level": 0, "ha_id": "parter"}]}
+    resp2 = await (await c.post("/api/ha/sync", json=payload2)).json()
+    assert [f["name"] for f in fake.floors] == ["Parter"]
+    assert resp2["floor_mappings"] == [{"floor_id": "parter", "ha_id": "parter"}]
+
+
+def test_fnv1a_known_values() -> None:
+    assert fnv1a_32bit_hash("") == 2166136261
+    assert fnv1a_32bit_hash("dev_r1_o01") == 47277193
+
+
+def test_match_unambiguous_name_fallback() -> None:
+    kids = [{"id": "d1", "name": "Sufit"}]
+    children = [{"name": "Sufit", "circuit_id": "r1_o01"}]
+    matches, warnings = match_ha_children(kids, children)
+    assert matches[0]["id"] == "d1"
+    assert warnings == []
+
+
+def test_match_device_with_other_esphome_id_is_not_name_matched() -> None:
+    kids = [{"id": "d1", "name": "Sufit", "identifiers": [_esp_ident("dev_r1_o09")]}]
+    children = [{"name": "Sufit", "circuit_id": "r1_o01", "esphome_device_id": "dev_r1_o01"}]
+    matches, warnings = match_ha_children(kids, children, MAC)
+    assert matches == {}
+    assert [w["code"] for w in warnings] == ["esphome_id_points_elsewhere"]
+
+
+def _io_fake() -> FakeHA:
+    fake = FakeHA()
+    fake.devices = [
+        _main_device(),
+        {"id": "dev-kuchnia", "name": "Sufit", "via_device_id": "main", "identifiers": [_esp_ident("dev_r1_o02")], "area_id": "kuchnia", "labels": []},
+        {"id": "dev-salon", "name": "Sufit", "via_device_id": "main", "identifiers": [_esp_ident("dev_r1_o01")], "area_id": "salon", "labels": []},
+        {"id": "dev-btn", "name": "Salon przycisk", "via_device_id": "main", "identifiers": [_esp_ident("dev_r1_in_01")], "area_id": "salon", "labels": []},
+    ]
+    fake.entities = [
+        {"entity_id": "light.salon_sufit", "device_id": "dev-salon", "platform": "esphome", "unique_id": "u1", "disabled_by": None},
+        {"entity_id": "event.salon_przycisk", "device_id": "dev-btn", "platform": "esphome", "unique_id": "u2", "disabled_by": None},
+        {"entity_id": "binary_sensor.boneio_r1_in_02", "device_id": "main", "platform": "esphome", "unique_id": f"{MAC}_in_02", "disabled_by": None},
+    ]
+    fake.state_objects = [
+        {"entity_id": "light.salon_sufit", "state": "on", "attributes": {}, "last_changed": "t0", "last_updated": "t0"},
+        {"entity_id": "event.salon_przycisk", "state": "single", "attributes": {}, "last_changed": "t0", "last_updated": "t0"},
+        {"entity_id": "binary_sensor.boneio_r1_in_02", "state": "off", "attributes": {}, "last_changed": "t0", "last_updated": "t0"},
+    ]
+    return fake
+
+
+def _io_project() -> dict:
+    return {
+        "name": "Dom",
+        "controllers": [{"id": "r1", "node": "boneio-r1", "name": "boneio-r1", "haEntry": "entry1"}],
+        "circuits": [
+            {"id": "r1_o01", "ctrl": "r1", "type": "light", "out": "out_01", "name": "Sufit", "area": "salon"},
+            {"id": "r1_o02", "ctrl": "r1", "type": "light", "out": "out_02", "name": "Sufit", "area": "kuchnia"},
+        ],
+        "inputs": [{"ctrl": "r1", "ch": "in_01", "kind": "button", "name": "Salon przycisk", "area": "salon", "toHA": True}],
+        "floors": [], "areas": [],
+    }
+
+
+async def _io_client(aiohttp_server, aiohttp_client, settings: Settings, fake: FakeHA):
+    srv = await aiohttp_server(fake.app())
+    settings.ha_url, settings.ha_token = str(srv.make_url("")).rstrip("/"), "tok"
+    return await aiohttp_client(create_app(settings))
+
+
+async def test_output_test_uses_exact_entity_and_never_guesses(aiohttp_server, aiohttp_client, settings: Settings) -> None:
+    fake = _io_fake()
+    c = await _io_client(aiohttp_server, aiohttp_client, settings, fake)
+    project = _io_project()
+
+    r = await c.post("/api/esphome/test/boneio-r1/output/out_01", json={"circuit_id": "r1_o01", "action": "off", "project": project})
+    assert r.status == 200, await r.text()
+    body = await r.json()
+    assert body["success"] is True and body["entity_id"] == "light.salon_sufit"
+    assert fake.service_calls == [("light", "turn_off", {"entity_id": "light.salon_sufit"})]
+
+    # r1_o02 has no entity in HA: honest 404, and no service call (no guessing).
+    r = await c.post("/api/esphome/test/boneio-r1/output/out_02", json={"circuit_id": "r1_o02", "action": "on", "project": project})
+    assert r.status == 404
+    assert len(fake.service_calls) == 1
+
+    # Unavailable entity: 409 and still no service call, never a fake success.
+    fake.state_objects[0]["state"] = "unavailable"
+    r = await c.post("/api/esphome/test/boneio-r1/output/out_01", json={"circuit_id": "r1_o01", "action": "on", "project": project})
+    assert r.status == 409
+    assert len(fake.service_calls) == 1
+
+
+async def test_input_listen_recognises_press(aiohttp_server, aiohttp_client, settings: Settings) -> None:
+    fake = _io_fake()
+    c = await _io_client(aiohttp_server, aiohttp_client, settings, fake)
+    project = _io_project()
+    channels = ["in_01", "in_02", "in_03"]
+
+    r = await c.post("/api/esphome/inputs/boneio-r1/listen/start", json={"project": project, "channels": channels})
+    assert r.status == 200, await r.text()
+    start = await r.json()
+    watch = {w["ch"]: w for w in start["watch"]}
+    assert watch["in_01"]["entity_id"] == "event.salon_przycisk"
+    assert watch["in_02"]["entity_id"] == "binary_sensor.boneio_r1_in_02"
+    assert watch["in_03"]["entity_id"] is None
+    assert {w["ch"] for w in start["warnings"]} == {"in_03"}
+
+    r = await c.post("/api/esphome/inputs/boneio-r1/listen/poll", json={"project": project, "channels": channels, "snapshot": start["snapshot"]})
+    assert (await r.json())["changed"] == []
+
+    # Same event type pressed again: last_changed/last_updated move.
+    fake.state_objects[1]["last_changed"] = "t1"
+    fake.state_objects[1]["last_updated"] = "t1"
+    r = await c.post("/api/esphome/inputs/boneio-r1/listen/poll", json={"project": project, "channels": channels, "snapshot": start["snapshot"]})
+    poll = await r.json()
+    assert [ch["ch"] for ch in poll["changed"]] == ["in_01"]
+    assert poll["changed"][0]["entity_id"] == "event.salon_przycisk"
+
+    # A free input exposed as a diagnostic binary_sensor changes state too.
+    fake.state_objects[2]["state"] = "on"
+    fake.state_objects[2]["last_updated"] = "t2"
+    r = await c.post("/api/esphome/inputs/boneio-r1/listen/poll", json={"project": project, "channels": channels, "snapshot": poll["snapshot"]})
+    poll2 = await r.json()
+    assert [ch["ch"] for ch in poll2["changed"]] == ["in_02"]
+
+
+async def test_ha_bindings_exact_entities_and_online(aiohttp_server, aiohttp_client, settings: Settings) -> None:
+    fake = _io_fake()
+    fake.entities.append({"entity_id": "light.kuchnia_sufit", "device_id": "dev-kuchnia", "platform": "esphome", "unique_id": "u3", "disabled_by": None})
+    fake.state_objects.append({"entity_id": "light.kuchnia_sufit", "state": "off", "attributes": {}, "last_changed": "t0", "last_updated": "t0"})
+    c = await _io_client(aiohttp_server, aiohttp_client, settings, fake)
+    assert (await c.put("/api/project", json=_io_project())).status == 200
+
+    data = await (await c.get("/api/ha/bindings")).json()
+    ctrl = data["controllers"][0]
+    assert ctrl["node"] == "boneio-r1" and ctrl["online"] is True and ctrl["status"] == "online"
+    circuits = {x["circuit_id"]: x for x in ctrl["circuits"]}
+    assert circuits["r1_o01"]["entity_id"] == "light.salon_sufit" and circuits["r1_o01"]["state"] == "on"
+    assert circuits["r1_o02"]["entity_id"] == "light.kuchnia_sufit" and circuits["r1_o02"]["available"] is True
+    inputs = {x["ch"]: x for x in ctrl["inputs"]}
+    assert inputs["in_01"]["entity_id"] == "event.salon_przycisk"
+
+    for st in fake.state_objects:
+        st["state"] = "unavailable"
+    data = await (await c.get("/api/ha/bindings")).json()
+    ctrl = data["controllers"][0]
+    assert ctrl["online"] is False and ctrl["status"] == "offline"
