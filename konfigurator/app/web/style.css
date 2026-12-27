@@ -370,3 +370,9 @@ input:focus,select:focus,textarea:focus{border-color:var(--focus);box-shadow:0 0
 .ov-ctrl-stats{display:flex;gap:16px;font-size:13px;margin-top:6px}
 .ov-summary .ov-stats{flex-direction:column;gap:4px}
 .ov-summary .ov-stats div{display:flex;justify-content:space-between}
+
+/* automatic setup proposal preview (Start) */
+#proposal-preview td input[data-prop-circuit-name]{min-width:140px}
+#proposal-preview details{margin-top:10px}
+#proposal-preview summary{cursor:pointer}
+.auto-setup-status .check{align-items:flex-start}

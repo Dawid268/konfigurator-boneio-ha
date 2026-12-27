@@ -122,13 +122,25 @@ class HA:
         return None
 
     # ---------- high level ----------
-    async def get_areas(self) -> list[dict]:
-        """Get list of areas from Home Assistant."""
+    async def get_floors(self) -> list[dict]:
+        """Get list of floors (with real names) from Home Assistant."""
         async with aiohttp.ClientSession() as s:
             ws = await self.ws_session(s)
             try:
+                floors = await ws.call("config/floor_registry/list")
+                return [{"floor_id": f["floor_id"], "name": f["name"], "level": f.get("level", 0)} for f in floors]
+            finally:
+                await ws.close()
+
+    async def get_areas(self) -> list[dict]:
+        """Get list of areas from Home Assistant, with real floor names resolved."""
+        async with aiohttp.ClientSession() as s:
+            ws = await self.ws_session(s)
+            try:
+                floors = {f["floor_id"]: f["name"] for f in await ws.call("config/floor_registry/list")}
                 areas = await ws.call("config/area_registry/list")
-                return [{"area_id": a["area_id"], "name": a["name"], "floor_id": a.get("floor_id")} for a in areas]
+                return [{"area_id": a["area_id"], "name": a["name"], "floor_id": a.get("floor_id"),
+                         "floor_name": floors.get(a.get("floor_id")) if a.get("floor_id") else None} for a in areas]
             finally:
                 await ws.close()
 

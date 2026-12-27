@@ -26,7 +26,10 @@ let firstRun = false;
 async function load() {
   if (server.on) { try { const sp = await api.get('api/project'); if (sp?.controllers) P = sp; } catch { /* fall back to local copy */ } }
   if (!P) try { const s = localStorage.getItem(KEY); if (s) P = JSON.parse(s); } catch { /* no storage */ }
-  if (!P || !P.controllers) { P = sampleProject(); firstRun = true; }
+  // First run: an empty project and the Start screen (auto / manual / import /
+  // view example), never the sample house saved as a real project. Existing
+  // saved projects (server or localStorage) are loaded unchanged above.
+  if (!P || !P.controllers) { P = emptyProject(); firstRun = true; }
   normalise();
 }
 function normalise() {
@@ -64,7 +67,7 @@ function ask(html) {
   });
 }
 function setProject(np) { mutate(() => { P = np; ui.ctrl = null; ui.sel = null; P.workspace = null; normalise(); }); if (ws) loadWorkspace(); }
-const ctx = { P: () => P, h, mutate, render: () => render(), toast: (m) => toast(m), keyFor: (n) => keyFor(n), ask, setProject, view: () => ui.view };
+const ctx = { P: () => P, h, mutate, render: () => render(), toast: (m) => toast(m), keyFor: (n) => keyFor(n), ask, setProject, view: () => ui.view, firstRun: () => firstRun };
 function setMode(adv) {
   document.body.classList.toggle('simple', !adv);
   try { localStorage.setItem(MODE_KEY, adv ? 'adv' : 'simple'); } catch { /* ignore */ }
@@ -527,7 +530,10 @@ function markProblems(r) {
 function syncLogic() {
   const r = compileWorkspace(ws);
   hist.push(JSON.stringify(P)); if (hist.length > 50) hist.shift();
-  P.ruleIR = r.rules; P.workspace = Blockly.serialization.workspaces.save(ws); blockProblems = r.problems;
+  // Keep rules that never lived in Blockly (origin 'auto' from automatic
+  // setup): compiling the workspace must not delete them.
+  const nonBlock = (P.ruleIR || []).filter((x) => x.origin === 'auto' && !r.rules.some((c) => c.id === x.id));
+  P.ruleIR = [...r.rules, ...nonBlock]; P.workspace = Blockly.serialization.workspaces.save(ws); blockProblems = r.problems;
   markProblems(r); save(); stats(); renderRules();
 }
 function showLogic() {
@@ -544,7 +550,7 @@ function renderRules() {
     return `<button class="rule" data-act="rule" data-id="${h(r.id)}" data-block="${h(r.blockId)}" aria-pressed="${sel?.id === r.id}" style="text-align:left"><b>${h(r.title)}</b><small>${h(triggerText(P, r))}</small> <span class="tag ${p[0]}">${p[1]}</span></button>`; }).join('')
     || '<p class="hint">Przeciągnij klocek z kategorii „Kiedy”, żeby utworzyć regułę.</p>'}
     ${blockProblems.map((p) => `<div class="problem" style="--c:var(--warn)">${h(p.msg)}</div>`).join('')}
-    <p class="hint">Oprócz reguł z klocków: ${bind.length} przypisań z tabeli Przyciski (${bind.filter((r) => r.place.where === 'local').length} lokalnie).</p>${prev}`;
+    <p class="hint">Oprócz reguł z klocków: ${bind.length} przypisań z tabeli Przyciski (${bind.filter((r) => r.place.where === 'local').length} lokalnie)${rules.some((r) => r.origin === 'auto') ? ` i ${rules.filter((r) => r.origin === 'auto').length} automatyczne (z szybkiej konfiguracji — nie są klockami i nie znikną przy edycji powyżej)` : ''}.</p>${prev}`;
 }
 
 // ---------- dialogs ----------

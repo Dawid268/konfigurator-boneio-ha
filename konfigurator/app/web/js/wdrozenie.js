@@ -1,6 +1,7 @@
 // "Start" wizard (for non-technical users), "Wdrożenie" (one-click deploy through the add-on) and "Ustawienia".
 import { PROFILES, outputs, inputs, slug, genFiles, secretsMap, genHASync, profileFromDevice, parseCircuitsCSV, validate } from './gen.js';
-import { buildFromWizard, ROOM_PRESETS } from './model.js';
+import { buildFromWizard, ROOM_PRESETS, sampleProject } from './model.js';
+import { generateAutoProposal, parseEsphomeYaml, diffProjects, projectHash, applyRoomTemplate, applySuggestedRules } from './auto.js';
 import { server, api, follow } from './api.js';
 
 export const REPO_URL = 'https://github.com/Dawid268/konfigurator-boneio-ha';
@@ -19,432 +20,189 @@ function emptyWizard() {
   };
 }
 let W = emptyWizard();
-const D = { plan: null, log: [], busy: '', haDevices: null, haAreas: null, addErrors: [], aiPreview: null, yamlImport: null, aiStatus: undefined, autoProposal: null };
+const D = { plan: null, log: [], busy: '', haDevices: null, haAreas: null, haFloors: null, esphomeFiles: null, esphomeScanError: null, selectedEsphomeFiles: null, pastedImports: [], addErrors: [], aiPreview: null, yamlImport: null, aiStatus: undefined, autoProposal: null, autoProposalBase: null, proposalRules: null };
 
-// Render a readable proposal for auto-setup
-function renderProposal(ctx, proposal) {
-  const { h } = ctx;
-  if (!proposal) return '';
-  
-  const lines = [];
-  
-  // Controllers
-  if (proposal.controllers?.length) {
-    lines.push(`<div style="margin-bottom:12px"><b>🔌 Sterowniki (${proposal.controllers.length}):</b><ul style="margin:4px 0;padding-left:20px">`);
-    for (const c of proposal.controllers) {
-      lines.push(`<li>${h(c.name)} <span class="meta">(${h(c.profile || 'boneIO')})</span></li>`);
-    }
-    lines.push('</ul></div>');
-  }
-  
-  // Rooms
-  if (proposal.areas?.length) {
-    lines.push(`<div style="margin-bottom:12px"><b>🏠 Pokoje (${proposal.areas.length}):</b><ul style="margin:4px 0;padding-left:20px">`);
-    for (const a of proposal.areas) {
-      const circuits = (proposal.circuits || []).filter(c => c.area === a.id);
-      const inputs = (proposal.inputs || []).filter(i => i.area === a.id);
-      lines.push(`<li>${h(a.name)} — ${circuits.length} obwodów, ${inputs.length} przycisków</li>`);
-    }
-    lines.push('</ul></div>');
-  }
-  
-  // Summary
-  const totalCircuits = (proposal.circuits || []).length;
-  const totalInputs = (proposal.inputs || []).length;
-  const totalRules = (proposal.ruleIR || []).length;
-  
-  lines.push(`<div style="display:flex;gap:16px;flex-wrap:wrap;margin-top:8px">`);
-  lines.push(`<span class="tag">${totalCircuits} obwodów</span>`);
-  lines.push(`<span class="tag">${totalInputs} przycisków</span>`);
-  if (totalRules) lines.push(`<span class="tag">${totalRules} reguł</span>`);
-  lines.push('</div>');
-  
-  return lines.join('');
-}
+// ---------------------------------------------------------------- automatic setup (no AI)
+// The proposal is built by generateAutoProposal (auto.js) from a deep copy of
+// the current project plus HA discovery, wizard data and imported ESPHome
+// files. Nothing is applied until the user approves the preview below.
 
-// Generate automatic proposal from HA data, existing ESPHome configs, and wizard data
-// This is the core of "Auto-setup without AI" - distributes circuits across controllers by capacity
-function generateAutoProposal(found, haAreas, existingProject = null, importedYaml = null) {
-  const proposal = {
-    schema: 1,
-    name: existingProject?.name || 'Mój dom',
-    floors: [],
-    areas: [],
-    controllers: [],
-    circuits: [],
-    inputs: [],
-    ruleIR: [],
-    settings: existingProject?.settings || { esphomeMin: '2026.11.0', timezone: 'Europe/Warsaw', timing: { click: 0.4, gap: 0.3, hold: 0.7 } },
-  };
-  
-  // Helper: get controller capacity
-  const getCapacity = (ctrl) => {
-    const p = PROFILES.find(x => x.id === ctrl.profile);
-    if (!p) return { out: 32, in: 24 };
-    return { out: outputs({ profile: ctrl.profile }).length, in: inputs({ profile: ctrl.profile }).length };
-  };
-  
-  // Helper: count used outputs/inputs on a controller
-  const countUsed = (ctrlId) => {
-    const usedOut = proposal.circuits.filter(c => c.ctrl === ctrlId).reduce((n, c) => n + (c.type === 'cover' ? 2 : 1), 0);
-    const usedIn = proposal.inputs.filter(i => i.ctrl === ctrlId && i.kind !== 'unused').length;
-    return { out: usedOut, in: usedIn };
-  };
-  
-  // Helper: find next free output on any controller (distributes load)
-  const findFreeOutput = (preferCtrl, needsCover = false) => {
-    const tryOrder = preferCtrl 
-      ? [preferCtrl, ...proposal.controllers.filter(c => c.id !== preferCtrl.id)]
-      : proposal.controllers;
-    
-    for (const ctrl of tryOrder) {
-      const cap = getCapacity(ctrl);
-      const used = countUsed(ctrl.id);
-      const outs = outputs({ profile: ctrl.profile });
-      
-      if (needsCover && used.out + 2 <= cap.out) {
-        for (let i = 0; i < outs.length - 1; i += 2) {
-          const o1 = outs[i].id, o2 = outs[i + 1].id;
-          const inUse = proposal.circuits.some(c => c.ctrl === ctrl.id && (c.out === o1 || c.out === o2 || c.out2 === o1 || c.out2 === o2));
-          if (!inUse) return { ctrl, out: o1, out2: o2 };
-        }
-      } else if (!needsCover && used.out + 1 <= cap.out) {
-        for (const o of outs) {
-          const inUse = proposal.circuits.some(c => c.ctrl === ctrl.id && (c.out === o.id || c.out2 === o.id));
-          if (!inUse) return { ctrl, out: o.id };
-        }
-      }
-    }
-    return null;
-  };
-  
-  // Helper: find next free input on any controller
-  const findFreeInput = (preferCtrl) => {
-    const tryOrder = preferCtrl 
-      ? [preferCtrl, ...proposal.controllers.filter(c => c.id !== preferCtrl.id)]
-      : proposal.controllers;
-    
-    for (const ctrl of tryOrder) {
-      const cap = getCapacity(ctrl);
-      const used = countUsed(ctrl.id);
-      if (used.in + 1 <= cap.in) {
-        const ins = inputs({ profile: ctrl.profile });
-        for (const i of ins) {
-          const inUse = proposal.inputs.some(inp => inp.ctrl === ctrl.id && inp.ch === i.id);
-          if (!inUse) return { ctrl, ch: i.id };
-        }
-      }
-    }
-    return null;
-  };
-  
-  // Step 1: Import controllers from HA discovery
-  for (const d of (found || [])) {
-    const g = profileFromDevice(d);
-    if (!g?.profile) continue;
-    
-    const node = /\.local$/.test(d.host || '') ? d.host.replace(/\.local$/, '') : slug(d.title || d.name || 'boneio').replace(/_/g, '-');
-    proposal.controllers.push({
-      id: `ctrl_${proposal.controllers.length + 1}`,
-      name: d.name || d.title || `Sterownik ${proposal.controllers.length + 1}`,
-      node: node.slice(0, 31),
-      profile: g.profile,
-      pairs: g.pairs || {},
-      address: d.host || '',
-      haEntry: d.entry_id,
-      web: true,
-    });
-  }
-  
-  // Step 2: Import from existing project (preserve existing config)
-  if (existingProject?.controllers?.length) {
-    for (const ctrl of existingProject.controllers) {
-      const exists = proposal.controllers.some(c => c.haEntry === ctrl.haEntry || c.node === ctrl.node);
-      if (!exists) {
-        proposal.controllers.push({ ...ctrl, id: `ctrl_${proposal.controllers.length + 1}` });
-      }
-    }
-    for (const c of existingProject.circuits || []) {
-      const ctrlMatch = proposal.controllers.find(x => x.node === existingProject.controllers.find(y => y.id === c.ctrl)?.node);
-      if (ctrlMatch) proposal.circuits.push({ ...c, id: `${ctrlMatch.id}_${c.out}`, ctrl: ctrlMatch.id });
-    }
-    for (const i of existingProject.inputs || []) {
-      const ctrlMatch = proposal.controllers.find(x => x.node === existingProject.controllers.find(y => y.id === i.ctrl)?.node);
-      if (ctrlMatch) proposal.inputs.push({ ...i, ctrl: ctrlMatch.id });
-    }
-  }
-  
-  // Step 3: Import from parsed ESPHome YAML
-  if (importedYaml?.outputs?.length || importedYaml?.inputs?.length) {
-    let ctrl = proposal.controllers.find(c => c.node === importedYaml.node);
-    if (!ctrl && importedYaml.node) {
-      ctrl = { id: `ctrl_${proposal.controllers.length + 1}`, name: importedYaml.node, node: importedYaml.node, profile: importedYaml.profile || 'boneio-gen1-v07', pairs: {}, address: '', web: true };
-      proposal.controllers.push(ctrl);
-    }
-    if (ctrl) {
-      for (const out of importedYaml.outputs || []) {
-        if (!proposal.circuits.some(c => c.ctrl === ctrl.id && c.out === out.id)) {
-          proposal.circuits.push({ id: `${ctrl.id}_${out.id}`, ctrl: ctrl.id, out: out.id, type: out.type || 'light', name: out.name, area: out.area || '', labels: out.type === 'cover' ? ['rolety'] : ['oświetlenie'] });
-        }
-      }
-      for (const inp of importedYaml.inputs || []) {
-        if (!proposal.inputs.some(i => i.ctrl === ctrl.id && i.ch === inp.id)) {
-          proposal.inputs.push({ ctrl: ctrl.id, ch: inp.id, kind: 'button', name: inp.name, area: inp.area || '', mode: 'local', toHA: true, single: '', double: '', hold: '' });
-        }
-      }
-    }
-  }
-  
-  // Step 4: If no controllers found, add a default one
-  if (!proposal.controllers.length) {
-    proposal.controllers.push({ id: 'ctrl_1', name: 'Rozdzielnica R1', node: 'boneio-r1', profile: 'boneio-gen1-v07', pairs: {}, web: true, address: '' });
-  }
-  
-  // Step 5: Import floors and areas from HA
-  const floorMap = new Map();
-  for (const a of (haAreas || [])) {
-    const floorId = a.floor_id ? slug(a.floor_id) : 'parter';
-    if (!floorMap.has(floorId)) floorMap.set(floorId, { id: floorId, name: a.floor_id || 'Parter', level: floorMap.size });
-  }
-  if (!floorMap.size) floorMap.set('parter', { id: 'parter', name: 'Parter', level: 0 });
-  proposal.floors = [...floorMap.values()];
-  
-  const existingAreas = new Set((proposal.circuits.map(c => c.area).concat(proposal.inputs.map(i => i.area))).filter(Boolean));
-  
-  for (const a of (haAreas || [])) {
-    const areaId = slug(a.name || `area_${proposal.areas.length + 1}`);
-    if (!proposal.areas.some(x => x.id === areaId)) {
-      const floorId = a.floor_id ? slug(a.floor_id) : 'parter';
-      proposal.areas.push({ id: areaId, name: a.name, floor: floorId });
-    }
-  }
-  
-  for (const areaId of existingAreas) {
-    if (!proposal.areas.some(a => a.id === areaId)) {
-      const existing = existingProject?.areas?.find(a => a.id === areaId);
-      proposal.areas.push(existing || { id: areaId, name: areaId, floor: 'parter' });
-    }
-  }
-  
-  // Step 6: Generate STANDARD circuits only for empty areas (1 light, 1 button) - conservative
-  for (const area of proposal.areas) {
-    const areaCircuits = proposal.circuits.filter(c => c.area === area.id);
-    const areaInputs = proposal.inputs.filter(i => i.area === area.id && i.kind !== 'unused');
-    
-    if (areaCircuits.length === 0) {
-      const slot = findFreeOutput(null, false);
-      if (slot) {
-        const circuitId = `${slot.ctrl.id}_${slot.out}`;
-        proposal.circuits.push({ id: circuitId, ctrl: slot.ctrl.id, out: slot.out, type: 'light', name: 'Sufit', area: area.id, labels: ['oświetlenie'] });
-        
-        if (areaInputs.length === 0) {
-          const inSlot = findFreeInput(slot.ctrl);
-          if (inSlot) proposal.inputs.push({ ctrl: inSlot.ctrl.id, ch: inSlot.ch, kind: 'button', name: area.name, area: area.id, mode: 'local', toHA: true, single: `toggle:${circuitId}`, double: '', hold: `scope:light:area:${area.id}` });
-        }
-      }
-    } else if (areaInputs.length === 0 && areaCircuits.some(c => c.type === 'light')) {
-      const firstLight = areaCircuits.find(c => c.type === 'light');
-      if (firstLight) {
-        const ctrl = proposal.controllers.find(c => c.id === firstLight.ctrl);
-        const inSlot = findFreeInput(ctrl);
-        if (inSlot) {
-          const secondLight = areaCircuits.filter(c => c.type === 'light')[1];
-          proposal.inputs.push({ ctrl: inSlot.ctrl.id, ch: inSlot.ch, kind: 'button', name: area.name, area: area.id, mode: 'local', toHA: true, single: `toggle:${firstLight.id}`, double: secondLight ? `toggle:${secondLight.id}` : '', hold: `scope:light:area:${area.id}` });
-        }
-      }
-    }
-  }
-  
-  // Step 7: Wire up any unassigned inputs to lights in the same area
-  for (const inp of proposal.inputs) {
-    if (inp.kind !== 'button' || inp.single) continue;
-    const areaLights = proposal.circuits.filter(c => c.area === inp.area && c.type === 'light');
-    if (areaLights.length > 0) {
-      inp.single = `toggle:${areaLights[0].id}`;
-      if (areaLights.length > 1) inp.double = `toggle:${areaLights[1].id}`;
-      inp.hold = `scope:light:area:${inp.area}`;
-    }
-  }
-  
-  return proposal;
-}
-
-// YAML parser for ESPHome/boneIO files
-// Supports: konfigurator-generated files, official boneIO format
-function parseEsphomeYaml(yaml, project) {
+async function scanEsphomeFiles(ctx, force = false) {
+  if (!server.on) return;
+  if (D.esphomeFiles !== null && !force) return;
   try {
-    const result = { 
-      node: null, 
-      profile: null, 
-      outputs: [], 
-      inputs: [], 
-      warnings: [],
-      error: null,
-      source: null, // 'konfigurator' | 'boneio-official' | 'unknown'
-    };
-    
-    // Detect source format
-    if (yaml.includes('wygenerowane przez Konfigurator')) {
-      result.source = 'konfigurator';
-    } else if (yaml.includes('boneio.') || yaml.includes('boneIO')) {
-      result.source = 'boneio-official';
-    } else {
-      result.source = 'unknown';
+    D.esphomeFiles = await api.get('api/esphome/files');
+    D.esphomeScanError = null;
+    const prev = D.selectedEsphomeFiles;
+    D.selectedEsphomeFiles = new Set(
+      (prev ? [...prev].filter((p) => D.esphomeFiles.some((f) => f.path === p)) : D.esphomeFiles.map((f) => f.path)));
+    if (prev && D.selectedEsphomeFiles.size === 0) {
+      for (const f of D.esphomeFiles) D.selectedEsphomeFiles.add(f.path);
     }
-    
-    // Extract node name from substitutions or esphome.name
-    const subsMatch = yaml.match(/substitutions:\s*\n\s*name:\s*["']?([a-z0-9_-]+)["']?/i);
-    const esphomeMatch = yaml.match(/esphome:\s*\n\s*name:\s*["']?\$?\{?name\}?["']?/i) || yaml.match(/esphome:\s*\n\s*name:\s*["']?([a-z0-9_-]+)["']?/i);
-    result.node = subsMatch?.[1] || (esphomeMatch?.[1] && esphomeMatch[1] !== '${name}' ? esphomeMatch[1] : null) || subsMatch?.[1];
-    
-    // Detect profile from project name or package references
-    const projectMatch = yaml.match(/project:\s*\n\s*name:\s*["']?boneio\.([^"'\s]+)["']?/i);
-    const packageMatch = yaml.match(/packages:\s*\n(?:\s+\w+:\s*!include[^\n]+\n)*\s+board:\s*!include[^\n]*(boneio[^/\n]+)/i);
-    const modelStr = projectMatch?.[1] || packageMatch?.[1] || '';
-    
-    if (modelStr.includes('32x10') || yaml.includes('boneio-32x10') || yaml.includes('32x10-lights')) {
-      result.profile = modelStr.includes('v0_5') || modelStr.includes('v0_6') ? 'boneio-gen1-v05' : 'boneio-gen1-v07';
-    } else if (modelStr.includes('8x10a') || yaml.includes('8x10a')) {
-      result.profile = 'boneio-8x10a-gen2';
-    } else if (modelStr.includes('input24') || yaml.includes('input24')) {
-      result.profile = 'boneio-input24-gen2';
-    }
-    
-    // Parse devices section (konfigurator format) - most reliable
-    const devicesMatch = yaml.match(/devices:\s*\n((?:\s+-[^\n]+\n|\s+\w+:[^\n]+\n)+)/);
-    if (devicesMatch) {
-      const devBlock = devicesMatch[1];
-      const deviceItems = devBlock.split(/\n\s+-\s+/).filter(Boolean);
-      for (const item of deviceItems) {
-        const idMatch = item.match(/id:\s*["']?dev_([^"'\s\n]+)["']?/);
-        const nameMatch = item.match(/name:\s*["']([^"']+)["']|name:\s*([^"\n]+)/);
-        const areaMatch = item.match(/area_id:\s*["']?a_([^"'\s\n]+)["']?/);
-        
-        if (idMatch && nameMatch) {
-          const devId = idMatch[1]; // e.g., "r1_o01" or "r1_in_01"
-          const name = (nameMatch[1] || nameMatch[2])?.trim();
-          const area = areaMatch?.[1] || '';
-          
-          if (devId.includes('_o') && !devId.includes('_in')) {
-            // Output (circuit)
-            const outNum = devId.match(/_o(\d+)/)?.[1];
-            if (outNum) {
-              const outId = `out_${outNum.padStart(2, '0')}`;
-              if (!result.outputs.some((o) => o.id === outId)) {
-                result.outputs.push({ id: outId, name, type: 'light', area, _devId: devId });
-              }
-            }
-          } else if (devId.includes('_in') || devId.includes('in_')) {
-            // Input
-            const inNum = devId.match(/_in_?(\d+)|in_(\d+)/)?.[1] || devId.match(/in_?(\d+)/)?.[1];
-            if (inNum) {
-              const inId = `in_${inNum.padStart(2, '0')}`;
-              if (!result.inputs.some((i) => i.id === inId)) {
-                result.inputs.push({ id: inId, name, area });
-              }
-            }
-          }
-        }
-      }
-    }
-    
-    // Parse light/switch/cover/binary_sensor sections (fallback for official boneIO format)
-    if (result.outputs.length === 0) {
-      // Extract lights
-      const lightSection = yaml.match(/^light:\s*\n((?:[ \t]+[^\n]+\n)*)/m);
-      if (lightSection) {
-        const items = [...lightSection[1].matchAll(/-\s*(?:[^\n]*\n(?:[ \t]+[^\n]+\n)*)/g)];
-        for (const [item] of items) {
-          const idMatch = item.match(/id:\s*["']?c_([^"'\s\n]+)["']?/) || item.match(/id:\s*["']?([^"'\s\n]+)["']?/);
-          const nameMatch = item.match(/name:\s*["']([^"']+)["']|name:\s*"([^"]+)"/);
-          if (nameMatch) {
-            const name = (nameMatch[1] || nameMatch[2])?.trim();
-            const rawId = idMatch?.[1] || '';
-            const outMatch = rawId.match(/o(\d+)|out_?(\d+)/i);
-            if (outMatch) {
-              const outId = `out_${(outMatch[1] || outMatch[2]).padStart(2, '0')}`;
-              if (!result.outputs.some((o) => o.id === outId)) {
-                result.outputs.push({ id: outId, name, type: 'light', _guessed: !idMatch });
-              }
-            } else {
-              result.warnings.push(`Światło "${name}" - nie można określić numeru wyjścia`);
-            }
-          }
-        }
-      }
-      
-      // Extract switches
-      const switchSection = yaml.match(/^switch:\s*\n((?:[ \t]+[^\n]+\n)*)/m);
-      if (switchSection) {
-        const items = [...switchSection[1].matchAll(/-\s*(?:[^\n]*\n(?:[ \t]+[^\n]+\n)*)/g)];
-        for (const [item] of items) {
-          // Skip internal/system switches
-          if (item.includes('internal: true') || item.includes('platform: restart') || item.includes('local_control')) continue;
-          
-          const idMatch = item.match(/id:\s*["']?c_([^"'\s\n]+)["']?/) || item.match(/id:\s*["']?([^"'\s\n]+)["']?/);
-          const nameMatch = item.match(/name:\s*["']([^"']+)["']|name:\s*"([^"]+)"/);
-          if (nameMatch) {
-            const name = (nameMatch[1] || nameMatch[2])?.trim();
-            const rawId = idMatch?.[1] || '';
-            const outMatch = rawId.match(/o(\d+)|out_?(\d+)/i);
-            if (outMatch) {
-              const outId = `out_${(outMatch[1] || outMatch[2]).padStart(2, '0')}`;
-              if (!result.outputs.some((o) => o.id === outId)) {
-                result.outputs.push({ id: outId, name, type: 'switch', _guessed: !idMatch });
-              }
-            }
-          }
-        }
-      }
-    }
-    
-    // Extract inputs from binary_sensor (fallback)
-    if (result.inputs.length === 0) {
-      const binarySection = yaml.match(/^binary_sensor:\s*\n((?:[ \t]+[^\n]+\n)*)/m);
-      if (binarySection) {
-        const items = [...binarySection[1].matchAll(/-\s*(?:[^\n]*\n(?:[ \t]+[^\n]+\n)*)/g)];
-        for (const [item] of items) {
-          const idMatch = item.match(/id:\s*["']?([^"'\s\n]+)["']?/);
-          const nameMatch = item.match(/name:\s*["']([^"']+)["']|name:\s*"([^"]+)"/);
-          if (nameMatch) {
-            const name = (nameMatch[1] || nameMatch[2])?.trim();
-            const rawId = idMatch?.[1] || '';
-            const inMatch = rawId.match(/in_?(\d+)/i);
-            if (inMatch) {
-              const inId = `in_${inMatch[1].padStart(2, '0')}`;
-              if (!result.inputs.some((i) => i.id === inId)) {
-                result.inputs.push({ id: inId, name, _guessed: !idMatch });
-              }
-            } else if (name) {
-              result.warnings.push(`Wejście "${name}" - nie można określić numeru`);
-            }
-          }
-        }
-      }
-    }
-    
-    // Add warnings for guessed values
-    const guessedOutputs = result.outputs.filter((o) => o._guessed);
-    const guessedInputs = result.inputs.filter((i) => i._guessed);
-    if (guessedOutputs.length) {
-      result.warnings.push(`${guessedOutputs.length} wyjść z niedokładnym przypisaniem - sprawdź ręcznie`);
-    }
-    if (guessedInputs.length) {
-      result.warnings.push(`${guessedInputs.length} wejść z niedokładnym przypisaniem - sprawdź ręcznie`);
-    }
-    
-    // Clean up internal flags
-    result.outputs.forEach((o) => delete o._guessed);
-    result.inputs.forEach((i) => delete i._guessed);
-    
-    if (!result.node && !result.outputs.length && !result.inputs.length) {
-      result.error = 'Nie znaleziono rozpoznawalnych elementów ESPHome w pliku YAML. Upewnij się, że to plik boneIO lub wygenerowany przez konfigurator.';
-    }
-    
-    return result;
   } catch (e) {
-    return { error: `Błąd parsowania: ${e.message}`, outputs: [], inputs: [], warnings: [] };
+    D.esphomeFiles = [];
+    D.esphomeScanError = e.body || e.message || 'nie udało się zeskanować katalogu ESPHome';
   }
+  if (ctx.view() === 'start') ctx.render();
+}
+
+async function fetchHaKeys(ctx) {
+  const keys = {};
+  if (!server.on) return keys;
+  const entries = new Set([
+    ...(W.found || []).map((d) => d.entry_id),
+    ...W.controllers.map((c) => c.haEntry),
+    ...(ctx?.P().controllers || []).map((c) => c.haEntry),
+  ].filter(Boolean));
+  for (const entry of entries) {
+    try {
+      const r = await api.get(`api/ha/key/${entry}`);
+      if (r?.key) keys[entry] = r.key;
+    } catch { /* no stored key for this device */ }
+  }
+  return keys;
+}
+
+async function parseYamlForImport(text) {
+  if (server.on) {
+    try { return await api.post('api/esphome/parse', { content: text }); } catch { /* fall back to local parser */ }
+  }
+  return parseEsphomeYaml(text);
+}
+
+function selectedImports() {
+  const out = [];
+  for (const f of D.esphomeFiles || []) {
+    if (!D.selectedEsphomeFiles || D.selectedEsphomeFiles.has(f.path)) out.push(f.parsed);
+  }
+  for (const p of D.pastedImports || []) out.push(p);
+  return out.filter(Boolean);
+}
+
+async function buildProposal(ctx) {
+  const haKeys = await fetchHaKeys(ctx);
+  const hasWizardCtrl = W.controllers.length > 0;
+  const hasFoundCtrl = (W.found || []).some((d) => profileFromDevice(d)?.profile);
+  const imports = selectedImports();
+  const hasAnyCtrl = ctx.P().controllers.length > 0 || hasWizardCtrl || hasFoundCtrl || imports.some((p) => p?.node);
+  const defaultProfile = hasAnyCtrl ? null : (document.getElementById('auto-profile')?.value || 'boneio-gen1-v07');
+  const proposal = generateAutoProposal({
+    project: ctx.P(),
+    found: W.found || [],
+    haAreas: D.haAreas || [],
+    haFloors: D.haFloors || [],
+    wizard: { name: W.name, floors: W.floors, controllers: W.controllers },
+    imports,
+    haKeys,
+    defaultProfile,
+    profileFromDeviceFn: profileFromDevice,
+  });
+  D.autoProposal = proposal;
+  D.autoProposalBase = structuredClone(ctx.P());
+  D.proposalRules = new Set(proposal.suggestedRules.map((r) => r.id));
+  ctx.render();
+  ctx.toast('Propozycja gotowa — sprawdź i zatwierdź');
+}
+
+function renderProposalPreview(ctx) {
+  const { h } = ctx;
+  const wrap = D.autoProposal;
+  if (!wrap) return '';
+  const base = D.autoProposalBase || ctx.P();
+  const p = wrap.project;
+  const diff = diffProjects(base, p);
+  const baseCircuitIds = new Set((base.circuits || []).map((c) => c.id));
+  const baseInputKeys = new Set((base.inputs || []).map((i) => `${i.ctrl}:${i.ch}`));
+  const baseCtrlIds = new Set((base.controllers || []).map((c) => c.id));
+  const ctrlName = (id) => p.controllers.find((c) => c.id === id)?.name || id;
+  const warnHtml = wrap.warnings?.length
+    ? `<div class="problems">${wrap.warnings.map((w) => `<div class="problem" style="--c:var(--warn)">${h(w)}</div>`).join('')}</div>` : '';
+  const diffLine = (label, d) => {
+    const bits = [];
+    if (d.added.length) bits.push(`dodano ${d.added.length}`);
+    if (d.changed.length) bits.push(`zmieniono ${d.changed.length}`);
+    if (d.removed.length) bits.push(`usunięto ${d.removed.length}`);
+    return bits.length ? `<span class="tag">${h(label)}: ${bits.join(', ')}</span>` : '';
+  };
+  const diffSummary = [diffLine('sterowniki', diff.controllers), diffLine('pokoje', diff.areas),
+    diffLine('obwody', diff.circuits), diffLine('wejścia', diff.inputs), diffLine('reguły', diff.rules)]
+    .filter(Boolean).join(' ');
+  const listHtml = (title, d) => {
+    const rows = [
+      ...d.added.map((x) => `<li><span class="tag local">nowy</span> ${h(x.label)}</li>`),
+      ...d.changed.map((x) => `<li><span class="tag ha">zmieniono</span> ${h(x.label)}</li>`),
+      ...d.removed.map((x) => `<li><span class="tag err">usunięto</span> ${h(x.label)}</li>`),
+    ];
+    return rows.length ? `<details open><summary><b>${title}</b></summary><ul style="margin:6px 0;padding-left:20px">${rows.join('')}</ul></details>` : '';
+  };
+  const circuitRows = p.circuits.map((c) => {
+    const isNew = !baseCircuitIds.has(c.id);
+    return `<tr><td>${h(ctrlName(c.ctrl))}<br><small class="meta">${h(String(c.out).toUpperCase().replace('_', ' '))}${c.out2 ? ' + ' + h(String(c.out2).toUpperCase().replace('_', ' ')) : ''}</small></td>
+      <td>${h(c.type)}</td>
+      <td><input type="text" data-prop-circuit-name="${h(c.id)}" value="${h(c.name)}" aria-label="Nazwa obwodu ${h(c.id)}"></td>
+      <td><select data-prop-circuit-area="${h(c.id)}" aria-label="Pokój obwodu ${h(c.id)}">
+        <option value="">— bez pokoju —</option>${p.areas.map((a) => `<option value="${h(a.id)}"${a.id === c.area ? ' selected' : ''}>${h(a.name)}</option>`).join('')}</select></td>
+      <td>${isNew ? `<button class="btn small ghost" data-act="proposal-del-circuit" data-id="${h(c.id)}">Usuń</button>` : '<span class="meta">istniejący</span>'}</td></tr>`;
+  }).join('');
+  const inputRows = p.inputs.filter((i) => i.kind !== 'unused').map((i) => {
+    const key = `${i.ctrl}:${i.ch}`;
+    const isNew = !baseInputKeys.has(key);
+    return `<tr><td>${h(ctrlName(i.ctrl))} · ${h(String(i.ch).toUpperCase().replace('_', ' '))}</td><td>${h(i.name || i.ch)}</td>
+      <td>${h(i.single || i.double || i.hold || '—')}</td>
+      <td>${isNew ? `<button class="btn small ghost" data-act="proposal-del-input" data-k="${h(key)}">Usuń</button>` : '<span class="meta">istniejący</span>'}</td></tr>`;
+  }).join('');
+  const ctrlRows = p.controllers.map((c) => {
+    const isNew = !baseCtrlIds.has(c.id);
+    const nCirc = p.circuits.filter((x) => x.ctrl === c.id).length;
+    const nIn = p.inputs.filter((x) => x.ctrl === c.id && x.kind !== 'unused').length;
+    return `<li>${h(c.name)} <span class="meta">(${h(c.node)} · ${nCirc} obw. · ${nIn} wej.)</span>
+      ${isNew ? ` <button class="btn small ghost" data-act="proposal-del-ctrl" data-id="${h(c.id)}">Usuń proponowany sterownik</button>` : ''}</li>`;
+  }).join('');
+  const emptyAreas = p.areas.filter((a) => !p.circuits.some((c) => c.area === a.id) && !p.inputs.some((i) => i.area === a.id && i.kind !== 'unused'));
+  const templateHtml = emptyAreas.length ? `<div class="card" style="background:var(--panel2);margin-top:12px">
+      <b>Pokoje bez obwodów (${emptyAreas.length})</b>
+      <p class="hint" style="margin:4px 0 8px">Z Home Assistant importowane są same pokoje — bez wymyślanych świateł. Zaznacz pokoje i zastosuj szablon (1 światło + 1 przycisk), jeśli chcesz.</p>
+      <div class="row wrap">${emptyAreas.map((a) => `<label class="check"><input type="checkbox" data-prop-template-room="${h(a.id)}"> ${h(a.name)}</label>`).join('')}</div>
+      <button class="btn small" data-act="proposal-apply-template" style="margin-top:8px">Zastosuj szablon do zaznaczonych pokoi</button></div>` : '';
+  const rulesHtml = wrap.suggestedRules?.length ? `<div class="card" style="background:var(--panel2);margin-top:12px">
+      <b>Proponowane automatyzacje</b>
+      <p class="hint" style="margin:4px 0 8px">Zaznaczone zostaną dodane po zatwierdzeniu. Działają też bez klocków (nie znikną w edytorze Logika).</p>
+      ${wrap.suggestedRules.map((r) => `<label class="check" style="display:flex;gap:8px"><input type="checkbox" data-prop-rule="${h(r.id)}"${D.proposalRules?.has(r.id) ? ' checked' : ''}>
+        <span><b>${h(r.title)}</b> <span class="meta">${r.trigger.type === 'time' ? `codziennie ${pad2(r.trigger.h)}:${pad2(r.trigger.m)}` : ''}</span></span></label>`).join('')}</div>` : '';
+  return `<div class="card" style="margin-bottom:24px;border:2px solid var(--accent)" id="proposal-preview">
+    <h2 style="margin-top:0">📋 Propozycja konfiguracji — podgląd przed zatwierdzeniem</h2>
+    ${diffSummary ? `<p style="display:flex;gap:6px;flex-wrap:wrap">${diffSummary}</p>` : '<p class="hint">Brak zmian względem obecnego projektu.</p>'}
+    ${warnHtml}
+    <details open><summary><b>Sterowniki (${p.controllers.length})</b></summary><ul style="margin:6px 0;padding-left:20px">${ctrlRows}</ul></details>
+    ${listHtml('Zmiany obwodów', diff.circuits)}
+    ${listHtml('Zmiany wejść', diff.inputs)}
+    <details open><summary><b>Obwody i przypisanie zacisków (${p.circuits.length})</b> — możesz zmienić nazwę i pokój</summary>
+      <div class="card scroll" style="margin-top:8px"><table class="stack"><thead><tr><th>Zacisk</th><th>Rodzaj</th><th>Nazwa</th><th>Pokój</th><th></th></tr></thead>
+      <tbody>${circuitRows || '<tr><td colspan="5">Brak obwodów</td></tr>'}</tbody></table></div></details>
+    <details><summary><b>Wejścia (${p.inputs.filter((i) => i.kind !== 'unused').length})</b></summary>
+      <div class="card scroll" style="margin-top:8px"><table class="stack"><thead><tr><th>Wejście</th><th>Nazwa</th><th>Akcja</th><th></th></tr></thead>
+      <tbody>${inputRows || '<tr><td colspan="4">Brak wejść</td></tr>'}</tbody></table></div></details>
+    ${templateHtml}
+    ${rulesHtml}
+    <div class="row wrap" style="gap:8px;margin-top:14px">
+      <button class="btn primary" data-act="proposal-apply">✓ Zastosuj propozycję</button>
+      <button class="btn ghost" data-act="proposal-cancel">✕ Odrzuć propozycję</button>
+    </div>
+    <p class="hint">Zastosowanie poprzedzi kopia zapasowa projektu; zmianę cofniesz przyciskiem „Cofnij”.</p>
+  </div>`;
+}
+const pad2 = (n) => String(n).padStart(2, '0');
+
+function deleteProposalCircuit(ctx, id) {
+  const p = D.autoProposal?.project;
+  if (!p) return;
+  p.circuits = p.circuits.filter((c) => c.id !== id);
+  for (const inp of p.inputs) {
+    for (const g of ['single', 'double', 'hold']) {
+      if (String(inp[g] || '').split(':')[1] === id) inp[g] = '';
+    }
+  }
+  ctx.render();
 }
 
 // Reset wizard to empty state (called when switching to Start tab)
@@ -483,90 +241,96 @@ export function vStart(ctx) {
   const ctrls = W.controllers.map((c, ci) => { const k = cap(c.profile); return `<div class="wz-ctrl"><select data-wc="${ci}:profile">${BONEIO.map((p) => `<option value="${p.id}"${p.id === c.profile ? ' selected' : ''}>${h(p.label)}</option>`).join('')}</select>
     <input type="text" data-wc="${ci}:name" value="${h(c.name)}" aria-label="Nazwa sterownika"><button class="btn small ghost" data-act="w-del-ctrl" data-c="${ci}" aria-label="Usuń sterownik">✕</button>
     <span class="meta">${k.out} wyjść · ${k.in} wejść${c.haEntry ? ' · <span class="tag local">z HA</span>' : ''}</span></div>`; }).join('');
-  const found = (W.found || []).filter((d) => !W.controllers.some((c) => c.haEntry === d.entry_id));
+  const found = (W.found || []).filter((d) => !W.controllers.some((c) => c.haEntry && c.haEntry === d.entry_id));
   const foundHtml = server.on ? (W.found === null ? '<p class="hint">Szukam sterowników w Home Assistant…</p>'
     : found.length ? `<p class="hint">Znalezione w Home Assistant:</p>${found.map((d) => { const g = profileFromDevice(d); return `<div class="wz-ctrl"><b>${h(d.name || d.title)}</b><span class="meta">${h(d.model || '?')} · ${h(d.host)}</span>
       ${g?.profile ? `<button class="btn small" data-act="w-use" data-e="${h(d.entry_id)}">Użyj</button>` : '<span class="meta">nieobsługiwana płyta</span>'}</div>`; }).join('')}` : '<p class="hint">W Home Assistant nie ma jeszcze sterowników ESPHome — dodaj je ręcznie poniżej.</p>') : '';
   const noCtrlHint = !W.controllers.length ? '<p class="hint warn">Dodaj sterownik z Home Assistant (powyżej) lub ręcznie, żeby móc utworzyć projekt.</p>' : '';
   const haAreasBtn = server.on && D.haAreas?.length ? `<button class="btn small ghost" data-act="w-import-ha-areas">Importuj pokoje z HA (${D.haAreas.length})</button>` : '';
-  
-  // Automatic setup panel - works WITHOUT AI
-  const hasHaData = server.on && (W.found?.length || D.haAreas?.length);
-  const aiStatus = D.aiStatus;
-  
-  // Build auto-setup panel content
-  let autoSetupHtml = '';
-  if (server.on) {
-    const foundCount = (W.found || []).length;
-    const areasCount = (D.haAreas || []).length;
-    const canAutoSetup = foundCount > 0 || areasCount > 0;
-    
-    autoSetupHtml = `<div class="card highlight" style="margin-bottom:24px;border-left:4px solid var(--accent);background:linear-gradient(135deg,var(--panel) 0%,var(--panel2) 100%)">
+
+  // Automatic setup panel — available without HA as long as the server runs
+  // (and locally in the browser from wizard + pasted YAML).
+  const foundUsable = (W.found || []).filter((d) => profileFromDevice(d)?.profile).length;
+  const hasAnyCtrl = ctx.P().controllers.length > 0 || W.controllers.length > 0 || foundUsable > 0
+    || (D.esphomeFiles || []).some((f) => f.parsed?.node);
+  const filesCount = D.esphomeFiles?.length;
+  const filesHtml = !server.on
+    ? '<p class="hint">Skanowanie katalogu ESPHome działa w dodatku do Home Assistant. Tutaj wklej plik YAML poniżej.</p>'
+    : D.esphomeFiles === null
+      ? `<p class="hint">Nie zeskanowano jeszcze katalogu ESPHome.</p><button class="btn small" data-act="auto-scan">Skanuj katalog ESPHome</button>`
+      : D.esphomeScanError
+        ? `<p class="hint warn">Błąd skanowania: ${h(D.esphomeScanError)}</p><button class="btn small" data-act="auto-scan">Spróbuj ponownie</button>`
+        : filesCount
+          ? `<p class="hint">Znalezione pliki (odznacz te, których nie chcesz importować):</p>${D.esphomeFiles.map((f) => {
+            const pf = f.parsed || {};
+            const cnt = `${pf.outputs?.length || 0} wyjść · ${pf.inputs?.length || 0} wejść`;
+            return `<label class="check"><input type="checkbox" data-esphome-file="${h(f.path)}"${!D.selectedEsphomeFiles || D.selectedEsphomeFiles.has(f.path) ? ' checked' : ''}>
+              <span><code>${h(f.path)}</code> <span class="meta">${h(pf.node || '?')} · ${h(pf.profile || 'nieznana płyta')} · ${cnt}${pf.warnings?.length ? ` · ${pf.warnings.length} ostrzeżeń` : ''}${pf.error ? ' · błąd analizy' : ''}</span></span></label>`;
+          }).join('')}<button class="btn small ghost" data-act="auto-scan" style="margin-top:6px">Odśwież skan</button>`
+          : '<p class="hint">W katalogu ESPHome nie ma plików YAML.</p><button class="btn small" data-act="auto-scan">Skanuj ponownie</button>';
+  const profileSelect = !hasAnyCtrl ? `<label class="f" style="max-width:420px"><span>Model sterownika do dodania (nie wykryto żadnego)</span>
+      <select id="auto-profile">${PROFILES.map((p) => `<option value="${h(p.id)}"${p.id === 'boneio-gen1-v07' ? ' selected' : ''}>${h(p.label)}</option>`).join('')}</select></label>` : '';
+  const autoSetupHtml = `<div class="card highlight" style="margin-bottom:24px;border-left:4px solid var(--accent)">
       <h2 style="margin-top:0">⚡ Szybka konfiguracja</h2>
-      <p class="hint" style="margin-bottom:16px">Wykryj istniejące sterowniki i pokoje z Home Assistant, a konfigurator automatycznie przygotuje projekt.</p>
-      
-      <div class="auto-setup-status" style="display:grid;gap:12px;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));margin-bottom:16px">
+      <p class="hint" style="margin-bottom:12px">Automatyczna konfiguracja bez AI: uzupełnia obecny projekt danymi z kreatora poniżej, Home Assistant (sterowniki i same pokoje — bez wymyślonych obwodów) oraz zeskanowanymi plikami ESPHome. Najpierw zobaczysz podgląd różnic — nic nie zmieni się bez Twojego zatwierdzenia.</p>
+      <div class="auto-setup-status" style="display:grid;gap:12px;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));margin-bottom:12px">
         <div class="status-item" style="padding:12px;background:var(--bg2);border-radius:8px">
           <div style="font-weight:600;margin-bottom:4px">🔌 Sterowniki</div>
-          ${foundCount > 0 
-            ? `<span class="tag local">${foundCount} znaleziono</span>` 
-            : '<span class="meta">Brak w HA</span>'}
+          ${foundUsable ? `<span class="tag local">${foundUsable} w HA</span>` : '<span class="meta">brak w HA (można dodać ręcznie)</span>'}
         </div>
         <div class="status-item" style="padding:12px;background:var(--bg2);border-radius:8px">
           <div style="font-weight:600;margin-bottom:4px">🏠 Pokoje</div>
-          ${areasCount > 0 
-            ? `<span class="tag local">${areasCount} w HA</span>` 
-            : '<span class="meta">Brak w HA</span>'}
+          ${D.haAreas?.length ? `<span class="tag local">${D.haAreas.length} w HA</span>` : '<span class="meta">brak w HA (opisz dom poniżej)</span>'}
+        </div>
+        <div class="status-item" style="padding:12px;background:var(--bg2);border-radius:8px">
+          <div style="font-weight:600;margin-bottom:4px">📁 Pliki ESPHome</div>
+          ${server.on ? (filesCount ? `<span class="tag local">${filesCount} plików</span>` : '<span class="meta">brak / nieskanowane</span>') : '<span class="meta">tylko wklejony YAML</span>'}
         </div>
         <div class="status-item" style="padding:12px;background:var(--bg2);border-radius:8px">
           <div style="font-weight:600;margin-bottom:4px">🤖 Asystent AI</div>
-          ${aiStatus?.available 
-            ? '<span class="tag local">Dostępny</span>' 
-            : '<span class="meta">Nieskonfigurowany</span>'}
+          ${D.aiStatus?.available ? '<span class="tag local">Dostępny</span>' : '<span class="meta">opcjonalny, nieskonfigurowany</span>'}
         </div>
       </div>
-      
-      ${canAutoSetup ? `
-        <button class="btn primary big" data-act="auto-setup" style="width:100%;margin-bottom:12px">
-          🚀 Automatyczna konfiguracja
-        </button>
-        <p class="hint">Importuje sterowniki i pokoje z HA, przypisuje standardowe obwody i przyciski. Możesz wszystko zmienić przed zatwierdzeniem.</p>
-      ` : `
-        <p class="hint" style="text-align:center;padding:12px;background:var(--bg2);border-radius:8px">
-          <b>Brak danych do importu.</b><br>
-          Dodaj sterowniki ESPHome do Home Assistant lub opisz dom ręcznie poniżej.
-        </p>
-      `}
-      
-      ${aiStatus?.available ? `
+      ${!server.on ? '<p class="hint warn">Tryb przeglądarki: działa automatyczna konfiguracja z kreatora i wklejonych plików YAML; skanowanie katalogu i klucze z HA wymagają serwera dodatku.</p>' : ''}
+      ${!server.ha && server.on ? '<p class="hint">Home Assistant jest niedostępny — szybka konfiguracja działa dalej (kreator + pliki ESPHome).</p>' : ''}
+      ${profileSelect}
+      <button class="btn primary big" data-act="auto-setup" style="width:100%;margin-bottom:8px">🚀 Automatyczna konfiguracja</button>
+      <details style="margin-top:10px"><summary><b>Pliki ESPHome do importu</b></summary>
+        <div style="margin-top:8px">${filesHtml}</div>
+        <label class="f" style="margin-top:12px"><span>Albo wklej plik YAML (boneIO / wygenerowany)</span>
+          <textarea id="auto-yaml" rows="4" placeholder="esphome:&#10;  name: boneio-r1&#10;..."></textarea></label>
+        <button class="btn small" data-act="auto-import-paste">Importuj wklejony plik do propozycji</button>
+        ${D.pastedImports?.length ? `<p class="hint">Wklejonych plików w propozycji: ${D.pastedImports.length}</p>` : ''}
+      </details>
+      ${server.on && D.aiStatus?.available ? `
         <div style="margin-top:16px;padding-top:16px;border-top:1px solid var(--border)">
           <label class="f"><span>Lub opisz dom po polsku (AI)</span>
             <textarea id="ai-quick" rows="2" placeholder="Np.: Dom parterowy, 4 pokoje, w każdym 2 światła i 2 przyciski." style="margin-top:4px"></textarea>
           </label>
           <button class="btn" data-act="ai-quick-generate" style="margin-top:8px">Wygeneruj z AI</button>
-        </div>
-      ` : ''}
+        </div>` : ''}
     </div>`;
-  }
-  
-  // Show proposal if available
-  const proposalHtml = D.autoProposal ? `<div class="card" style="margin-bottom:24px;border:2px solid var(--accent)">
-    <h2 style="margin-top:0">📋 Propozycja konfiguracji</h2>
-    <div style="background:var(--bg2);padding:12px;border-radius:8px;margin-bottom:12px">
-      ${renderProposal(ctx, D.autoProposal)}
-    </div>
-    <div class="row wrap" style="gap:8px">
-      <button class="btn primary" data-act="proposal-apply">✓ Zastosuj</button>
-      <button class="btn" data-act="proposal-edit">✏️ Edytuj</button>
-      <button class="btn ghost" data-act="proposal-cancel">✕ Anuluj</button>
-    </div>
-  </div>` : '';
-  
+
+  const welcomeHtml = ctx.firstRun?.() ? `<div class="card" style="margin-bottom:24px;border-left:4px solid var(--ok)">
+      <h2 style="margin-top:0">Jak zacząć?</h2>
+      <p class="lede" style="margin-bottom:12px">To jest pusty projekt — przykładowy dom nie jest tu wczytany jako Twój. Wybierz:</p>
+      <div class="row wrap" style="gap:8px">
+        <button class="btn primary" data-act="auto-setup">⚡ Automatycznie</button>
+        <button class="btn" data-act="start-manual">✍️ Ręcznie (kreator poniżej)</button>
+        <button class="btn" data-act="auto-scan">📁 Import z katalogu ESPHome</button>
+        <button class="btn ghost" data-act="start-sample">Zobacz przykładowy dom</button>
+      </div>
+      <p class="hint" style="margin-top:8px">Automatycznie: użyje pokoi i sterowników z kreatora, urządzeń z Home Assistant i plików ESPHome. Ręcznie: opisujesz dom w kreatorze poniżej. Import: zeskanuj katalog ESPHome lub wklej plik YAML. Przykładowy dom otworzysz tylko do podglądu — cofnięcie przywraca pusty projekt.</p>
+    </div>` : '';
+
+  const proposalHtml = renderProposalPreview(ctx);
+
   return `<h1>Start — opisz swój dom</h1>
   <p class="lede">Konfigurator automatycznie rozłoży obwody na sterowniki, podłączy przyciski i przygotuje wszystko dla ESPHome i Home Assistant.</p>
+  ${welcomeHtml}
   ${autoSetupHtml}
   ${proposalHtml}
-  <div class="wz-grid"><div>
+  <div class="wz-grid" id="wz"><div>
     <label class="f"><span>Nazwa domu</span><input type="text" data-wn value="${h(W.name)}"></label>
     ${floors}<div class="row wrap"><button class="btn" data-act="w-add-floor">+ Piętro</button>${haAreasBtn}</div></div>
   <aside class="card wz-side"><h2>Sterowniki</h2>${foundHtml}${ctrls}<button class="btn small" data-act="w-add-ctrl">+ Sterownik</button>
@@ -578,6 +342,7 @@ export function vStart(ctx) {
     <p class="hint">Obecny projekt zostanie zastąpiony — możesz to cofnąć przyciskiem „Cofnij".</p></aside></div>`;
 }
 
+
 export async function discover(ctx) {
   if (!server.on) return;
   if (W.found === null) {
@@ -586,6 +351,10 @@ export async function discover(ctx) {
   if (D.haAreas === null && server.ha) {
     try { D.haAreas = await api.get('api/ha/areas'); } catch { D.haAreas = []; }
   }
+  if (D.haFloors === null && server.ha) {
+    try { D.haFloors = await api.get('api/ha/floors'); } catch { D.haFloors = []; }
+  }
+  if (D.esphomeFiles === null) await scanEsphomeFiles(ctx);
   if (D.aiStatus === undefined) {
     try { D.aiStatus = await api.get('api/ai/status'); } catch { D.aiStatus = null; }
   }
@@ -883,6 +652,27 @@ export function vSettings(ctx) {
 // ---------------------------------------------------------------- events
 export function onChange(ctx, t) {
   const v = t.value;
+  if (t.dataset.propCircuitName !== undefined) {
+    const c = D.autoProposal?.project.circuits.find((x) => x.id === t.dataset.propCircuitName);
+    if (c) c.name = v;
+    return true;
+  }
+  if (t.dataset.propCircuitArea !== undefined) {
+    const c = D.autoProposal?.project.circuits.find((x) => x.id === t.dataset.propCircuitArea);
+    if (c) c.area = v;
+    return true;
+  }
+  if (t.dataset.propRule) {
+    D.proposalRules ||= new Set();
+    if (t.checked) D.proposalRules.add(t.dataset.propRule); else D.proposalRules.delete(t.dataset.propRule);
+    return true;
+  }
+  if (t.dataset.propTemplateRoom !== undefined) return true;
+  if (t.dataset.esphomeFile !== undefined) {
+    D.selectedEsphomeFiles ||= new Set();
+    if (t.checked) D.selectedEsphomeFiles.add(t.dataset.esphomeFile); else D.selectedEsphomeFiles.delete(t.dataset.esphomeFile);
+    return true;
+  }
   if (t.dataset.w) {
     const [fi, ri, k] = t.dataset.w.split(':');
     if (k === 'name' && ri === '') W.floors[fi].name = v;
@@ -912,67 +702,93 @@ export function onClick(ctx, b) {
   switch (a) {
     // Auto-setup actions
     case 'auto-setup': {
-      // Pass existing project to preserve existing config and distribute properly
-      const existingProject = ctx.P().circuits.length > 0 ? ctx.P() : null;
-      D.autoProposal = generateAutoProposal(W.found, D.haAreas, existingProject, D.yamlImport);
-      D.yamlImport = null; // Clear after use
-      ctx.render();
-      ctx.toast('Propozycja gotowa — sprawdź i zatwierdź');
+      buildProposal(ctx).catch((e) => ctx.toast(`Nie udało się wygenerować propozycji: ${e.body || e.message}`));
       return true;
     }
-    case 'proposal-apply': {
-      if (!D.autoProposal) return ctx.toast('Brak propozycji'), true;
-      ctx.ask(`<h2>Zastosować propozycję?</h2>
-        <p>Obecny projekt zostanie zastąpiony automatycznie wygenerowaną konfiguracją. Możesz to cofnąć przyciskiem „Cofnij".</p>
-        <p class="hint">Szczegóły możesz zmienić później na zakładkach Rozdzielnica i Przyciski.</p>`).then(async (ok) => {
-        if (ok && D.autoProposal && await backupBeforeReplace(ctx)) {
-          ctx.setProject(D.autoProposal);
-          D.autoProposal = null;
-          ctx.toast('Projekt utworzony');
-          location.hash = '#rozdzielnica';
+    case 'auto-scan': {
+      if (!server.on) return ctx.toast('Skanowanie katalogu ESPHome działa tylko w dodatku do Home Assistant — tutaj wklej plik YAML'), true;
+      scanEsphomeFiles(ctx, true).then(() => ctx.toast(D.esphomeFiles?.length ? `Znaleziono ${D.esphomeFiles.length} plików ESPHome` : 'Brak plików YAML w katalogu ESPHome'));
+      return true;
+    }
+    case 'auto-import-paste': {
+      const text = document.getElementById('auto-yaml')?.value?.trim();
+      if (!text) return ctx.toast('Wklej najpierw zawartość pliku YAML'), true;
+      parseYamlForImport(text).then((parsed) => {
+        if (parsed.error) return ctx.toast(`Nie udało się przeanalizować pliku: ${parsed.error}`);
+        D.pastedImports = [...(D.pastedImports || []), parsed];
+        buildProposal(ctx);
+      }).catch((e) => ctx.toast(`Błąd importu: ${e.body || e.message}`));
+      return true;
+    }
+    case 'start-manual': {
+      document.getElementById('wz')?.scrollIntoView({ behavior: 'smooth' });
+      return true;
+    }
+    case 'start-sample': {
+      ctx.ask(`<h2>Otworzyć przykładowy dom?</h2><p>Przykładowy projekt zastąpi obecny (pusty albo zapisany) tylko do podglądu — cofnięcie przyciskiem „Cofnij” przywraca poprzedni stan.</p>`).then(async (ok) => {
+        if (ok && await backupBeforeReplace(ctx)) {
+          ctx.setProject(sampleProject());
+          ctx.toast('Otwarto przykładowy dom — to nie jest Twój projekt');
         }
       });
       return true;
     }
-    case 'proposal-edit': {
+    case 'proposal-apply': {
       if (!D.autoProposal) return ctx.toast('Brak propozycji'), true;
-      // Show detailed preview with edit options before applying
-      const p = D.autoProposal;
-      const circuitsTable = p.circuits.map(c => {
-        const area = p.areas.find(a => a.id === c.area);
-        const ctrl = p.controllers.find(x => x.id === c.ctrl);
-        return `<tr><td>${ctx.h(ctrl?.name || '-')}</td><td>${ctx.h(c.out)}</td><td>${ctx.h(c.type)}</td><td>${ctx.h(c.name)}</td><td>${ctx.h(area?.name || '-')}</td></tr>`;
-      }).join('');
-      const inputsTable = p.inputs.filter(i => i.kind !== 'unused').map(i => {
-        const area = p.areas.find(a => a.id === i.area);
-        const ctrl = p.controllers.find(x => x.id === i.ctrl);
-        return `<tr><td>${ctx.h(ctrl?.name || '-')}</td><td>${ctx.h(i.ch)}</td><td>${ctx.h(i.name)}</td><td>${ctx.h(area?.name || '-')}</td><td>${ctx.h(i.single ? 'tak' : '-')}</td></tr>`;
-      }).join('');
-      
-      ctx.ask(`<h2>Podgląd propozycji</h2>
-        <p class="hint">Sprawdź szczegóły przed zastosowaniem. Po zatwierdzeniu możesz dalej edytować projekt w zakładkach.</p>
-        <details open><summary><b>Obwody (${p.circuits.length})</b></summary>
-        <table class="tbl" style="font-size:12px;margin:8px 0"><thead><tr><th>Sterownik</th><th>Wyjście</th><th>Typ</th><th>Nazwa</th><th>Pokój</th></tr></thead>
-        <tbody>${circuitsTable || '<tr><td colspan="5">Brak obwodów</td></tr>'}</tbody></table></details>
-        <details><summary><b>Przyciski (${p.inputs.filter(i => i.kind !== 'unused').length})</b></summary>
-        <table class="tbl" style="font-size:12px;margin:8px 0"><thead><tr><th>Sterownik</th><th>Wejście</th><th>Nazwa</th><th>Pokój</th><th>Przypisany</th></tr></thead>
-        <tbody>${inputsTable || '<tr><td colspan="5">Brak przycisków</td></tr>'}</tbody></table></details>
-        <p class="hint" style="margin-top:12px">Obecny projekt zostanie zastąpiony. Możesz to cofnąć przyciskiem „Cofnij".</p>`).then(async (ok) => {
+      if (projectHash(ctx.P()) !== D.autoProposal.baseHash) {
+        return ctx.toast('Projekt zmienił się od wygenerowania propozycji — wygeneruj ją ponownie, aby nie nadpisać nowych zmian'), true;
+      }
+      const selectedRules = (D.autoProposal.suggestedRules || []).filter((r) => D.proposalRules?.has(r.id));
+      ctx.ask(`<h2>Zastosować propozycję?</h2>
+        <p>Obecny projekt zostanie zastąpiony propozycją${selectedRules.length ? ` wraz z ${selectedRules.length} automatyzacjami` : ''}. Przedtem powstanie kopia zapasowa, a zmianę cofniesz przyciskiem „Cofnij”.</p>`).then(async (ok) => {
         if (ok && D.autoProposal && await backupBeforeReplace(ctx)) {
-          ctx.setProject(D.autoProposal);
+          applySuggestedRules(D.autoProposal.project, selectedRules);
+          ctx.setProject(D.autoProposal.project);
           D.autoProposal = null;
-          ctx.toast('Projekt utworzony — możesz go teraz edytować');
-          location.hash = '#rozdzielnica';
+          D.pastedImports = [];
+          ctx.toast('Projekt zastosowany');
+          location.hash = '#sterowniki';
         }
       });
       return true;
     }
     case 'proposal-cancel': {
       D.autoProposal = null;
+      D.pastedImports = [];
       ctx.render();
       return true;
     }
-    
+    case 'proposal-del-circuit': {
+      deleteProposalCircuit(ctx, b.dataset.id);
+      return true;
+    }
+    case 'proposal-del-input': {
+      const p = D.autoProposal?.project;
+      if (p) p.inputs = p.inputs.filter((i) => `${i.ctrl}:${i.ch}` !== b.dataset.k);
+      ctx.render();
+      return true;
+    }
+    case 'proposal-del-ctrl': {
+      const p = D.autoProposal?.project;
+      if (p) {
+        p.circuits = p.circuits.filter((c) => c.ctrl !== b.dataset.id);
+        p.inputs = p.inputs.filter((i) => i.ctrl !== b.dataset.id);
+        p.controllers = p.controllers.filter((c) => c.id !== b.dataset.id);
+      }
+      ctx.render();
+      return true;
+    }
+    case 'proposal-apply-template': {
+      const p = D.autoProposal?.project;
+      if (!p) return ctx.toast('Brak propozycji'), true;
+      const ids = [...document.querySelectorAll('[data-prop-template-room]:checked')].map((x) => x.dataset.propTemplateRoom);
+      if (!ids.length) return ctx.toast('Zaznacz najpierw pokoje'), true;
+      const ws = applyRoomTemplate(p, ids);
+      D.autoProposal.warnings = [...new Set([...(D.autoProposal.warnings || []), ...ws])];
+      ctx.render();
+      ctx.toast(`Zastosowano szablon do ${ids.length} pokoi`);
+      return true;
+    }
     case 'w-add-room': { const n = b.dataset.n || 'Pokój'; W.floors[b.dataset.f].rooms.push(room(n, n === 'Garaż' ? { sockets: 1 } : {})); markInitialized(); break; }
     case 'w-del-room': W.floors[b.dataset.f].rooms.splice(b.dataset.r, 1); break;
     case 'w-add-floor': W.floors.push({ name: W.floors.length === 1 ? 'Piętro' : `Piętro ${W.floors.length}`, rooms: [] }); break;
@@ -987,7 +803,11 @@ export function onClick(ctx, b) {
       let added = 0;
       for (const area of D.haAreas) {
         if (existing.has(area.name.toLowerCase())) continue;
-        const floor = W.floors.find((f) => area.floor_id && f.name.toLowerCase() === area.floor_id.toLowerCase()) || W.floors[0];
+        const floorName = area.floor_name || area.floor_id || '';
+        let floor = W.floors.find((f) => floorName && (f.name.toLowerCase() === floorName.toLowerCase()
+          || f.id === slug(floorName).replace(/_/g, '-'))) || null;
+        if (!floor && floorName) { floor = { name: floorName, rooms: [] }; W.floors.push(floor); }
+        floor ||= W.floors[0];
         if (floor) { floor.rooms.push(room(area.name)); added++; markInitialized(); }
       }
       ctx.toast(added ? `Dodano ${added} pokoi z Home Assistant` : 'Wszystkie pokoje z HA już są w projekcie');
@@ -1098,60 +918,46 @@ export function onClick(ctx, b) {
       return true;
     }
     case 's-import-yaml': {
-      const yaml = document.getElementById('esphome-yaml')?.value?.trim();
-      if (!yaml) return ctx.toast('Wklej zawartość pliku YAML'), true;
-      const result = parseEsphomeYaml(yaml, ctx.P());
+      const yamlText = document.getElementById('esphome-yaml')?.value?.trim();
+      if (!yamlText) return ctx.toast('Wklej zawartość pliku YAML'), true;
       const resultDiv = document.getElementById('yaml-result');
-      if (result.error) {
-        if (resultDiv) resultDiv.innerHTML = `<p class="hint" style="color:var(--err)">${ctx.h(result.error)}</p>`;
-        return true;
-      }
-      if (resultDiv) resultDiv.innerHTML = `<div class="card" style="background:var(--panel2)">
-        <p><b>Znaleziono:</b> ${result.node ? `sterownik <code>${ctx.h(result.node)}</code>` : 'nieznany sterownik'}</p>
-        <p>Wyjścia: ${result.outputs.length}, Wejścia: ${result.inputs.length}</p>
-        ${result.outputs.length ? `<details><summary>Wyjścia</summary><ul>${result.outputs.map((o) => `<li><code>${ctx.h(o.id)}</code>: ${ctx.h(o.name)} (${o.type})</li>`).join('')}</ul></details>` : ''}
-        ${result.inputs.length ? `<details><summary>Wejścia</summary><ul>${result.inputs.map((i) => `<li><code>${ctx.h(i.id)}</code>: ${ctx.h(i.name)}</li>`).join('')}</ul></details>` : ''}
-        <div class="row" style="margin-top:12px"><button class="btn primary" data-act="s-import-yaml-apply">Importuj do projektu</button></div>
-      </div>`;
-      D.yamlImport = result;
+      parseYamlForImport(yamlText).then((result) => {
+        D.yamlImport = result;
+        if (result.error) {
+          if (resultDiv) resultDiv.innerHTML = `<p class="hint" style="color:var(--err)">${ctx.h(result.error)}</p>`;
+          return;
+        }
+        if (resultDiv) resultDiv.innerHTML = `<div class="card" style="background:var(--panel2)">
+          <p><b>Znaleziono:</b> ${result.node ? `sterownik <code>${ctx.h(result.node)}</code>` : 'nieznany sterownik'} (${ctx.h(result.profile || 'nieznana płyta')})</p>
+          <p>Wyjścia: ${result.outputs.length}, Wejścia: ${result.inputs.length}</p>
+          ${result.areas?.length ? `<p>Pokoje: ${result.areas.map((a) => ctx.h(a.name)).join(', ')}</p>` : ''}
+          ${result.warnings?.length ? `<ul>${result.warnings.map((w) => `<li class="hint warn">${ctx.h(w)}</li>`).join('')}</ul>` : ''}
+          <p class="hint">Import uzupełni obecny projekt (bez nadpisywania typów, akcji i ustawień), po zatwierdzeniu. Podgląd różnic zobaczysz w zakładce Start.</p>
+          <div class="row" style="margin-top:12px"><button class="btn primary" data-act="s-import-yaml-apply">Importuj do projektu</button></div>
+        </div>`;
+      }).catch((e) => { if (resultDiv) resultDiv.innerHTML = `<p class="hint err">Błąd: ${ctx.h(e.body || e.message)}</p>`; });
       return true;
     }
     case 's-import-yaml-apply': {
       if (!D.yamlImport) return ctx.toast('Najpierw przeanalizuj plik YAML'), true;
-      const result = D.yamlImport;
-      const p = ctx.P();
-      
-      ctx.mutate(() => {
-        // Find or create controller
-        let ctrl = p.controllers.find((c) => c.node === result.node);
-        if (!ctrl) {
-          ctrl = { id: `c${Date.now()}`, name: result.node || 'Nowy sterownik', node: result.node || `boneio-${p.controllers.length + 1}`, profile: result.profile || 'boneio-gen1-v07', address: '' };
-          p.controllers.push(ctrl);
-        }
-        
-        // Import outputs as circuits
-        for (const out of result.outputs) {
-          const existing = p.circuits.find((c) => c.ctrl === ctrl.id && c.out === out.id);
-          if (!existing) {
-            p.circuits.push({ id: `${ctrl.id}_${out.id}`, ctrl: ctrl.id, out: out.id, type: out.type, name: out.name, area: '', labels: [] });
-          }
-        }
-        
-        // Import inputs
-        for (const inp of result.inputs) {
-          const existing = p.inputs.find((i) => i.ctrl === ctrl.id && i.ch === inp.id);
-          if (existing) {
-            if (existing.kind === 'unused') existing.kind = 'button';
-            if (inp.name && !existing.name) existing.name = inp.name;
-          } else {
-            p.inputs.push({ ctrl: ctrl.id, ch: inp.id, kind: 'button', name: inp.name || inp.id });
-          }
+      const parsed = D.yamlImport;
+      const proposal = generateAutoProposal({ project: ctx.P(), imports: [parsed] });
+      const d = diffProjects(ctx.P(), proposal.project);
+      const warnHtml = proposal.warnings.length
+        ? `<ul>${proposal.warnings.map((w) => `<li>${ctx.h(w)}</li>`).join('')}</ul>` : '<p>Brak ostrzeżeń.</p>';
+      ctx.ask(`<h2>Zaimportować plik${parsed.node ? ` (${ctx.h(parsed.node)})` : ''}?</h2>
+        <p>Dodano: ${d.circuits.added.length} obwodów, ${d.inputs.added.length} wejść, ${d.controllers.added.length} sterowników.
+        Zmieniono: ${d.circuits.changed.length + d.inputs.changed.length} istniejących elementów (tylko brakujące pola).</p>
+        ${warnHtml}
+        <p class="hint">Przed importem powstanie kopia zapasowa; zmianę cofniesz przyciskiem „Cofnij”.</p>`).then(async (ok) => {
+        if (ok && await backupBeforeReplace(ctx)) {
+          ctx.setProject(proposal.project);
+          D.yamlImport = null;
+          const el = document.getElementById('yaml-result');
+          if (el) el.innerHTML = '';
+          ctx.toast('Zaimportowano plik ESPHome');
         }
       });
-      
-      ctx.toast(`Zaimportowano: ${result.outputs.length} wyjść, ${result.inputs.length} wejść`);
-      D.yamlImport = null;
-      document.getElementById('yaml-result').innerHTML = '';
       return true;
     }
     case 's-apply-template': {

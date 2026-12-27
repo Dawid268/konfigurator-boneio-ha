@@ -1,4 +1,6 @@
 // Fast checks of the pure generator functions (no ESPHome needed): node tools/unit.mjs
+// Automatic-setup / import tests live in test-auto.mjs and run here too (CI runs this file).
+import './test-auto.mjs';
 import assert from 'node:assert/strict';
 import { sampleProject, buildFromWizard } from '../konfigurator/app/web/js/model.js';
 import { parseCircuitsCSV, profileFromDevice, genHASync, genFiles, secretsMap, validate, slug } from '../konfigurator/app/web/js/gen.js';

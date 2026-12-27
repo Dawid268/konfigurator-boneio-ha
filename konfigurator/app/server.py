@@ -35,6 +35,7 @@ from aiohttp import web
 
 from .ha import HA, HAError, valid_automation_backup_name
 from .ai import get_ai_config, generate_project, PROVIDERS as AI_PROVIDERS, strip_secrets
+from .esphome_yaml import parse_esphome_yaml
 
 _LOG = logging.getLogger("konfigurator")
 WEB_DIR = Path(__file__).parent / "web"
@@ -668,6 +669,115 @@ def restore_esphome_backup(s: Settings, dirname: str) -> dict:
     }
 
 
+# ---------------------------------------------------------------- ESPHome file scan / import (read-only)
+_ESPHOME_EXCLUDED_DIRS = {".konfigurator-kopie", ".esphome", "__pycache__", "konfigurator", "packages"}
+_ESPHOME_MAX_FILES = 200
+
+
+def _esphome_yaml_files(s: Settings) -> list[Path]:
+    """Existing YAML files in the ESPHome directory for import.
+
+    Read-only scan: secrets.yaml is never listed, backup copies under
+    .konfigurator-kopie (and other hidden/internal dirs) are skipped, as are
+    the konfigurator/ package files (they are attached to their device file
+    automatically instead of being imported as standalone devices).
+    """
+    root = s.esphome_dir
+    if not root.is_dir():
+        return []
+    out: list[Path] = []
+    for path in sorted(root.rglob("*")):
+        if len(out) >= _ESPHOME_MAX_FILES:
+            break
+        rel_parts = path.relative_to(root).parts
+        if any(p in _ESPHOME_EXCLUDED_DIRS or p.startswith(".") for p in rel_parts[:-1]):
+            continue
+        if path.name.startswith(".") or path.name == "secrets.yaml":
+            continue
+        if not path.is_file() or path.suffix.lower() not in (".yaml", ".yml"):
+            continue
+        try:
+            path.resolve().relative_to(root.resolve())
+        except (ValueError, OSError):
+            continue
+        out.append(path)
+    return out
+
+
+def _safe_esphome_file(s: Settings, rel: str) -> Path:
+    """Resolve one ESPHome YAML file for reading, confined to the ESPHome directory."""
+    rel = (rel or "").replace("\\", "/")
+    parts = [p for p in rel.split("/") if p not in ("", ".")]
+    if not parts or ".." in parts or parts[-1] == "secrets.yaml" or parts[-1].startswith("."):
+        raise web.HTTPBadRequest(text="Niedozwolona ścieżka pliku")
+    if any(p in _ESPHOME_EXCLUDED_DIRS or p.startswith(".") for p in parts[:-1]):
+        raise web.HTTPBadRequest(text="Niedozwolona ścieżka pliku")
+    if not parts[-1].lower().endswith((".yaml", ".yml")):
+        raise web.HTTPBadRequest(text="Dozwolone są tylko pliki YAML")
+    target = (s.esphome_dir / "/".join(parts)).resolve()
+    try:
+        target.relative_to(s.esphome_dir.resolve())
+    except ValueError:
+        raise web.HTTPBadRequest(text="Niedozwolona ścieżka pliku") from None
+    if not target.is_file():
+        raise web.HTTPNotFound(text="Plik ESPHome nie istnieje")
+    return target
+
+
+def _read_wlasne_package(s: Settings, text: str) -> tuple[str | None, str | None]:
+    """Content of the konfigurator/<node>_wlasne.yaml package included by a device file, if present."""
+    m = re.search(r"!include\s+([^\s#]*wlasne[^\s#]*\.yaml)", text)
+    if not m:
+        return None, None
+    rel = m.group(1).strip("\"'")
+    try:
+        path = (s.esphome_dir / rel).resolve()
+        path.relative_to(s.esphome_dir.resolve())
+    except ValueError:
+        return None, None
+    if path.name == "secrets.yaml" or not path.is_file() or path.stat().st_size > 1_048_576:
+        return None, rel
+    try:
+        content = path.read_text(encoding="utf-8")
+    except OSError:
+        return None, rel
+    lines = content.splitlines()
+    if lines and lines[0].startswith("# Własny YAML"):
+        content = "\n".join(lines[1:]).lstrip("\n")
+    return content, rel
+
+
+def list_esphome_files(s: Settings) -> list[dict]:
+    """List ESPHome YAML files with their parsed import shape (never raw secrets)."""
+    out = []
+    for path in _esphome_yaml_files(s):
+        rel = path.relative_to(s.esphome_dir).as_posix()
+        try:
+            size = path.stat().st_size
+            if size > 1_048_576:
+                out.append({"path": rel, "size": size, "parsed": {"error": "Plik za duży (limit 1 MB)",
+                                                                    "outputs": [], "inputs": [], "warnings": [], "areas": []}})
+                continue
+            text = path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        extra_text, extra_path = _read_wlasne_package(s, text)
+        parsed = parse_esphome_yaml(text, extra_text, extra_path)
+        out.append({"path": rel, "size": size, "parsed": parsed})
+    return out
+
+
+def read_esphome_file(s: Settings, rel: str) -> dict:
+    """Return one ESPHome YAML file (raw text + parsed shape). Content is never logged."""
+    path = _safe_esphome_file(s, rel)
+    if path.stat().st_size > 1_048_576:
+        raise web.HTTPBadRequest(text="Plik jest za duży (limit 1 MB)")
+    text = path.read_text(encoding="utf-8", errors="replace")
+    extra_text, extra_path = _read_wlasne_package(s, text)
+    parsed = parse_esphome_yaml(text, extra_text, extra_path)
+    return {"path": path.relative_to(s.esphome_dir).as_posix(), "content": text, "parsed": parsed}
+
+
 # ---------------------------------------------------------------- app
 INGRESS_IP = "172.30.32.2"
 
@@ -964,10 +1074,19 @@ def create_app(s: Settings, ingress_only: bool = False) -> web.Application:
 
     @routes.get("/api/ha/areas")
     async def ha_areas(_: web.Request) -> web.Response:
-        """Get areas from Home Assistant for import."""
+        """Get areas from Home Assistant for import (with real floor names)."""
         need_ha()
         try:
             return web.json_response(await ha.get_areas())
+        except HAError as e:
+            raise web.HTTPBadGateway(text=str(e)) from e
+
+    @routes.get("/api/ha/floors")
+    async def ha_floors(_: web.Request) -> web.Response:
+        """Get floors from Home Assistant for import."""
+        need_ha()
+        try:
+            return web.json_response(await ha.get_floors())
         except HAError as e:
             raise web.HTTPBadGateway(text=str(e)) from e
 
@@ -1184,6 +1303,24 @@ def create_app(s: Settings, ingress_only: bool = False) -> web.Application:
         
         result = await generate_project(description, current, config, image_data, image_mime)
         return web.json_response(result)
+
+    # ---- ESPHome files scan / import (read-only; secrets.yaml is never exposed)
+    @routes.get("/api/esphome/files")
+    async def esphome_files(_: web.Request) -> web.Response:
+        return web.json_response(list_esphome_files(s))
+
+    @routes.get("/api/esphome/files/{path:.*}")
+    async def esphome_file(request: web.Request) -> web.Response:
+        return web.json_response(read_esphome_file(s, request.match_info["path"]))
+
+    @routes.post("/api/esphome/parse")
+    async def esphome_parse(request: web.Request) -> web.Response:
+        d = await body(request)
+        content = d.get("content")
+        if not isinstance(content, str) or not content.strip():
+            raise web.HTTPBadRequest(text="Brak treści YAML do analizy")
+        # The pasted content is never logged (it may contain references to secrets).
+        return web.json_response(parse_esphome_yaml(content))
 
     # ---- Live testing (output control, input identification)
     @routes.post("/api/esphome/test/{node}/output/{output}")

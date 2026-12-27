@@ -192,7 +192,14 @@ export function irToState(ir) {
   }
   const size = (list) => (list || []).reduce((n, s) => n + 1 + (s.do === 'if' ? 0.6 + size(s.then) + size(s.else) : 0), 0);
   const colY = [24, 24];
-  const blocks = ir.map((r, i) => {
+  // Rules that did not come from Blockly (origin 'auto', e.g. proposed by
+  // automatic setup) stay out of the workspace so compiling the workspace
+  // can never silently drop them; app.js preserves them in ruleIR.
+  // Rules with triggers Blockly cannot express are skipped the same way.
+  const representable = (ir || []).filter((r) => r.origin !== 'auto'
+    && ['button', 'state', 'time'].includes(r.trigger?.type)
+    && (r.trigger.type !== 'button' || (r.trigger.ctrl && r.trigger.ch)));
+  const blocks = representable.map((r, i) => {
     const tr = r.trigger; let type; const fields = { TITLE: r.title };
     if (tr.type === 'button') { type = 'ks_on_button'; fields.INPUT = inputKey(tr.ctrl, tr.ch); fields.CLICK = tr.click; }
     else if (tr.type === 'state') { type = 'ks_on_state'; fields.CIRCUIT = tr.circuit; fields.TO = tr.to; }
