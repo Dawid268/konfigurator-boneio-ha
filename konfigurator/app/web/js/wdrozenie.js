@@ -19,7 +19,80 @@ function emptyWizard() {
   };
 }
 let W = emptyWizard();
-const D = { plan: null, log: [], busy: '', haDevices: null, haAreas: null, addErrors: [], aiPreview: null };
+const D = { plan: null, log: [], busy: '', haDevices: null, haAreas: null, addErrors: [], aiPreview: null, yamlImport: null };
+
+// Simple YAML parser for ESPHome files (extracts node name, outputs, inputs)
+function parseEsphomeYaml(yaml, project) {
+  try {
+    const result = { node: null, profile: null, outputs: [], inputs: [], error: null };
+    
+    // Extract node name from esphome: name:
+    const nameMatch = yaml.match(/esphome:\s*\n\s*name:\s*["']?([a-z0-9_-]+)["']?/i);
+    if (nameMatch) result.node = nameMatch[1];
+    
+    // Detect profile from packages or model references
+    if (yaml.includes('boneio-32x10') || yaml.includes('32x10')) result.profile = 'boneio-gen1-v07';
+    else if (yaml.includes('boneio-8x10a') || yaml.includes('8x10a')) result.profile = 'boneio-8x10a-gen2';
+    else if (yaml.includes('input24') || yaml.includes('Input24')) result.profile = 'boneio-input24-gen2';
+    
+    // Extract lights (outputs)
+    const lightMatches = yaml.matchAll(/light:\s*\n((?:\s+-[^\n]+\n?)+)/g);
+    for (const m of lightMatches) {
+      const block = m[1];
+      const items = block.matchAll(/-\s*(?:platform:\s*\w+\s*\n\s*)?(?:id:\s*["']?(\w+)["']?\s*\n\s*)?name:\s*["']?([^"'\n]+)["']?/g);
+      for (const item of items) {
+        const id = item[1] || `light_${result.outputs.length + 1}`;
+        const name = item[2]?.trim() || id;
+        // Try to map to output number
+        const outMatch = id.match(/out_?(\d+)|o(\d+)/i);
+        const outId = outMatch ? `out_${String(outMatch[1] || outMatch[2]).padStart(2, '0')}` : `out_${String(result.outputs.length + 1).padStart(2, '0')}`;
+        result.outputs.push({ id: outId, name, type: 'light' });
+      }
+    }
+    
+    // Extract switches (outputs)
+    const switchMatches = yaml.matchAll(/switch:\s*\n((?:\s+-[^\n]+\n?)+)/g);
+    for (const m of switchMatches) {
+      const block = m[1];
+      const items = block.matchAll(/-\s*(?:platform:\s*\w+\s*\n\s*)?(?:id:\s*["']?(\w+)["']?\s*\n\s*)?name:\s*["']?([^"'\n]+)["']?/g);
+      for (const item of items) {
+        const id = item[1] || `switch_${result.outputs.length + 1}`;
+        const name = item[2]?.trim() || id;
+        // Skip internal switches
+        if (name.startsWith('local_') || name === 'restart' || id.includes('restart')) continue;
+        const outMatch = id.match(/out_?(\d+)|o(\d+)/i);
+        const outId = outMatch ? `out_${String(outMatch[1] || outMatch[2]).padStart(2, '0')}` : `out_${String(result.outputs.length + 1).padStart(2, '0')}`;
+        if (!result.outputs.some((o) => o.id === outId)) {
+          result.outputs.push({ id: outId, name, type: 'switch' });
+        }
+      }
+    }
+    
+    // Extract binary_sensor (inputs)
+    const binaryMatches = yaml.matchAll(/binary_sensor:\s*\n((?:\s+-[^\n]+\n?)+)/g);
+    for (const m of binaryMatches) {
+      const block = m[1];
+      const items = block.matchAll(/-\s*(?:platform:\s*\w+\s*\n\s*)?(?:id:\s*["']?(\w+)["']?\s*\n\s*)?name:\s*["']?([^"'\n]+)["']?/g);
+      for (const item of items) {
+        const id = item[1] || `in_${result.inputs.length + 1}`;
+        const name = item[2]?.trim() || id;
+        const inMatch = id.match(/in_?(\d+)|i(\d+)/i);
+        const inId = inMatch ? `in_${String(inMatch[1] || inMatch[2]).padStart(2, '0')}` : `in_${String(result.inputs.length + 1).padStart(2, '0')}`;
+        if (!result.inputs.some((i) => i.id === inId)) {
+          result.inputs.push({ id: inId, name });
+        }
+      }
+    }
+    
+    if (!result.node && !result.outputs.length && !result.inputs.length) {
+      result.error = 'Nie znaleziono rozpoznawalnych elementów ESPHome w pliku YAML';
+    }
+    
+    return result;
+  } catch (e) {
+    return { error: `Błąd parsowania: ${e.message}`, outputs: [], inputs: [] };
+  }
+}
 
 // Reset wizard to empty state (called when switching to Start tab)
 export function resetWizardIfNeeded() {
@@ -271,7 +344,22 @@ export function vSettings(ctx) {
   <div class="card"><h2>ESPHome</h2><label class="f"><span>Minimalna wersja ESPHome</span><input type="text" data-set="esphomeMin" value="${h(p.settings.esphomeMin)}"></label>
     <label class="f"><span>Strefa czasowa (reguły czasowe)</span><input type="text" data-set="timezone" value="${h(p.settings.timezone || 'Europe/Warsaw')}"></label></div>
   <div class="card"><h2>Import obwodów z arkusza</h2><p class="hint">Wklej kolumny z Excela: <code>sterownik; wyjście; rodzaj; nazwa; pokój; etykiety; zabezpieczenie; otwieranie [s]; zamykanie [s]</code>. Istniejące obwody na tych samych wyjściach zostaną zastąpione.</p>
-    <textarea id="csv" placeholder="R1;1;światło;Sufit;Salon;oświetlenie;F1"></textarea><button class="btn" data-act="s-csv">Importuj</button></div></div>
+    <textarea id="csv" placeholder="R1;1;światło;Sufit;Salon;oświetlenie;F1"></textarea><button class="btn" data-act="s-csv">Importuj</button></div>
+  <div class="card"><h2>Import istniejących plików ESPHome</h2><p class="hint">Wklej zawartość pliku YAML boneIO, aby zaimportować rozpoznane wyjścia i wejścia do projektu. Dodaje nowy sterownik lub aktualizuje istniejący.</p>
+    <textarea id="esphome-yaml" rows="6" placeholder="esphome:\n  name: boneio-r1\n..."></textarea><button class="btn" data-act="s-import-yaml">Analizuj i importuj</button>
+    <div id="yaml-result" style="margin-top:8px"></div></div>
+  <div class="card"><h2>Szablony przycisków</h2><p class="hint">Zastosuj standardowe przypisania do wszystkich wolnych przycisków w wybranym pokoju lub na całym sterowniku.</p>
+    <div class="f2"><label class="f"><span>Szablon</span><select id="btn-template">
+      <option value="room">Pokój: 1× światło, 2× drugie, przytrzymanie = gasi pokój</option>
+      <option value="cover">Roleta: 1× góra/dół (trzymaj), 2× całkowicie</option>
+      <option value="toggle">Prosty: 1× przełącz przypisane światło</option>
+    </select></label>
+    <label class="f"><span>Zakres</span><select id="btn-scope">
+      <option value="">Wszystkie wolne przyciski</option>
+      ${p.controllers.map((c) => `<option value="ctrl:${h(c.id)}">Sterownik: ${h(c.name)}</option>`).join('')}
+      ${p.areas.map((a) => `<option value="area:${h(a.id)}">Pokój: ${h(a.name)}</option>`).join('')}
+    </select></label></div>
+    <button class="btn" data-act="s-apply-template">Zastosuj szablon</button></div></div>
   <div><div class="card"><h2>Własny YAML na sterowniku</h2><p class="hint">Dla zaawansowanych: dowolne sekcje ESPHome (czujniki, Modbus, 1-Wire…) dołączane do pliku sterownika jako pakiet. Konfigurator nie zmienia tego tekstu.</p>
     ${p.controllers.map((c) => `<label class="f"><span>${h(c.name)} <code>${h(c.node)}</code></span><textarea class="mono" data-extra="${h(c.id)}" spellcheck="false" placeholder="sensor:\n  - platform: dallas_temp\n    ...">${h(c.extraYaml || '')}</textarea></label>`).join('')}</div>
   ${backupsHtml}
@@ -393,6 +481,114 @@ export function onClick(ctx, b) {
       if (circuits.length) ctx.mutate(() => { const keys = new Set(circuits.flatMap((c) => [`${c.ctrl}:${c.out}`, c.out2 && `${c.ctrl}:${c.out2}`])); p.circuits = p.circuits.filter((c) => !keys.has(`${c.ctrl}:${c.out}`) && !keys.has(`${c.ctrl}:${c.out2}`)).concat(circuits); });
       ctx.toast(`Zaimportowano ${circuits.length} obwodów${errors.length ? `, problemy: ${errors.length}` : ''}`);
       if (errors.length) ctx.ask(`<h2>Uwagi do importu</h2><ul>${errors.map((x) => `<li>${ctx.h(x)}</li>`).join('')}</ul>`);
+      return true;
+    }
+    case 's-import-yaml': {
+      const yaml = document.getElementById('esphome-yaml')?.value?.trim();
+      if (!yaml) return ctx.toast('Wklej zawartość pliku YAML'), true;
+      const result = parseEsphomeYaml(yaml, ctx.P());
+      const resultDiv = document.getElementById('yaml-result');
+      if (result.error) {
+        if (resultDiv) resultDiv.innerHTML = `<p class="hint" style="color:var(--err)">${ctx.h(result.error)}</p>`;
+        return true;
+      }
+      if (resultDiv) resultDiv.innerHTML = `<div class="card" style="background:var(--panel2)">
+        <p><b>Znaleziono:</b> ${result.node ? `sterownik <code>${ctx.h(result.node)}</code>` : 'nieznany sterownik'}</p>
+        <p>Wyjścia: ${result.outputs.length}, Wejścia: ${result.inputs.length}</p>
+        ${result.outputs.length ? `<details><summary>Wyjścia</summary><ul>${result.outputs.map((o) => `<li><code>${ctx.h(o.id)}</code>: ${ctx.h(o.name)} (${o.type})</li>`).join('')}</ul></details>` : ''}
+        ${result.inputs.length ? `<details><summary>Wejścia</summary><ul>${result.inputs.map((i) => `<li><code>${ctx.h(i.id)}</code>: ${ctx.h(i.name)}</li>`).join('')}</ul></details>` : ''}
+        <div class="row" style="margin-top:12px"><button class="btn primary" data-act="s-import-yaml-apply">Importuj do projektu</button></div>
+      </div>`;
+      D.yamlImport = result;
+      return true;
+    }
+    case 's-import-yaml-apply': {
+      if (!D.yamlImport) return ctx.toast('Najpierw przeanalizuj plik YAML'), true;
+      const result = D.yamlImport;
+      const p = ctx.P();
+      
+      ctx.mutate(() => {
+        // Find or create controller
+        let ctrl = p.controllers.find((c) => c.node === result.node);
+        if (!ctrl) {
+          ctrl = { id: `c${Date.now()}`, name: result.node || 'Nowy sterownik', node: result.node || `boneio-${p.controllers.length + 1}`, profile: result.profile || 'boneio-gen1-v07', address: '' };
+          p.controllers.push(ctrl);
+        }
+        
+        // Import outputs as circuits
+        for (const out of result.outputs) {
+          const existing = p.circuits.find((c) => c.ctrl === ctrl.id && c.out === out.id);
+          if (!existing) {
+            p.circuits.push({ id: `${ctrl.id}_${out.id}`, ctrl: ctrl.id, out: out.id, type: out.type, name: out.name, area: '', labels: [] });
+          }
+        }
+        
+        // Import inputs
+        for (const inp of result.inputs) {
+          const existing = p.inputs.find((i) => i.ctrl === ctrl.id && i.ch === inp.id);
+          if (existing) {
+            if (existing.kind === 'unused') existing.kind = 'button';
+            if (inp.name && !existing.name) existing.name = inp.name;
+          } else {
+            p.inputs.push({ ctrl: ctrl.id, ch: inp.id, kind: 'button', name: inp.name || inp.id });
+          }
+        }
+      });
+      
+      ctx.toast(`Zaimportowano: ${result.outputs.length} wyjść, ${result.inputs.length} wejść`);
+      D.yamlImport = null;
+      document.getElementById('yaml-result').innerHTML = '';
+      return true;
+    }
+    case 's-apply-template': {
+      const template = document.getElementById('btn-template')?.value;
+      const scope = document.getElementById('btn-scope')?.value || '';
+      const p = ctx.P();
+      const [scopeKind, scopeId] = scope.split(':');
+      
+      // Find inputs that match the scope
+      let targetInputs = p.inputs.filter((i) => i.kind === 'button' || i.kind === 'unused');
+      if (scopeKind === 'ctrl') {
+        targetInputs = targetInputs.filter((i) => i.ctrl === scopeId);
+      } else if (scopeKind === 'area') {
+        targetInputs = targetInputs.filter((i) => i.area === scopeId);
+      }
+      
+      // Find inputs without assignments (or unused)
+      const freeInputs = targetInputs.filter((i) => i.kind === 'unused' || (!i.single && !i.double && !i.hold));
+      if (!freeInputs.length) {
+        ctx.toast('Brak wolnych przycisków w wybranym zakresie');
+        return true;
+      }
+      
+      let assigned = 0;
+      ctx.mutate(() => {
+        for (const inp of freeInputs) {
+          // Find circuits in the same area or on the same controller
+          const areaCircuits = inp.area ? p.circuits.filter((c) => c.area === inp.area) : p.circuits.filter((c) => c.ctrl === inp.ctrl);
+          const lights = areaCircuits.filter((c) => c.type === 'light');
+          const covers = areaCircuits.filter((c) => c.type === 'cover');
+          
+          if (inp.kind === 'unused') inp.kind = 'button';
+          
+          if (template === 'room' && lights.length > 0) {
+            inp.single = `toggle:${lights[0].id}`;
+            if (lights.length > 1) inp.double = `toggle:${lights[1].id}`;
+            const area = p.areas.find((a) => a.id === inp.area);
+            if (area) inp.hold = `scope:light:area:${area.id}`;
+            assigned++;
+          } else if (template === 'cover' && covers.length > 0) {
+            inp.single = `cover_up_hold:${covers[0].id}`;
+            inp.double = `cover_up:${covers[0].id}`;
+            assigned++;
+          } else if (template === 'toggle' && lights.length > 0) {
+            inp.single = `toggle:${lights[0].id}`;
+            assigned++;
+          }
+        }
+      });
+      
+      ctx.toast(assigned ? `Zastosowano szablon do ${assigned} przycisków` : 'Brak pasujących obwodów dla szablonu');
       return true;
     }
     case 's-download': {
