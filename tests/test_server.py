@@ -475,12 +475,44 @@ async def test_ai_generate_no_description(aiohttp_client, settings: Settings) ->
 async def test_ai_generate_no_config(aiohttp_client, settings: Settings) -> None:
     """Test AI generate endpoint without AI configured."""
     c = await aiohttp_client(create_app(settings))
-    
+
     r = await c.post("/api/ai/generate", json={"description": "Test dom"})
     assert r.status == 200
     data = await r.json()
     assert "error" in data
     assert "nie jest skonfigurowany" in data["error"].lower()
+
+
+async def test_ai_status_provider_override_lists_env_keys(aiohttp_client, settings: Settings) -> None:
+    """Picking a provider in the UI refreshes status for exactly that provider."""
+    c = await aiohttp_client(create_app(settings))
+
+    r = await c.get("/api/ai/status?provider=openai")
+    assert r.status == 200
+    data = await r.json()
+    assert data["provider"] == "openai"
+    assert data["providers"]["openai"]["env_keys"] == ["KS_AI_KEY", "OPENAI_API_KEY"]
+
+
+async def test_ai_generate_rejects_bad_image_and_unknown_provider(aiohttp_client, settings: Settings) -> None:
+    """Image type/size and provider are validated before any provider call."""
+    import base64
+
+    c = await aiohttp_client(create_app(settings))
+
+    gif = "data:image/gif;base64," + base64.b64encode(b"GIF89a").decode()
+    r = await c.post("/api/ai/generate", json={"description": "opis", "image": gif})
+    assert r.status == 400
+    assert "JPEG, PNG albo WebP" in await r.text()
+
+    big = "data:image/png;base64," + base64.b64encode(b"x" * (5 * 1024 * 1024 + 1)).decode()
+    r = await c.post("/api/ai/generate", json={"description": "opis", "image": big})
+    assert r.status == 400
+    assert "5 MB" in await r.text()
+
+    r = await c.post("/api/ai/generate", json={"description": "opis", "provider": "nieznany"})
+    assert r.status == 400
+    assert "Nieznany dostawca" in await r.text()
 
 
 

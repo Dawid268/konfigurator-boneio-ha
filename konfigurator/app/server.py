@@ -34,7 +34,8 @@ from typing import Any
 from aiohttp import web
 
 from .ha import HA, HAError, HAResolveError, valid_automation_backup_name
-from .ai import get_ai_config, generate_project, PROVIDERS as AI_PROVIDERS, strip_secrets
+from .ai import (get_ai_config, generate_project, PROVIDERS as AI_PROVIDERS,
+                 strip_secrets, scrub_text, ALLOWED_IMAGE_MIME, MAX_IMAGE_BYTES)
 from .esphome_yaml import parse_esphome_yaml
 
 _LOG = logging.getLogger("konfigurator")
@@ -1299,14 +1300,30 @@ def create_app(s: Settings, ingress_only: bool = False) -> web.Application:
             pass
 
     @routes.get("/api/ai/status")
-    async def ai_status(_: web.Request) -> web.Response:
-        """Get AI configuration status (never reveals the key)."""
-        project = json.loads(project_file.read_text(encoding="utf-8")) if project_file.exists() else {}
-        config = get_ai_config(project.get("settings", {}), addon_options)
+    async def ai_status(request: web.Request) -> web.Response:
+        """Get AI configuration status (never reveals the key).
+
+        ``?provider=`` lets the UI ask about the provider currently picked
+        in the form, so changing the selection refreshes the view instantly.
+        """
+        override = request.query.get("provider", "")
+        if override in AI_PROVIDERS:
+            settings: dict = {"ai": {"provider": override}}
+        else:
+            settings = {}
+            if project_file.exists():
+                try:
+                    stored = json.loads(project_file.read_text(encoding="utf-8"))
+                    if isinstance(stored, dict) and isinstance(stored.get("settings"), dict):
+                        settings = stored["settings"]
+                except (OSError, ValueError):
+                    settings = {}
+        config = get_ai_config(settings, addon_options)
         return web.json_response({
             "provider": config.provider,
             "available": config.available,
-            "providers": {k: {"name": v["name"], "supports_images": v["supports_images"]} for k, v in AI_PROVIDERS.items()},
+            "providers": {k: {"name": v["name"], "supports_images": v["supports_images"],
+                              "env_keys": v["env_keys"]} for k, v in AI_PROVIDERS.items()},
             "config_source": "addon" if addon_options and addon_options.get("ai_api_key") else "env" if config.available else "none",
         })
 
@@ -1317,47 +1334,73 @@ def create_app(s: Settings, ingress_only: bool = False) -> web.Application:
         Security: Never sends secrets (keys) to AI providers.
         """
         d = await body(request)
-        description = str(d.get("description", "")).strip()
+        description = scrub_text(str(d.get("description", "")).strip())
         if not description:
             raise web.HTTPBadRequest(text="Brak opisu")
         if len(description) > 10000:
             raise web.HTTPBadRequest(text="Opis jest zbyt długi")
-        
-        # Get current project if editing
+
+        # Editing merges the proposal with the project the browser shows
+        # (autosave may lag behind it on the server); fall back to the
+        # stored project when the browser did not send one.
         current = None
-        if d.get("edit") and project_file.exists():
-            current = json.loads(project_file.read_text(encoding="utf-8"))
-        
-        # Get AI config from project settings AND add-on options
-        settings = {}
-        if current:
-            settings = current.get("settings", {})
+        if d.get("edit"):
+            candidate = d.get("project")
+            if isinstance(candidate, dict) and isinstance(candidate.get("controllers"), list):
+                validate_project(candidate)
+                current = candidate
+            elif project_file.exists():
+                try:
+                    current = json.loads(project_file.read_text(encoding="utf-8"))
+                except (OSError, ValueError) as e:
+                    raise web.HTTPInternalServerError(
+                        text=f"Nie udało się odczytać obecnego projektu ({e})") from e
+
+        # Get AI config from project settings AND add-on options (on a copy —
+        # never mutate the project the user is editing).
+        settings: dict = {}
+        if current and isinstance(current.get("settings"), dict):
+            settings = json.loads(json.dumps(current["settings"]))
         elif project_file.exists():
-            proj = json.loads(project_file.read_text(encoding="utf-8"))
-            settings = proj.get("settings", {})
-        
-        # Also check request body for provider (for new projects)
-        if d.get("provider"):
-            settings.setdefault("ai", {})["provider"] = d["provider"]
-        
+            try:
+                proj = json.loads(project_file.read_text(encoding="utf-8"))
+                if isinstance(proj, dict) and isinstance(proj.get("settings"), dict):
+                    settings = proj["settings"]
+            except (OSError, ValueError):
+                settings = {}
+
+        provider_req = d.get("provider")
+        if provider_req:
+            if provider_req not in AI_PROVIDERS:
+                raise web.HTTPBadRequest(text=f"Nieznany dostawca AI: {provider_req}")
+            settings.setdefault("ai", {})["provider"] = provider_req
+
         config = get_ai_config(settings, addon_options)
-        
-        # Handle image upload (optional)
+
+        # Optional image upload (photo of the cabinet / plan): type + size capped.
         image_data = None
         image_mime = "image/jpeg"
         if d.get("image"):
             import base64
-            try:
-                img_str = d["image"]
-                if "," in img_str:
-                    header, img_str = img_str.split(",", 1)
-                    if "png" in header:
-                        image_mime = "image/png"
-                image_data = base64.b64decode(img_str)
-                if len(image_data) > 10 * 1024 * 1024:  # 10MB limit
-                    raise web.HTTPBadRequest(text="Obraz jest zbyt duży")
-            except Exception:
+            img_str = d["image"]
+            if not isinstance(img_str, str) or not img_str.strip():
                 raise web.HTTPBadRequest(text="Nieprawidłowy format obrazu")
+            payload = img_str.strip()
+            if payload.startswith("data:"):
+                header, sep, payload = payload.partition(",")
+                if not sep:
+                    raise web.HTTPBadRequest(text="Nieprawidłowy format obrazu")
+                image_mime = header[len("data:"):].split(";")[0].strip().lower()
+                if image_mime not in ALLOWED_IMAGE_MIME:
+                    raise web.HTTPBadRequest(text="Dozwolony format obrazu to JPEG, PNG albo WebP")
+            try:
+                image_data = base64.b64decode(payload, validate=True)
+            except ValueError:
+                raise web.HTTPBadRequest(text="Nieprawidłowy format obrazu (uszkodzony plik)") from None
+            if not image_data:
+                raise web.HTTPBadRequest(text="Nieprawidłowy format obrazu (pusty plik)")
+            if len(image_data) > MAX_IMAGE_BYTES:
+                raise web.HTTPBadRequest(text="Obraz jest zbyt duży — maksymalny rozmiar to 5 MB")
         
         result = await generate_project(description, current, config, image_data, image_mime)
         return web.json_response(result)

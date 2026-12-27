@@ -20,7 +20,7 @@ function emptyWizard() {
   };
 }
 let W = emptyWizard();
-const D = { plan: null, log: [], busy: '', haDevices: null, haAreas: null, haFloors: null, esphomeFiles: null, esphomeScanError: null, selectedEsphomeFiles: null, pastedImports: [], addErrors: [], aiPreview: null, yamlImport: null, aiStatus: undefined, autoProposal: null, autoProposalBase: null, proposalRules: null };
+const D = { plan: null, log: [], busy: '', haDevices: null, haAreas: null, haFloors: null, esphomeFiles: null, esphomeScanError: null, selectedEsphomeFiles: null, pastedImports: [], addErrors: [], aiPreview: null, aiSelected: null, aiImage: null, aiPrompt: '', yamlImport: null, aiStatus: undefined, autoProposal: null, autoProposalBase: null, proposalRules: null };
 
 // ---------------------------------------------------------------- automatic setup (no AI)
 // The proposal is built by generateAutoProposal (auto.js) from a deep copy of
@@ -212,6 +212,330 @@ function deleteProposalCircuit(ctx, id) {
   ctx.render();
 }
 
+// ---------------------------------------------------------------- AI assistant
+// The panel lives on its own tab (always visible, also in simple mode), in
+// Settings, and is linked from Start. Generation never touches the project:
+// the backend merges the proposal with the current one and returns a
+// preview; the user picks which changes to apply. Applying re-checks that
+// the project did not change while the model was working, backs the current
+// project up, and goes through ctx.setProject (so „Cofnij” works).
+const AI_IMAGE_TYPES = ['image/jpeg', 'image/png', 'image/webp'];
+const AI_IMAGE_MAX = 5 * 1024 * 1024;
+const AI_EXAMPLES = [
+  { label: 'Dodaj oświetlenie do salonu', prompt: 'Dodaj do salonu dwa obwody oświetlenia i przycisk przy drzwiach, który przełącza pierwszy z nich.' },
+  { label: 'Dodaj roletę w sypialni', prompt: 'Dodaj roletę w sypialni na wolnej parze wyjść i przyciski góra/dół.' },
+  { label: 'Popraw istniejący przycisk', prompt: 'Ustaw przycisk w salonie tak, aby pojedyncze kliknięcie przełączało sufit w salonie, a podwójne drugie światło w salonie.' },
+  { label: 'Rozpoznaj zdjęcie rozdzielnicy', prompt: 'Na podstawie załączonego zdjęcia rozdzielnicy zaproponuj obwody i przyciski do tego projektu.' },
+];
+const AI_KIND_LABEL = { added: ['nowy', 'local'], changed: ['zmieniono', 'ha'], removed: ['usunięto', 'err'] };
+
+export async function refreshAiStatus(ctx) {
+  if (!server.on) { D.aiStatus = null; return; }
+  const prov = ctx.P().settings?.ai?.provider || '';
+  try { D.aiStatus = await api.get(`api/ai/status${prov ? `?provider=${encodeURIComponent(prov)}` : ''}`); }
+  catch { D.aiStatus = null; }
+  if (document.getElementById('ai-provider') || document.getElementById('ai-prompt')) ctx.render();
+}
+
+export function ensureAiStatus(ctx) {
+  if (D.aiStatus === undefined) refreshAiStatus(ctx);
+}
+
+function aiStatusHtml(ctx) {
+  const { h } = ctx;
+  const st = D.aiStatus;
+  const prov = st?.provider || ctx.P().settings?.ai?.provider || '';
+  if (st?.available) {
+    return `<p class="hint"><span class="tag local">Dostępny</span> Dostawca: <b>${h(st.providers?.[prov]?.name || prov)}</b>.
+      Klucze API sterowników, własne YAML i adresy nigdy nie są wysyłane do dostawcy.</p>`;
+  }
+  const envKeys = prov ? (st?.providers?.[prov]?.env_keys || []) : [];
+  const envHint = envKeys.length
+    ? `albo zmienne środowiskowe: ${envKeys.map((k) => `<code>${h(k)}</code>`).join(', ')}`
+    : 'albo zmienne środowiskowe <code>KS_AI_KEY</code> (dowolny dostawca), <code>OPENAI_API_KEY</code> lub <code>ANTHROPIC_API_KEY</code> — zależnie od dostawcy';
+  return `<div class="hint warn" style="margin-bottom:12px"><b>Asystent AI jest opcjonalny i teraz niedostępny</b> —
+    konfigurator działa bez niego (automatyczna konfiguracja i edytory poniżej działają normalnie). Aby włączyć AI:
+    <ol style="margin:6px 0 6px 18px"><li>W opcjach dodatku Home Assistant ustaw <code>ai_provider</code> na <code>meta</code>, <code>openai</code> albo <code>anthropic</code>.</li>
+    <li>Ustaw <code>ai_api_key</code> (klucz wybranego dostawcy), ${envHint}.</li>
+    <li>Zapisz opcje dodatku i odśwież tę stronę — stan zaktualizuje się sam.</li></ol></div>`;
+}
+
+function aiImageHtml(ctx) {
+  const { h } = ctx;
+  if (D.aiImage) {
+    const kb = Math.max(1, Math.round(D.aiImage.size / 1024));
+    return `<div class="row wrap" style="align-items:center;gap:8px">
+      <img src="${h(D.aiImage.dataUrl)}" alt="Załączone zdjęcie" style="max-height:90px;border-radius:6px;border:1px solid var(--border)">
+      <span class="meta">${h(D.aiImage.name)} · ${kb} KB</span>
+      <button class="btn small ghost" data-act="ai-image-remove">✕ Usuń zdjęcie</button></div>`;
+  }
+  return `<label class="f"><span>Zdjęcie (opcjonalnie): rozdzielnica lub plan</span>
+    <input type="file" id="ai-image" accept="image/png,image/jpeg,image/webp"></label>
+    <p class="hint">Dozwolone formaty: JPEG, PNG, WebP; maks. 5 MB. Zdjęcie zobaczy tylko wybrany dostawca AI.</p>`;
+}
+
+function aiPreviewHtml(ctx) {
+  const pv = D.aiPreview;
+  if (!pv) return '';
+  const { h } = ctx;
+  const items = pv.items || [];
+  const selected = D.aiSelected || new Set(items.map((it, i) => (it.kind === 'removed' ? null : i)).filter((x) => x !== null));
+  const body = items.length
+    ? `<p style="margin-top:8px"><b>Proponowane zmiany (${items.length})</b> — odznacz te, których nie chcesz zastosować.
+      Usunięcia są odznaczone domyślnie i wymagają świadomego włączenia.</p>
+      <ul style="margin:8px 0;padding-left:8px;list-style:none">${items.map((it, i) => {
+        const [label, cls] = AI_KIND_LABEL[it.kind] || ['zmiana', 'ha'];
+        return `<li style="${it.kind === 'removed' ? 'color:var(--err)' : ''};margin-bottom:8px">
+          <label class="check" style="display:flex;gap:8px;align-items:flex-start">
+            <input type="checkbox" data-ai-item="${i}"${selected.has(i) ? ' checked' : ''} style="margin-top:3px">
+            <span><span class="tag ${cls}">${label}</span> <b>${h(it.label)}</b></span></label>
+          ${it.details?.length ? `<ul style="margin:2px 0 0 28px">${it.details.map((d) => `<li>${h(d)}</li>`).join('')}</ul>` : ''}
+        </li>`; }).join('')}</ul>`
+    : (pv.changes || []).map((c) => `<p style="margin:4px 0;${c.startsWith('-') ? 'color:var(--err)' : ''}">${h(c)}</p>`).join('');
+  const stale = projectHash(ctx.P()) !== pv.baseHash;
+  return `<div class="card" style="background:var(--panel2);margin-top:12px;border:2px solid var(--accent)" id="ai-preview">
+    <h3 style="margin-top:0">📋 Podgląd propozycji AI</h3>
+    <p>${h(pv.summary || 'Propozycja gotowa.')}</p>
+    ${stale ? '<p class="hint warn">⚠ Projekt zmienił się od czasu wygenerowania tej propozycji — nie da się jej zastosować bez nadpisania nowych zmian. Wygeneruj propozycję ponownie.</p>' : ''}
+    ${body}
+    <div class="row wrap" style="gap:8px;margin-top:12px">
+      <button class="btn primary" data-act="ai-apply" ${stale ? 'disabled' : ''}>✓ Zastosuj wybrane zmiany</button>
+      <button class="btn ghost" data-act="ai-cancel">✕ Odrzuć propozycję</button>
+    </div>
+    <p class="hint">Zastosowanie poprzedzi kopia zapasowa projektu; zmianę cofniesz przyciskiem „Cofnij”.</p></div>`;
+}
+
+function aiPanelHtml(ctx) {
+  const { h } = ctx;
+  const providers = D.aiStatus?.providers || {
+    meta: { name: 'Meta (Muse Ember)' }, openai: { name: 'OpenAI' }, anthropic: { name: 'Anthropic' },
+  };
+  const selProv = D.aiStatus?.provider || ctx.P().settings?.ai?.provider || '';
+  const options = `<option value="">Z opcji dodatku / wyłączony</option>`
+    + Object.entries(providers).map(([k, v]) => `<option value="${h(k)}"${k === selProv ? ' selected' : ''}>${h(v.name || k)}</option>`).join('');
+  return `<div class="ai-panel">
+    <p class="hint">Opisz po polsku, co ma powstać albo co zmienić w obecnym projekcie. Najpierw zobaczysz podgląd konkretnych zmian (stara → nowa wartość) —
+    nic nie zmieni się bez Twojej akceptacji. Pominięte przez AI pola i elementy zostają bez zmian; usunięcie propozycja pokazuje osobno.</p>
+    ${aiStatusHtml(ctx)}
+    <label class="f"><span>Dostawca AI</span><select id="ai-provider" data-set="ai.provider">${options}</select></label>
+    <p class="hint" style="margin:8px 0 4px">Przykładowe polecenia (kliknij, aby wstawić):</p>
+    <div class="row wrap" style="gap:6px;margin-bottom:10px">${AI_EXAMPLES.map((e, i) =>
+      `<button class="btn small ghost" data-act="ai-example" data-i="${i}">💡 ${h(e.label)}</button>`).join('')}</div>
+    <label class="f"><span>Opis / polecenie</span>
+      <textarea id="ai-prompt" rows="3" placeholder="Np.: Dodaj rolety w salonie i kuchni oraz przyciski góra/dół przy drzwiach tarasowych.">${h(D.aiPrompt || '')}</textarea></label>
+    <div style="margin-top:10px">${aiImageHtml(ctx)}</div>
+    <div class="row wrap" style="gap:8px;margin-top:12px">
+      <button class="btn primary" data-act="ai-edit-run">Zmodyfikuj obecny projekt</button>
+      <button class="btn" data-act="ai-generate-run">Utwórz nowy projekt z opisu</button>
+    </div>
+    <div id="ai-result">${aiPreviewHtml(ctx)}</div></div>`;
+}
+
+export function vAi(ctx) {
+  return `<h1>Asystent AI</h1><p class="lede">Opcjonalny asystent: tworzy projekt z opisu po polsku albo edytuje obecny — zawsze najpierw pokazuje podgląd zmian do zatwierdzenia.</p>
+    <div class="card">${aiPanelHtml(ctx)}</div>`;
+}
+
+async function runAiGenerate(ctx, edit) {
+  if (!server.on) return ctx.toast('Asystent AI działa tylko w dodatku do Home Assistant — w przeglądarce konfigurator działa bez niego'), true;
+  const description = (document.getElementById('ai-prompt')?.value || D.aiPrompt || '').trim();
+  if (!description) return ctx.toast('Wpisz najpierw opis lub polecenie'), true;
+  D.aiPrompt = description;
+  const provider = document.getElementById('ai-provider')?.value || undefined;
+  const base = structuredClone(ctx.P());
+  const busyBtn = document.querySelector(`[data-act="${edit ? 'ai-edit-run' : 'ai-generate-run'}"]`);
+  const oldLabel = busyBtn?.innerHTML;
+  if (busyBtn) { busyBtn.disabled = true; busyBtn.innerHTML = '<span class="spin"></span> Generuję…'; }
+  const showError = (msg) => {
+    const el = document.getElementById('ai-result');
+    if (el) el.innerHTML = `<p class="hint err" style="margin-top:12px">${ctx.h(msg)}</p>`;
+    ctx.toast(`Asystent AI: ${msg}`);
+  };
+  try {
+    const r = await api.post('api/ai/generate', {
+      description, edit, provider,
+      project: edit ? base : undefined,
+      image: D.aiImage?.dataUrl || undefined,
+    });
+    if (r.error) return showError(r.error);
+    D.aiPreview = {
+      project: r.project, items: r.change_items || [], changes: r.changes || [],
+      summary: r.summary || '', base, baseHash: projectHash(base), edit,
+    };
+    D.aiSelected = new Set((r.change_items || []).map((it, i) => (it.kind === 'removed' ? null : i)).filter((x) => x !== null));
+    ctx.render();
+    document.getElementById('ai-preview')?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+  } catch (e) {
+    showError(e.body || e.message || 'nie udało się połączyć z serwerem');
+  } finally {
+    if (busyBtn && document.contains(busyBtn)) { busyBtn.disabled = false; busyBtn.innerHTML = oldLabel || ''; }
+  }
+  return true;
+}
+
+// --- selective application of an AI preview ---
+function aiEntityKey(collection, item, idx = 0) {
+  if (!item || typeof item !== 'object') return null;
+  if (collection === 'inputs') {
+    return item.ctrl && item.ch ? `${item.ctrl}:${item.ch}` : (item.id ? String(item.id) : null);
+  }
+  if (collection === 'ruleIR') return item.id ? String(item.id) : `__idx${idx}`;
+  return item.id ? String(item.id) : null;
+}
+
+function aiCleanStmts(stmts, delCircuits, delAreas, delFloors) {
+  const out = [];
+  for (const s of stmts || []) {
+    if (!s || typeof s !== 'object') { out.push(s); continue; }
+    if (delCircuits.has(s.circuit)) continue;
+    const sc = s.scope;
+    if (sc && ((sc.kind === 'area' && delAreas.has(sc.id)) || (sc.kind === 'floor' && delFloors.has(sc.id)))) continue;
+    if (s.do === 'if') {
+      const refsDeleted = (n) => !n || typeof n !== 'object' ? false
+        : ('circuit' in n && delCircuits.has(n.circuit)) || Object.values(n).some(refsDeleted);
+      if (refsDeleted(s.cond)) continue;
+      const cleaned = { ...s, then: aiCleanStmts(s.then, delCircuits, delAreas, delFloors), else: aiCleanStmts(s.else, delCircuits, delAreas, delFloors) };
+      if (cleaned.then.length || cleaned.else.length) out.push(cleaned);
+      continue;
+    }
+    out.push(s);
+  }
+  return out;
+}
+
+function aiCleanupRefs(P, del) {
+  // A deleted controller takes its circuits and inputs with it.
+  if (del.controllers.size) {
+    for (const c of P.circuits || []) if (del.controllers.has(c.ctrl) && c.id) del.circuits.add(String(c.id));
+    for (const i of P.inputs || []) if (del.controllers.has(i.ctrl) && i.ctrl && i.ch) del.inputs.add(`${i.ctrl}:${i.ch}`);
+    P.circuits = (P.circuits || []).filter((c) => !del.controllers.has(c.ctrl));
+    P.inputs = (P.inputs || []).filter((i) => !del.controllers.has(i.ctrl));
+  }
+  if (del.circuits.size) {
+    for (const inp of P.inputs || []) {
+      for (const g of ['single', 'double', 'hold']) {
+        const v = String(inp[g] || '');
+        if (del.circuits.has(v.split(':')[1])) inp[g] = '';
+      }
+    }
+  }
+  if (del.areas.size) {
+    for (const coll of ['circuits', 'inputs', 'controllers']) {
+      for (const item of P[coll] || []) if (del.areas.has(item.area)) item.area = '';
+    }
+  }
+  if (del.floors.size) for (const a of P.areas || []) if (del.floors.has(a.floor)) a.floor = '';
+  if (del.circuits.size || del.areas.size || del.floors.size || del.inputs.size) {
+    P.ruleIR = (P.ruleIR || []).filter((r) => {
+      const tr = r.trigger || {};
+      if (del.circuits.has(tr.circuit)) return false;
+      if (tr.ctrl && tr.ch && del.inputs.has(`${tr.ctrl}:${tr.ch}`)) return false;
+      if (Array.isArray(r.body) && r.body.length) {
+        const cleaned = aiCleanStmts(r.body, del.circuits, del.areas, del.floors);
+        if (!cleaned.length) return false;
+        r.body = cleaned;
+      }
+      return true;
+    });
+  }
+}
+
+export function buildAiSelection(base, proposal, items, selected) {
+  const result = structuredClone(base);
+  const del = { floors: new Set(), areas: new Set(), controllers: new Set(), circuits: new Set(), inputs: new Set(), ruleIR: new Set() };
+  const keyOf = (coll, item, idx) => aiEntityKey(coll, item, idx);
+  const propByKey = (coll) => {
+    const map = new Map();
+    (proposal[coll] || []).forEach((item, idx) => { const k = keyOf(coll, item, idx); if (k && !map.has(k)) map.set(k, item); });
+    return map;
+  };
+  const chosen = (items || []).map((it, i) => ({ it, i })).filter(({ i }) => selected.has(i));
+  // Project-level fields (name / settings.*) and changed/added elements first…
+  for (const { it } of chosen) {
+    if (it.kind === 'removed') continue;
+    if (it.collection === 'project') {
+      if (it.key === 'name') result.name = proposal.name;
+      else if (it.key.startsWith('settings.')) {
+        const sub = it.key.slice('settings.'.length);
+        result.settings ||= {};
+        if (proposal.settings && sub in proposal.settings) result.settings[sub] = structuredClone(proposal.settings[sub]);
+      }
+      continue;
+    }
+    const coll = it.collection;
+    result[coll] ||= [];
+    const prop = propByKey(coll).get(it.key);
+    if (!prop) continue;
+    const idx = result[coll].findIndex((x, xi) => keyOf(coll, x, xi) === it.key);
+    if (idx >= 0) result[coll][idx] = { ...structuredClone(result[coll][idx]), ...structuredClone(prop) };
+    else result[coll].push(structuredClone(prop));
+  }
+  // …then removals, with reference cleanup so nothing dangles.
+  for (const { it } of chosen) {
+    if (it.kind !== 'removed' || !(it.collection in del)) continue;
+    del[it.collection].add(it.key);
+    result[it.collection] = (result[it.collection] || []).filter((x, xi) => keyOf(it.collection, x, xi) !== it.key);
+  }
+  aiCleanupRefs(result, del);
+  return result;
+}
+
+async function applyAiPreview(ctx) {
+  const pv = D.aiPreview;
+  if (!pv) return ctx.toast('Brak propozycji do zastosowania'), true;
+  if (projectHash(ctx.P()) !== pv.baseHash) {
+    ctx.toast('Projekt zmienił się od czasu wygenerowania propozycji AI — nie nadpisuję go. Wygeneruj propozycję ponownie.');
+    return true;
+  }
+  const boxes = document.querySelectorAll('[data-ai-item]');
+  if (boxes.length) {
+    D.aiSelected = new Set([...boxes].filter((b) => b.checked).map((b) => Number(b.dataset.aiItem)));
+  }
+  let result;
+  if (!pv.edit && pv.items?.length) {
+    // A brand-new project replaces the current one; only the selected
+    // elements are kept, and invisible fields (keys, workspace, AI
+    // provider) always stay with the current project.
+    result = structuredClone(pv.project);
+    result.keys = structuredClone(ctx.P().keys || {});
+    result.workspace = structuredClone(ctx.P().workspace ?? null);
+    if (ctx.P().settings?.ai) { result.settings ||= {}; result.settings.ai = structuredClone(ctx.P().settings.ai); }
+    const indexByKey = new Map(pv.items.map((it, i) => [`${it.collection}:${it.key}`, i]));
+    for (const coll of ['floors', 'areas', 'controllers', 'circuits', 'inputs', 'ruleIR']) {
+      result[coll] = (result[coll] || []).filter((item, idx) => {
+        const i = indexByKey.get(`${coll}:${aiEntityKey(coll, item, idx)}`);
+        return i === undefined || D.aiSelected?.has(i);
+      });
+    }
+  } else if (pv.items?.length) {
+    result = buildAiSelection(pv.base, pv.project, pv.items, D.aiSelected || new Set());
+  } else {
+    result = structuredClone(pv.project);
+    result.keys = structuredClone(ctx.P().keys || {});
+    result.workspace = structuredClone(ctx.P().workspace ?? null);
+    if (ctx.P().settings?.ai) { result.settings ||= {}; result.settings.ai = structuredClone(ctx.P().settings.ai); }
+  }
+  const errs = validate(result).filter((x) => x.level === 'error');
+  if (errs.length) {
+    ctx.ask(`<h2>Wybrane zmiany utworzyłyby niespójny projekt</h2><ul>${errs.map((x) => `<li>${ctx.h(x.msg)}</li>`).join('')}</ul>
+      <p>Odznacz problematyczne zmiany powyżej albo popraw projekt i wygeneruj propozycję ponownie. Nic nie zastosowano.</p>`);
+    return true;
+  }
+  const removals = (pv.items || []).filter((it, i) => it.kind === 'removed' && D.aiSelected?.has(i)).map((it) => it.label);
+  ctx.ask(`<h2>Zastosować zmiany AI?</h2>
+    <p>${ctx.h(pv.summary || 'Propozycja zostanie zastosowana do obecnego projektu.')}
+    ${removals.length ? `<br><span class="hint warn">Usunięcia: ${removals.map((r) => ctx.h(r)).join(', ')}.</span>` : ''}</p>
+    <p class="hint">Przed zastosowaniem powstanie kopia zapasowa projektu, a zmianę cofniesz przyciskiem „Cofnij”.</p>`).then(async (ok) => {
+    if (ok && await backupBeforeReplace(ctx)) {
+      ctx.setProject(result);
+      D.aiPreview = null; D.aiSelected = null;
+      ctx.toast('Zmiany AI zastosowane');
+      if (ctx.view() === 'asystent') location.hash = '#sterowniki';
+    }
+  });
+  return true;
+}
+
 // Reset wizard to empty state (called when switching to Start tab)
 export function resetWizardIfNeeded() {
   if (!W.initialized && W.floors.every((f) => f.rooms.length === 0) && W.controllers.length === 0) {
@@ -309,12 +633,11 @@ export function vStart(ctx) {
         <button class="btn small" data-act="auto-import-paste">Importuj wklejony plik do propozycji</button>
         ${D.pastedImports?.length ? `<p class="hint">Wklejonych plików w propozycji: ${D.pastedImports.length}</p>` : ''}
       </details>
-      ${server.on && D.aiStatus?.available ? `
+      ${server.on ? `
         <div style="margin-top:16px;padding-top:16px;border-top:1px solid var(--border)">
-          <label class="f"><span>Lub opisz dom po polsku (AI)</span>
-            <textarea id="ai-quick" rows="2" placeholder="Np.: Dom parterowy, 4 pokoje, w każdym 2 światła i 2 przyciski." style="margin-top:4px"></textarea>
-          </label>
-          <button class="btn" data-act="ai-quick-generate" style="margin-top:8px">Wygeneruj z AI</button>
+          <div class="row wrap">${D.aiStatus?.available ? '<span class="tag local">AI dostępne</span>' : '<span class="meta">AI opcjonalne — konfigurator działa bez niego</span>'}
+            <span class="grow"></span><a class="btn small" href="#asystent">🤖 Otwórz asystenta AI</a></div>
+          ${D.aiStatus?.available ? '' : '<p class="hint">Aby włączyć: w opcjach dodatku ustaw <code>ai_provider</code> (meta, openai albo anthropic) i <code>ai_api_key</code> albo zmienne środowiskowe — dokładne instrukcje znajdziesz w zakładce „Asystent AI”.</p>'}
         </div>` : ''}
     </div>`;
 
@@ -806,13 +1129,9 @@ export function vSettings(ctx) {
   <div><div class="card"><h2>Własny YAML na sterowniku</h2><p class="hint">Dla zaawansowanych: dowolne sekcje ESPHome (czujniki, Modbus, 1-Wire…) dołączane do pliku sterownika jako pakiet. Konfigurator nie zmienia tego tekstu.</p>
     ${p.controllers.map((c) => `<label class="f"><span>${h(c.name)} <code>${h(c.node)}</code></span><textarea class="mono" data-extra="${h(c.id)}" spellcheck="false" placeholder="sensor:\n  - platform: dallas_temp\n    ...">${h(c.extraYaml || '')}</textarea></label>`).join('')}</div>
   ${backupsHtml}
-  <div class="card"><h2>Asystent AI</h2><p class="hint">Opcjonalny asystent AI pomaga tworzyć i edytować projekt na podstawie opisu w języku naturalnym (po polsku).</p>
-    <label class="f"><span>Dostawca</span><select data-set="ai.provider"><option value="">Wyłączony</option><option value="meta"${(p.settings.ai?.provider) === 'meta' ? ' selected' : ''}>Meta (Muse Ember 1.1)</option><option value="openai"${(p.settings.ai?.provider) === 'openai' ? ' selected' : ''}>OpenAI (GPT-4o)</option><option value="anthropic"${(p.settings.ai?.provider) === 'anthropic' ? ' selected' : ''}>Anthropic (Claude)</option></select></label>
-    <p class="hint">Klucz API ustaw jako zmienną środowiskową <code>KS_AI_KEY</code> (lub <code>OPENAI_API_KEY</code> / <code>ANTHROPIC_API_KEY</code>) lub w sekretach Home Assistant.</p>
-    ${p.settings.ai?.provider ? `<div class="ai-panel" style="margin-top:12px">
-      <label class="f"><span>Opisz projekt lub zmiany po polsku</span><textarea id="ai-prompt" rows="4" placeholder="Np.: Dom parterowy, 3 pokoje (salon, sypialnia, kuchnia), po 2 światła i 2 przyciski w każdym. Jedna roleta w salonie."></textarea></label>
-      <div class="row wrap" style="margin-top:8px"><button class="btn" data-act="ai-generate">Wygeneruj nowy projekt</button><button class="btn ghost" data-act="ai-edit">Zmodyfikuj obecny projekt</button></div>
-      <div id="ai-result" style="margin-top:12px"></div></div>` : '<p class="hint" style="margin-top:8px">Wybierz dostawcę AI, aby włączyć asystenta.</p>'}</div>
+  <div class="card"><h2>Asystent AI</h2>
+    <p class="hint">Ten sam panel znajdziesz w zakładce <a href="#asystent">„Asystent AI”</a> — zawsze widocznej, także w trybie prostym.</p>
+    ${aiPanelHtml(ctx)}</div>
   <div class="card"><h2>Projekt</h2><div class="row wrap"><button class="btn" data-act="s-download">Pobierz plik projektu</button><button class="btn" data-act="copy-json">Kopiuj projekt</button></div>
     <p class="hint">Plik projektu zawiera klucze API sterowników — traktuj go jak hasło.</p></div></div></div>`;
 }
@@ -823,6 +1142,32 @@ export function onChange(ctx, t) {
   if (t.dataset.ioExpose !== undefined) {
     ctx.mutate(() => { ctx.P().settings ||= {}; ctx.P().settings.exposeUnusedInputs = !!t.checked; }, { render: false });
     ctx.toast(t.checked ? 'Wolne wejścia będą udostępnione w HA — wgraj firmware, aby zaczęły działać' : 'Wolne wejścia wrócą do encji wyłączonych');
+    return true;
+  }
+  if (t.id === 'ai-prompt') { D.aiPrompt = v; return true; }
+  if (t.dataset.aiItem !== undefined) {
+    D.aiSelected ||= new Set();
+    if (t.checked) D.aiSelected.add(Number(t.dataset.aiItem)); else D.aiSelected.delete(Number(t.dataset.aiItem));
+    return true;
+  }
+  if (t.id === 'ai-image' && t.files?.[0]) {
+    const file = t.files[0];
+    if (!AI_IMAGE_TYPES.includes(file.type)) { ctx.toast('Dozwolony jest tylko obraz JPEG, PNG albo WebP'); t.value = ''; return true; }
+    if (file.size > AI_IMAGE_MAX) { ctx.toast('Zdjęcie jest za duże — maksymalny rozmiar to 5 MB'); t.value = ''; return true; }
+    const reader = new FileReader();
+    reader.onload = () => { D.aiImage = { dataUrl: String(reader.result || ''), name: file.name, size: file.size }; ctx.render(); };
+    reader.onerror = () => ctx.toast('Nie udało się wczytać zdjęcia');
+    reader.readAsDataURL(file);
+    return true;
+  }
+  if (t.dataset.set === 'ai.provider') {
+    D.aiPrompt = document.getElementById('ai-prompt')?.value ?? D.aiPrompt;
+    ctx.mutate(() => {
+      const s = ctx.P().settings; s.ai ||= {}; s.ai.provider = v || undefined;
+    }, { render: false });
+    D.aiStatus = undefined;
+    ctx.render();
+    refreshAiStatus(ctx);
     return true;
   }
   if (t.dataset.propCircuitName !== undefined) {
@@ -1228,94 +1573,24 @@ export function onClick(ctx, b) {
       });
       return true;
     }
-    case 'ai-quick-generate': {
-      const prompt = document.getElementById('ai-quick')?.value?.trim();
-      if (!prompt) return ctx.toast('Wpisz opis swojego domu'), true;
-      const btn = b;
-      btn.disabled = true;
-      btn.innerHTML = '<span class="spin"></span> Generuję...';
-      api.post('api/ai/generate', { description: prompt, edit: false }).then((r) => {
-        btn.disabled = false;
-        btn.textContent = 'Wygeneruj projekt z AI';
-        if (r.error) {
-          ctx.toast(`Błąd AI: ${r.error}`);
-          return;
-        }
-        // Store project object (not string) for consistency
-        D.aiPreview = { project: r.project, summary: r.summary };
-        
-        // Build readable preview
-        const p = r.project;
-        const preview = [
-          `<b>Nazwa:</b> ${ctx.h(p.name || 'Nowy projekt')}`,
-          `<b>Piętra:</b> ${(p.floors || []).map(f => ctx.h(f.name)).join(', ') || 'brak'}`,
-          `<b>Pokoje:</b> ${(p.areas || []).map(a => ctx.h(a.name)).join(', ') || 'brak'}`,
-          `<b>Sterowniki:</b> ${(p.controllers || []).length}`,
-          `<b>Obwody:</b> ${(p.circuits || []).length}`,
-          `<b>Wejścia:</b> ${(p.inputs || []).length}`,
-        ].join('<br>');
-        
-        ctx.ask(`<h2>Podgląd projektu z AI</h2>
-          <p>${ctx.h(r.summary)}</p>
-          <div style="background:var(--bg2);padding:12px;border-radius:8px;margin:12px 0">${preview}</div>
-          <details><summary>Szczegóły (JSON)</summary><pre class="code" style="max-height:200px;overflow:auto;font-size:11px">${ctx.h(JSON.stringify(p, null, 2))}</pre></details>
-          <p class="hint">Możesz projekt zatwierdzić lub wrócić i zmodyfikować opis.</p>`).then(async (ok) => {
-          if (ok && D.aiPreview?.project && await backupBeforeReplace(ctx)) {
-            ctx.setProject(D.aiPreview.project);
-            D.aiPreview = null;
-            ctx.toast('Projekt utworzony przez AI');
-            location.hash = '#rozdzielnica';
-          } else {
-            D.aiPreview = null;
-            ctx.render();
-          }
-        });
-      }).catch((e) => {
-        btn.disabled = false;
-        btn.textContent = 'Wygeneruj projekt z AI';
-        ctx.toast(`Błąd: ${e.message || e.body}`);
-      });
+    case 'ai-example': {
+      const ex = AI_EXAMPLES[Number(b.dataset.i)];
+      if (ex) {
+        D.aiPrompt = ex.prompt;
+        const el = document.getElementById('ai-prompt');
+        if (el) el.value = ex.prompt;
+        el?.focus();
+      }
       return true;
     }
-    case 'ai-generate':
-    case 'ai-edit': {
-      const prompt = document.getElementById('ai-prompt')?.value?.trim();
-      if (!prompt) return ctx.toast('Wpisz opis projektu'), true;
-      const resultDiv = document.getElementById('ai-result');
-      if (resultDiv) resultDiv.innerHTML = '<p class="hint"><span class="spin"></span> Generuję...</p>';
-      api.post('api/ai/generate', { description: prompt, edit: a === 'ai-edit' }).then((r) => {
-        if (r.error) {
-          if (resultDiv) resultDiv.innerHTML = `<p class="hint err" style="color:var(--err)">${ctx.h(r.error)}</p>`;
-          return;
-        }
-        if (resultDiv) resultDiv.innerHTML = `<div class="card" style="background:var(--panel2)">
-          <p><b>Podgląd:</b> ${ctx.h(r.summary)}</p>
-          <details><summary>Pokaż JSON</summary><pre class="code" style="max-height:200px;overflow:auto">${ctx.h(JSON.stringify(r.project, null, 2))}</pre></details>
-          <div class="row" style="margin-top:12px"><button class="btn primary" data-act="ai-apply">Zastosuj projekt</button><button class="btn ghost" data-act="ai-cancel">Anuluj</button></div>
-        </div>`;
-        D.aiPreview = r.project;
-      }).catch((e) => {
-        if (resultDiv) resultDiv.innerHTML = `<p class="hint err" style="color:var(--err)">Błąd: ${ctx.h(e.message || e.body)}</p>`;
-      });
-      return true;
-    }
-    case 'ai-apply': {
-      if (!D.aiPreview) return ctx.toast('Brak podglądu do zastosowania'), true;
-      const projectToApply = D.aiPreview.project || D.aiPreview;
-      ctx.ask(`<h2>Zastosować projekt z AI?</h2><p>Obecny projekt zostanie zastąpiony. Możesz to cofnąć przyciskiem „Cofnij".</p>`).then(async (ok) => {
-        if (ok && projectToApply && await backupBeforeReplace(ctx)) {
-          ctx.setProject(projectToApply);
-          D.aiPreview = null;
-          ctx.toast('Projekt zastosowany');
-          location.hash = '#rozdzielnica';
-        }
-      });
-      return true;
-    }
+    case 'ai-image-remove': D.aiImage = null; ctx.render(); return true;
+    case 'ai-generate-run': runAiGenerate(ctx, false); return true;
+    case 'ai-edit-run': runAiGenerate(ctx, true); return true;
+    case 'ai-apply': applyAiPreview(ctx); return true;
     case 'ai-cancel': {
       D.aiPreview = null;
-      const resultDiv = document.getElementById('ai-result');
-      if (resultDiv) resultDiv.innerHTML = '';
+      D.aiSelected = null;
+      ctx.render();
       return true;
     }
     default: return false;

@@ -1,7 +1,11 @@
 """Tests for AI module - security, format, and schema validation."""
+import copy
 import json
 import pytest
-from ..ai import strip_secrets, restore_secrets, _normalize_project, get_ai_config
+from .. import ai as ai_module
+from ..ai import (strip_secrets, restore_secrets, _normalize_project, get_ai_config,
+                  merge_project, _validate_project, _diff_projects, diff_change_items,
+                  generate_project, AIConfig, scrub_text, MAX_IMAGE_BYTES)
 
 # Fields that should NEVER be sent to AI (security-sensitive)
 FORBIDDEN_FIELDS = ['keys', 'haEntry', 'extraYaml', 'ha_device_id', 'address']
@@ -447,3 +451,396 @@ class TestFullSecurityFlow:
         assert restored["name"] == "AI Modified Name"
         assert len(restored["circuits"]) == 2
         assert restored["circuits"][1]["name"] == "New Light"
+
+
+def _rich_project() -> dict:
+    """A complete project with every kind of field the AI must not lose or leak."""
+    return {
+        "schema": 1,
+        "name": "Dom",
+        "settings": {
+            "esphomeMin": "2026.11.0",
+            "timezone": "Europe/Warsaw",
+            "timing": {"click": 0.4, "gap": 0.3, "hold": 0.7},
+            "ai": {"provider": "openai"},
+            "exposeUnusedInputs": True,
+        },
+        "keys": {"boneio_r1_api_key": "klucz-api-sterownika-xyz"},
+        "workspace": {"blocks": {"languageVersion": 0, "blocks": []}},
+        "floors": [{"id": "parter", "name": "Parter", "level": 0, "ha_id": "ha-pietro-1"}],
+        "areas": [{"id": "salon", "name": "Salon", "floor": "parter", "ha_id": "ha-pokoj-1"}],
+        "controllers": [{
+            "id": "r1", "node": "boneio-r1", "name": "Rozdzielnica R1",
+            "profile": "generic-esp32", "area": "salon", "web": True,
+            "address": "192.168.1.50", "pairs": {},
+            "gpioOut": ["GPIO16", "GPIO17"], "gpioIn": ["GPIO25"], "board": "esp32dev",
+            "haEntry": "config-entry-xyz", "extraYaml": "wifi:\n  password: wifi-sekret-xyz",
+        }],
+        "circuits": [{
+            "id": "r1_o01", "ctrl": "r1", "type": "light", "out": "out_01",
+            "name": "Sufit", "area": "salon", "labels": ["oświetlenie"], "fuse": "F1",
+            "ha_device_id": "urzadzenie-ha-1",
+        }],
+        "inputs": [{
+            "ctrl": "r1", "ch": "in_01", "kind": "button", "name": "Przycisk salonu",
+            "area": "salon", "mode": "local", "toHA": True,
+            "single": "toggle:r1_o01", "double": "", "hold": "",
+            "ha_device_id": "urzadzenie-ha-wejscie-1",
+        }],
+        "ruleIR": [{
+            "id": "reg1", "title": "Wieczorem",
+            "trigger": {"type": "state", "circuit": "r1_o01", "to": "on"},
+            "body": [{"do": "on", "circuit": "r1_o01"}],
+        }],
+    }
+
+
+class TestRecursiveSecretScrubbing:
+    """Secrets may hide in nested ruleIR and free text — they still must not leak."""
+
+    def test_ruleir_secrets_removed_at_any_depth(self):
+        project = _rich_project()
+        project["ruleIR"] = [{
+            "id": "reg1", "title": "Reguła hasło: sekret-tytul-123",
+            "trigger": {"type": "state", "circuit": "r1_o01", "to": "on"},
+            "body": [
+                {"do": "on", "circuit": "r1_o01"},
+                {"do": "delay", "s": 5, "password": "sekret-gleboki-456",
+                 "note": "adres 192.168.1.50 token: token-xyz-789"},
+                {"do": "if", "cond": {"type": "is", "circuit": "r1_o01", "api_key": "sk-gleboki-000"},
+                 "then": [], "else": []},
+            ],
+        }]
+        safe = strip_secrets(project)
+        dumped = json.dumps(safe, ensure_ascii=False)
+        assert "sekret-gleboki-456" not in dumped
+        assert "sekret-tytul-123" not in dumped
+        assert "token-xyz-789" not in dumped
+        assert "sk-gleboki-000" not in dumped
+        assert "192.168.1.50" not in dumped
+        rule = safe["ruleIR"][0]
+        assert rule["trigger"]["circuit"] == "r1_o01"
+        assert rule["body"][0]["circuit"] == "r1_o01"
+        assert "password" not in rule["body"][1]
+
+    def test_workspace_extra_yaml_and_settings_ai_never_sent(self):
+        safe = strip_secrets(_rich_project())
+        dumped = json.dumps(safe, ensure_ascii=False)
+        assert "workspace" not in dumped
+        assert "extraYaml" not in dumped
+        assert "wifi-sekret-xyz" not in dumped
+        assert "klucz-api-sterownika-xyz" not in dumped
+        assert "config-entry-xyz" not in dumped
+        assert "urzadzenie-ha-1" not in dumped
+        assert "192.168.1.50" not in dumped
+        assert "ai" not in safe["settings"]
+        assert safe["settings"]["timezone"] == "Europe/Warsaw"
+        assert "ha_id" not in safe["floors"][0]
+        assert "ha_id" not in safe["areas"][0]
+
+    def test_scrub_text_recognisable_secrets(self):
+        out = scrub_text("hasło: abc123 adres 10.0.0.5 Bearer xyz-token klucz=SLAD-9988")
+        assert "abc123" not in out
+        assert "10.0.0.5" not in out
+        assert "xyz-token" not in out
+        assert "SLAD-9988" not in out
+        assert scrub_text("Sufit w salonie") == "Sufit w salonie"
+
+    def test_gpio_board_are_visible_but_pins_survive_merge(self):
+        """gpioOut/gpioIn/board are sent (hardware shape) yet never lost on edit."""
+        safe = strip_secrets(_rich_project())
+        assert safe["controllers"][0]["gpioOut"] == ["GPIO16", "GPIO17"]
+        assert safe["controllers"][0]["board"] == "esp32dev"
+        merged = merge_project(_rich_project(), {"controllers": [{"id": "r1", "name": "Nowa nazwa"}]})
+        ctrl = merged["controllers"][0]
+        assert ctrl["gpioOut"] == ["GPIO16", "GPIO17"]
+        assert ctrl["gpioIn"] == ["GPIO25"]
+        assert ctrl["board"] == "esp32dev"
+
+
+class TestMergePreservesData:
+    """Omitted = unchanged; only explicit _delete removes elements."""
+
+    def test_omitted_collections_and_fields_kept(self):
+        original = _rich_project()
+        proposed = {"name": "Nowy dom", "circuits": [{"id": "r1_o01", "name": "Sufit LED"}]}
+        merged = merge_project(original, proposed)
+        assert merged["name"] == "Nowy dom"
+        circ = merged["circuits"][0]
+        assert circ["name"] == "Sufit LED"
+        assert circ["type"] == "light" and circ["ctrl"] == "r1" and circ["out"] == "out_01"
+        assert circ["area"] == "salon" and circ["fuse"] == "F1" and circ["labels"] == ["oświetlenie"]
+        assert circ["ha_device_id"] == "urzadzenie-ha-1"
+        assert merged["inputs"] == original["inputs"]
+        assert merged["ruleIR"] == original["ruleIR"]
+        assert merged["keys"] == original["keys"]
+        assert merged["workspace"] == original["workspace"]
+        assert merged["settings"]["ai"] == {"provider": "openai"}
+        assert merged["settings"]["exposeUnusedInputs"] is True
+        ctrl = merged["controllers"][0]
+        assert ctrl["address"] == "192.168.1.50"
+        assert ctrl["haEntry"] == "config-entry-xyz"
+        assert ctrl["extraYaml"] == original["controllers"][0]["extraYaml"]
+        # The original project object itself is untouched.
+        assert original["circuits"][0]["name"] == "Sufit"
+
+    def test_ai_cannot_set_secrets_or_yaml(self):
+        original = _rich_project()
+        proposed = {
+            "keys": {"nowe": "zlamane"},
+            "workspace": {"blocks": {}},
+            "settings": {"ai": {"provider": "anthropic"}},
+            "controllers": [{"id": "r1", "extraYaml": "evil: yaml", "password": "x"}],
+            "circuits": [{"id": "r1_o02", "ctrl": "r1", "type": "light", "out": "out_02",
+                          "name": "Nowy", "area": "salon", "extraYaml": "evil: 1",
+                          "ha_device_id": "podrobione"}],
+        }
+        merged = merge_project(original, proposed)
+        assert merged["keys"] == original["keys"]
+        assert merged["workspace"] == original["workspace"]
+        assert merged["settings"]["ai"] == {"provider": "openai"}
+        assert merged["controllers"][0]["extraYaml"] == original["controllers"][0]["extraYaml"]
+        assert "password" not in merged["controllers"][0]
+        new_circ = next(c for c in merged["circuits"] if c["id"] == "r1_o02")
+        assert "extraYaml" not in new_circ and "ha_device_id" not in new_circ
+
+    def test_explicit_delete_circuit_cleans_buttons_and_rules(self):
+        merged = merge_project(_rich_project(), {"_delete": {"circuits": ["r1_o01"]}})
+        assert merged["circuits"] == []
+        assert merged["inputs"][0]["single"] == ""
+        assert merged["ruleIR"] == []
+        assert _validate_project(merged) is None
+
+    def test_explicit_delete_area_cleans_references(self):
+        merged = merge_project(_rich_project(), {"_delete": {"areas": ["salon"]}})
+        assert [a["id"] for a in merged["areas"]] == []
+        assert merged["circuits"][0]["area"] == ""
+        assert merged["inputs"][0]["area"] == ""
+        assert merged["controllers"][0]["area"] == ""
+        assert _validate_project(merged) is None
+
+    def test_normalize_with_original_keeps_omitted_data(self):
+        original = _rich_project()
+        result = _normalize_project({"name": "Zmiana"}, original)
+        assert result["inputs"] == original["inputs"]
+        assert result["workspace"] == original["workspace"]
+        assert result["keys"] == original["keys"]
+        assert result["settings"]["ai"] == {"provider": "openai"}
+        assert result["controllers"][0]["gpioOut"] == ["GPIO16", "GPIO17"]
+
+
+class TestRestoreExtended:
+    def test_restore_gpio_board_workspace_and_settings_ai(self):
+        original = _rich_project()
+        ai_result = {
+            "name": "AI dom",
+            "settings": {"timezone": "UTC"},
+            "controllers": [{"id": "r1", "name": "R1", "extraYaml": "złośliwy: yaml"}],
+            "circuits": [{"id": "r1_o01", "name": "Sufit"}],
+        }
+        restored = restore_secrets(ai_result, original)
+        ctrl = restored["controllers"][0]
+        assert ctrl["gpioOut"] == ["GPIO16", "GPIO17"]
+        assert ctrl["gpioIn"] == ["GPIO25"]
+        assert ctrl["board"] == "esp32dev"
+        assert ctrl["extraYaml"] == original["controllers"][0]["extraYaml"]
+        assert restored["workspace"] == original["workspace"]
+        assert restored["keys"] == original["keys"]
+        assert restored["settings"]["timezone"] == "UTC"
+        assert restored["settings"]["ai"] == {"provider": "openai"}
+        assert restored["settings"]["esphomeMin"] == "2026.11.0"
+
+    def test_restore_drops_ai_secrets_on_new_elements(self):
+        original = _rich_project()
+        ai_result = {"controllers": [{"id": "r9", "name": "Nowy", "password": "x", "token": "y"}]}
+        restored = restore_secrets(ai_result, original)
+        assert "password" not in restored["controllers"][0]
+        assert "token" not in restored["controllers"][0]
+
+
+class TestValidation:
+    """Merged proposals are rejected when references/capacity are wrong."""
+
+    def test_rich_project_is_valid(self):
+        assert _validate_project(_rich_project()) is None
+
+    def test_duplicate_circuit_id_rejected(self):
+        project = _rich_project()
+        project["circuits"].append(copy.deepcopy(project["circuits"][0]))
+        err = _validate_project(project)
+        assert err and "Zduplikowane ID obwodu" in err
+
+    def test_duplicate_output_occupancy_rejected(self):
+        project = _rich_project()
+        project["circuits"].append({
+            "id": "r1_o02", "ctrl": "r1", "type": "light", "out": "out_01",
+            "name": "Drugi", "area": "salon",
+        })
+        err = _validate_project(project)
+        assert err and "zajęte" in err
+
+    def test_output_beyond_profile_capacity_rejected(self):
+        project = _rich_project()
+        project["circuits"][0]["out"] = "out_03"  # generic board has only 2 gpioOut
+        err = _validate_project(project)
+        assert err and "nie istnieje na płycie" in err
+
+    def test_output_beyond_8x10a_capacity_rejected(self):
+        project = _rich_project()
+        project["controllers"][0].update({"profile": "boneio-8x10a-gen2", "gpioOut": [], "gpioIn": []})
+        project["circuits"][0]["out"] = "out_09"
+        err = _validate_project(project)
+        assert err and "nie istnieje na płycie" in err
+
+    def test_cover_without_second_output_rejected(self):
+        project = _rich_project()
+        project["circuits"][0].update({"type": "cover", "out": "out_02"})
+        project["inputs"][0]["single"] = ""
+        err = _validate_project(project)
+        assert err and "out2" in err
+
+    def test_unknown_area_reference_rejected(self):
+        project = _rich_project()
+        project["circuits"][0]["area"] = "piwnica"
+        err = _validate_project(project)
+        assert err and "piwnica" in err
+
+    def test_button_action_to_missing_circuit_rejected(self):
+        project = _rich_project()
+        project["inputs"][0]["single"] = "toggle:r1_o99"
+        err = _validate_project(project)
+        assert err and "nieistniejący obwód" in err
+
+    def test_rule_reference_to_missing_circuit_rejected(self):
+        project = _rich_project()
+        project["ruleIR"][0]["body"] = [{"do": "on", "circuit": "r1_o99"}]
+        err = _validate_project(project)
+        assert err and "nieistniejącego obwodu" in err
+
+    def test_duplicate_input_channel_rejected(self):
+        project = _rich_project()
+        project["inputs"].append(copy.deepcopy(project["inputs"][0]))
+        err = _validate_project(project)
+        assert err and "Zduplikowane wejście" in err
+
+    def test_unknown_profile_rejected(self):
+        project = _rich_project()
+        project["controllers"][0]["profile"] = "boneio-999"
+        err = _validate_project(project)
+        assert err and "nieznany profil" in err
+
+
+class TestDetailedDiff:
+    def test_diff_shows_old_to_new_values_and_removals(self):
+        old = _rich_project()
+        new = copy.deepcopy(old)
+        new["circuits"][0]["name"] = "Sufit LED"
+        new["circuits"][0]["fuse"] = "F2"
+        new["inputs"] = []
+
+        items = diff_change_items(old, new)
+        changed = next(i for i in items if i["collection"] == "circuits" and i["kind"] == "changed")
+        assert any("„Sufit” → „Sufit LED”" in d for d in changed["details"])
+        assert any("F1" in d and "F2" in d and "→" in d for d in changed["details"])
+        assert any(i["collection"] == "inputs" and i["kind"] == "removed" for i in items)
+
+        lines = _diff_projects(old, new)
+        assert any(line.startswith("- Usunięto:") for line in lines)
+        assert any("~ Zmieniono:" in line for line in lines)
+
+    def test_diff_clearing_deleted_circuit_action_is_visible(self):
+        old = _rich_project()
+        new = merge_project(old, {"_delete": {"circuits": ["r1_o01"]}})
+        items = diff_change_items(old, new)
+        assert any(i["kind"] == "removed" for i in items)
+        input_change = next(i for i in items if i["collection"] == "inputs")
+        assert input_change["kind"] == "changed"
+        assert any("Sufit" in d for d in input_change["details"])
+
+
+def _fake_provider(captured: dict, response: str):
+    async def fake(prov, api_key, content, image_data, image_mime):
+        captured["content"] = content
+        captured["image"] = image_data
+        return response
+    return fake
+
+
+class TestGenerateProjectFlow:
+    """End-to-end edit flow with a stubbed provider (no network)."""
+
+    async def test_edit_never_sends_secrets_and_preserves_project(self, monkeypatch):
+        original = _rich_project()
+        snapshot = copy.deepcopy(original)
+        captured: dict = {}
+        monkeypatch.setattr(ai_module, "_call_openai", _fake_provider(captured, json.dumps({
+            "circuits": [{"id": "r1_o01", "name": "Sufit LED"}],
+            "keys": {"boneio_r1_api_key": "podrobiony-klucz"},
+            "workspace": {"blocks": {}},
+        })))
+        result = await generate_project("Zmień nazwę sufitu", original,
+                                         AIConfig(provider="openai", api_key="test-key"))
+        assert "error" not in result
+        sent = captured["content"]
+        for secret in ("klucz-api-sterownika-xyz", "config-entry-xyz", "wifi-sekret-xyz",
+                       "urzadzenie-ha-1", "192.168.1.50", "podrobiony-klucz"):
+            assert secret not in sent
+        assert '"extraYaml"' not in sent and '"workspace"' not in sent
+        project = result["project"]
+        assert project["circuits"][0]["name"] == "Sufit LED"
+        assert project["circuits"][0]["fuse"] == "F1"
+        assert project["keys"] == snapshot["keys"]
+        assert project["workspace"] == snapshot["workspace"]
+        assert project["controllers"][0]["gpioOut"] == ["GPIO16", "GPIO17"]
+        assert project["controllers"][0]["gpioIn"] == ["GPIO25"]
+        assert project["controllers"][0]["board"] == "esp32dev"
+        assert project["settings"]["ai"] == {"provider": "openai"}
+        assert project["inputs"] == snapshot["inputs"]
+        assert result["change_items"]
+        assert any("Sufit LED" in line for line in result["changes"])
+        assert original == snapshot
+
+    async def test_invalid_json_returns_polish_error(self, monkeypatch):
+        captured: dict = {}
+        monkeypatch.setattr(ai_module, "_call_openai",
+                            _fake_provider(captured, "przykro mi, nie potrafię"))
+        result = await generate_project("Zrób coś", _rich_project(),
+                                         AIConfig(provider="openai", api_key="k"))
+        assert "project" not in result
+        assert "JSON" in result["error"]
+        assert "bez zmian" in result["error"]
+
+    async def test_invalid_references_rejected_without_project(self, monkeypatch):
+        captured: dict = {}
+        monkeypatch.setattr(ai_module, "_call_openai", _fake_provider(captured, json.dumps({
+            "inputs": [{"ctrl": "r1", "ch": "in_01", "kind": "button", "name": "X",
+                        "single": "toggle:nie-ma-takiego"}],
+        })))
+        result = await generate_project("Podmień akcję", _rich_project(),
+                                         AIConfig(provider="openai", api_key="k"))
+        assert "project" not in result
+        assert "odrzucona" in result["error"]
+
+    async def test_new_project_sanitizes_secret_attempts(self, monkeypatch):
+        captured: dict = {}
+        monkeypatch.setattr(ai_module, "_call_openai", _fake_provider(captured, json.dumps({
+            "name": "Nowy", "floors": [], "areas": [], "circuits": [], "inputs": [], "ruleIR": [],
+            "keys": {"x": "sekret"},
+            "controllers": [{"id": "r1", "node": "boneio-r1", "name": "R1",
+                              "profile": "boneio-gen1-v07", "extraYaml": "password: x"}],
+        })))
+        result = await generate_project("Pusty dom", None,
+                                         AIConfig(provider="openai", api_key="k"))
+        assert "error" not in result
+        assert result["project"]["keys"] == {}
+        assert "extraYaml" not in result["project"]["controllers"][0]
+
+    async def test_bad_image_type_and_size_rejected_before_call(self, monkeypatch):
+        async def boom(*args):  # pragma: no cover - must never be called
+            raise AssertionError("provider called for a rejected image")
+        monkeypatch.setattr(ai_module, "_call_openai", boom)
+        cfg = AIConfig(provider="openai", api_key="k")
+        gif = await generate_project("opis", None, cfg, b"GIF89a", "image/gif")
+        assert "JPEG, PNG albo WebP" in gif["error"]
+        big = await generate_project("opis", None, cfg, b"x" * (MAX_IMAGE_BYTES + 1), "image/png")
+        assert "5 MB" in big["error"]

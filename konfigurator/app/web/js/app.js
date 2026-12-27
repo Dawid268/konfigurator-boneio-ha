@@ -8,7 +8,7 @@ import * as W from './wdrozenie.js';
 import { icon, describe, linkMap, GESTURES, GESTURE_SHORT, openPicker, closePicker, pickerOpen } from './io.js';
 
 const KEY = 'konfigurator.project.v1';
-const VIEWS = ['start', 'przeglad', 'sterowniki', 'obwody', 'przyciski', 'logika', 'pokoje', 'wdrozenie', 'eksport', 'ustawienia'];
+const VIEWS = ['start', 'asystent', 'przeglad', 'sterowniki', 'obwody', 'przyciski', 'logika', 'pokoje', 'wdrozenie', 'eksport', 'ustawienia'];
 const MODE_KEY = 'konfigurator.mode';
 const ui = { pick: null, focus: null, view: 'sterowniki', ctrl: null, sel: null, file: null, fCtrl: '', fArea: '', q: '', unused: false, rule: null, haStatus: null };
 let P; let ws = null; let loadingWs = false; let blockProblems = []; const hist = [];
@@ -134,10 +134,11 @@ function render() {
   const logic = ui.view === 'logika';
   $('#logic').hidden = !logic;
   const m = $('#main'); m.classList.toggle('tight', logic);
-  m.innerHTML = { start: () => W.vStart(ctx), przeglad: vOverview, sterowniki: vCabinet, obwody: vCircuits, przyciski: vInputs, logika: vLogicHead, pokoje: vRooms,
+  m.innerHTML = { start: () => W.vStart(ctx), asystent: () => W.vAi(ctx), przeglad: vOverview, sterowniki: vCabinet, obwody: vCircuits, przyciski: vInputs, logika: vLogicHead, pokoje: vRooms,
     wdrozenie: () => W.vDeploy(ctx), eksport: vExport, ustawienia: () => W.vSettings(ctx) }[ui.view]();
   if (logic) showLogic();
   if (ui.view === 'start') W.discover(ctx);
+  if (ui.view === 'asystent' || ui.view === 'ustawienia') W.ensureAiStatus(ctx);
   if (ui.view === 'wdrozenie') W.onDeployShown(ctx);
   if (ui.view === 'przeglad') fetchHaStatus();
   renderDrawer();

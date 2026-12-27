@@ -5,6 +5,7 @@ import assert from 'node:assert/strict';
 import { sampleProject, buildFromWizard, emptyProject } from '../konfigurator/app/web/js/model.js';
 import { parseCircuitsCSV, profileFromDevice, genHASync, genESPHome, applyHASyncMappings, genFiles, secretsMap, validate, slug } from '../konfigurator/app/web/js/gen.js';
 import { generateAutoProposal } from '../konfigurator/app/web/js/auto.js';
+import { buildAiSelection } from '../konfigurator/app/web/js/wdrozenie.js';
 
 let n = 0; const t = (name, fn) => { fn(); n++; console.log(`ok  ${name}`); };
 t('przykładowy projekt bez błędów', () => assert.deepEqual(validate(sampleProject()).filter((x) => x.level === 'error'), []));
@@ -103,5 +104,28 @@ t('import z HA zapisuje ha_id piętra i nie duplikuje go przy ponownym imporcie'
   const second = generateAutoProposal({ ...args, project: first.project });
   assert.equal(second.project.floors.filter((f) => f.name === 'Piętro').length, 1);
   assert.equal(second.project.areas.filter((a) => a.name === 'Sypialnia').length, 1);
+});
+t('AI: zastosowanie wybranych zmian usuwa obwód i czyści odwołania przycisków', () => {
+  const base = sampleProject();
+  const proposal = structuredClone(base);
+  proposal.circuits = proposal.circuits.filter((c) => c.id !== 'r1_o01');
+  for (const inp of proposal.inputs) for (const g of ['single', 'double', 'hold']) {
+    if (String(inp[g] || '').split(':')[1] === 'r1_o01') inp[g] = '';
+  }
+  proposal.circuits[0].name = 'Zmieniona nazwa';
+  const items = [
+    { collection: 'circuits', key: 'r1_o01', kind: 'removed', label: 'Obwód' },
+    { collection: 'circuits', key: proposal.circuits[0].id, kind: 'changed', label: 'Obwód' },
+    { collection: 'inputs', key: 'r1:in_01', kind: 'changed', label: 'Wejście' },
+  ];
+  // Usunięcie obwodu wybrane, zmiana wejścia NIE — odwołanie i tak musi zniknąć.
+  const sel = buildAiSelection(base, proposal, items, new Set([0, 1]));
+  assert.equal(sel.circuits.some((c) => c.id === 'r1_o01'), false);
+  assert.equal(sel.inputs.find((i) => i.ctrl === 'r1' && i.ch === 'in_01').single, '');
+  assert.equal(sel.circuits[0].name, 'Zmieniona nazwa');
+  assert.deepEqual(validate(sel).filter((x) => x.level === 'error'), []);
+  // Bez wybrania usunięcia obwód zostaje.
+  const kept = buildAiSelection(base, proposal, items, new Set([1]));
+  assert.equal(kept.circuits.some((c) => c.id === 'r1_o01'), true);
 });
 console.log(`${n} testów OK`);
