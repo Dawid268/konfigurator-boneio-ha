@@ -4,6 +4,11 @@ from __future__ import annotations
 
 import json
 import logging
+import os
+import re
+import secrets
+import time
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -12,6 +17,35 @@ import yaml
 
 _LOG = logging.getLogger("konfigurator.ha")
 AUTOMATION_PREFIX = "ks_"
+MAX_AUTOMATION_BACKUPS = 20
+_AUTOMATION_BACKUP_RE = re.compile(r"^\d{8}-\d{6}-[a-f0-9]+\.json$")
+
+
+def valid_automation_backup_name(filename: str) -> bool:
+    return bool(filename) and "/" not in filename and "\\" not in filename and bool(_AUTOMATION_BACKUP_RE.match(filename))
+
+
+def _write_automation_backup_file(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        path.parent.chmod(0o700)
+    except OSError:
+        pass
+    tmp = path.parent / f".{path.name}.{uuid.uuid4().hex}.tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(text.encode("utf-8"))
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
 
 
 class HAError(Exception):
@@ -21,10 +55,12 @@ class HAError(Exception):
 class HA:
     """Thin client. base_url is e.g. http://supervisor/core (add-on) or http://homeassistant.local:8123."""
 
-    def __init__(self, base_url: str | None, token: str | None, config_dir: Path):
+    def __init__(self, base_url: str | None, token: str | None, config_dir: Path,
+                 automation_backup_dir: Path | None = None):
         self.base = (base_url or "").rstrip("/")
         self.token = token
         self.config_dir = config_dir
+        self.automation_backup_dir = automation_backup_dir
 
     @property
     def available(self) -> bool:
@@ -225,17 +261,121 @@ class HA:
             log += await self.push_automations(s, payload.get("automations", ""))
         return log
 
+    async def _automation_config(self, s: aiohttp.ClientSession, aid: str) -> dict | None:
+        try:
+            data = await self.rest(s, "GET", f"config/automation/config/{aid}")
+        except HAError:
+            return None
+        return data if isinstance(data, dict) else None
+
+    def _save_automation_backup(self, configs: dict[str, Any]) -> str | None:
+        """Persist configs of ks_ automations about to change/be deleted. Raises HAError on failure."""
+        if self.automation_backup_dir is None or not configs:
+            return None
+        try:
+            ts = time.strftime("%Y%m%d-%H%M%S")
+            self.automation_backup_dir.mkdir(parents=True, exist_ok=True)
+            filename = ""
+            path = self.automation_backup_dir / "placeholder.json"
+            for _ in range(100):
+                filename = f"{ts}-{secrets.token_hex(3)}.json"
+                path = self.automation_backup_dir / filename
+                if not path.exists():
+                    break
+            record = {"time": ts, "automations": configs}
+            _write_automation_backup_file(path, json.dumps(record, ensure_ascii=False, indent=1))
+            # Retention: keep the newest MAX_AUTOMATION_BACKUPS automatic copies.
+            files = sorted(
+                (p for p in self.automation_backup_dir.glob("*.json") if valid_automation_backup_name(p.name)),
+                key=lambda p: (p.stat().st_mtime, p.name), reverse=True)
+            for old in files[MAX_AUTOMATION_BACKUPS:]:
+                try:
+                    old.unlink()
+                except OSError:
+                    pass
+        except OSError as e:
+            raise HAError(f"Nie udało się zapisać kopii automatyzacji ks_ przed synchronizacją ({e})") from e
+        return filename
+
+    def list_automation_backups(self) -> list[dict]:
+        if self.automation_backup_dir is None or not self.automation_backup_dir.exists():
+            return []
+        out: list[dict] = []
+        try:
+            paths = sorted(
+                (p for p in self.automation_backup_dir.glob("*.json") if valid_automation_backup_name(p.name)),
+                key=lambda p: (p.stat().st_mtime, p.name), reverse=True)
+        except OSError:
+            return []
+        for path in paths:
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+                ids = sorted(data.get("automations", {}).keys()) if isinstance(data.get("automations"), dict) else []
+                when = data.get("time", path.name[:15])
+            except (OSError, ValueError):
+                ids, when = [], path.name[:15]
+            out.append({"filename": path.name, "time": when, "ids": ids, "count": len(ids)})
+        return out
+
+    async def restore_automation_backup(self, filename: str) -> list[str]:
+        """Re-post the ks_ automations stored in a backup taken before a sync."""
+        if not valid_automation_backup_name(filename):
+            raise ValueError("Nieprawidłowa nazwa kopii automatyzacji")
+        if self.automation_backup_dir is None:
+            raise HAError("Brak katalogu kopii automatyzacji")
+        path = self.automation_backup_dir / filename
+        if not path.is_file():
+            raise FileNotFoundError(filename)
+        try:
+            path.resolve().relative_to(self.automation_backup_dir.resolve())
+        except ValueError as e:
+            raise ValueError("Nieprawidłowa ścieżka kopii automatyzacji") from e
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as e:
+            raise HAError(f"Uszkodzona kopia automatyzacji: {e}") from e
+        configs = data.get("automations") if isinstance(data, dict) else None
+        if not isinstance(configs, dict):
+            raise HAError("Uszkodzona kopia automatyzacji: brak sekcji automations")
+        restored: list[str] = []
+        async with aiohttp.ClientSession() as s:
+            for aid in sorted(configs):
+                await self.rest(s, "POST", f"config/automation/config/{aid}", configs[aid])
+                restored.append(aid)
+        return restored
+
     async def push_automations(self, s: aiohttp.ClientSession, automations_yaml: str) -> list[str]:
         items = yaml.safe_load(automations_yaml or "") or []
         wanted = {a["id"]: a for a in items if isinstance(a, dict) and a.get("id")}
         log = []
+        states = await self.rest(s, "GET", "states")
+        existing_ks = [
+            str(st["attributes"]["id"]) for st in states
+            if st.get("entity_id", "").startswith("automation.")
+            and str(st.get("attributes", {}).get("id", "")).startswith(AUTOMATION_PREFIX)
+        ]
+        stale = [aid for aid in existing_ks if aid not in wanted]
+
+        # Save the current config of every ks_ automation this sync will change or delete.
+        to_backup: dict[str, Any] = {}
+        for aid in existing_ks:
+            current = await self._automation_config(s, aid)
+            if current is None:
+                continue
+            if aid in wanted:
+                def canon(cfg: dict) -> str:
+                    return json.dumps({k: v for k, v in cfg.items() if k != "id"}, sort_keys=True, default=str)
+                if canon(current) == canon(wanted[aid]):
+                    continue
+            to_backup[aid] = current
+        backup_name = self._save_automation_backup(to_backup)
+        if backup_name:
+            log.append(f"Kopia automatyzacji ks_ zapisana przed synchronizacją: {backup_name} ({len(to_backup)})")
+
         for aid, conf in wanted.items():
             await self.rest(s, "POST", f"config/automation/config/{aid}", conf)
         if wanted:
             log.append(f"Automatyzacje zapisane: {len(wanted)} (prefiks {AUTOMATION_PREFIX})")
-        states = await self.rest(s, "GET", "states")
-        stale = [st["attributes"]["id"] for st in states if st["entity_id"].startswith("automation.")
-                 and str(st.get("attributes", {}).get("id", "")).startswith(AUTOMATION_PREFIX) and st["attributes"]["id"] not in wanted]
         for aid in stale:
             await self.rest(s, "DELETE", f"config/automation/config/{aid}")
         if stale:

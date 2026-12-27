@@ -34,6 +34,7 @@ export async function follow(jobId, onLines, timeoutMs = 0) {
   const startTime = Date.now();
   for (;;) {
     if (timeoutMs > 0 && Date.now() - startTime > timeoutMs) {
+      try { await api.del(`api/jobs/${jobId}`); } catch { /* best effort: ask the server to stop the job */ }
       return 'timeout';
     }
     const st = await api.get(`api/jobs/${jobId}?since=${since}`);

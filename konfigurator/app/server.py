@@ -33,7 +33,7 @@ from typing import Any
 
 from aiohttp import web
 
-from .ha import HA, HAError
+from .ha import HA, HAError, valid_automation_backup_name
 from .ai import get_ai_config, generate_project, PROVIDERS as AI_PROVIDERS, strip_secrets
 
 _LOG = logging.getLogger("konfigurator")
@@ -49,6 +49,15 @@ JOB_TIMEOUT_S = 20 * 60  # 20 minutes max for any ESPHome job
 MAX_PROJECT_BACKUPS = 50
 MAX_ESPHOME_BACKUPS = 20
 BACKUP_RETENTION_DAYS = 30
+# Reasons that always create a fresh, restorable copy (no deduplication):
+# a copy of the state before a deploy / restore / replacement, and explicit manual copies.
+FORCE_BACKUP_REASONS = {"before-deploy", "before-restore", "before-replace", "manual"}
+# Project backup filenames: <date>-<time>-<reason>-[<hash>-]<suffix>.json. The reason may
+# contain hyphens/underscores (before-save, before-deploy, before-restore, before-replace).
+PROJECT_BACKUP_RE = re.compile(r"^\d{8}-\d{6}-[A-Za-z0-9][A-Za-z0-9_-]*\.json$")
+_PROJECT_REASON_RE = re.compile(r"^[a-z0-9][a-z0-9_-]*$")
+# ESPHome backup directory names: old <date>-<time>, new <date>-<time>-<unique suffix>.
+ESPHOME_BACKUP_RE = re.compile(r"^\d{8}-\d{6}(?:-[A-Za-z0-9]+)*$")
 
 # Security: patterns to redact from logs
 SECRET_PATTERNS = [
@@ -90,11 +99,16 @@ class Settings:
     def esphome_backup_dir(self) -> Path:
         return self.esphome_dir / ".konfigurator-kopie"
 
+    @property
+    def ha_automation_backup_dir(self) -> Path:
+        return self.data_dir / "ha-automation-backups"
+
 
 @dataclass
 class Job:
     id: str
     title: str
+    node: str | None = None
     lines: list[str] = field(default_factory=list)
     status: str = "running"  # running | ok | error
     started: float = field(default_factory=time.time)
@@ -112,48 +126,150 @@ class Job:
 
 
 # ---------------------------------------------------------------- backups
-def create_project_backup(s: Settings, project: dict, reason: str = "auto") -> str | None:
-    """Create a backup of the project, returning the backup filename."""
-    s.project_backup_dir.mkdir(parents=True, exist_ok=True)
-    
-    # Create backup with timestamp and reason
+def _ensure_private_dir(path: Path, mode: int = 0o700) -> None:
+    """Create a directory (0700 by default) and tighten permissions if it already exists."""
+    path.mkdir(parents=True, exist_ok=True)
+    try:
+        path.chmod(mode)
+    except OSError:
+        pass
+
+
+def _atomic_write_bytes(path: Path, data: bytes, mode: int = 0o600) -> None:
+    """Write bytes atomically (temp file in the same directory + rename) with fixed permissions."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.parent / f".{path.name}.{uuid.uuid4().hex}.tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.chmod(tmp, mode)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
+
+
+def _atomic_write_text(path: Path, text: str, mode: int = 0o600) -> None:
+    _atomic_write_bytes(path, text.encode("utf-8"), mode)
+
+
+def _project_content_hash(project: dict) -> str:
+    return hashlib.sha256(json.dumps(project, sort_keys=True).encode()).hexdigest()[:8]
+
+
+def _backup_reason_of(path: Path) -> str:
+    """Reason recorded in a project backup file, falling back to parsing its filename."""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            reason = data.get("_backup_reason")
+            if isinstance(reason, str) and reason:
+                return reason
+    except (OSError, ValueError):
+        pass
+    parts = path.name[:-5].split("-") if path.name.endswith(".json") else path.name.split("-")
+    # <date>-<time>-<reason...>-<hash>[-<suffix>]: drop trailing hex-only hash/suffix segments
+    middle = parts[2:]
+    while len(middle) > 1 and re.fullmatch(r"[a-f0-9]{6,}", middle[-1]):
+        middle.pop()
+    return "-".join(middle) if middle else "unknown"
+
+
+def _valid_project_backup_name(filename: str) -> bool:
+    return bool(filename) and "/" not in filename and "\\" not in filename and bool(PROJECT_BACKUP_RE.match(filename))
+
+
+def _plain_project(data: dict) -> dict:
+    return {k: v for k, v in data.items() if k not in ("_backup_time", "_backup_reason")}
+
+
+def create_project_backup(s: Settings, project: dict, reason: str = "auto", protect: Any = ()) -> str | None:
+    """Create a backup of the project, returning the backup filename.
+
+    Important reasons (FORCE_BACKUP_REASONS) always create a new unique copy, even when an
+    identical one exists. Other reasons (frequent autosave) are deduplicated against the
+    newest existing backup only. Raises OSError/ValueError on failure — callers that require
+    the copy must abort their operation then.
+    """
+    if not _PROJECT_REASON_RE.match(reason or ""):
+        raise ValueError(f"Nieprawidłowy powód kopii: {reason!r}")
+    _ensure_private_dir(s.backup_dir)
+    _ensure_private_dir(s.project_backup_dir)
+
+    plain = _plain_project(project)
+    content_hash = _project_content_hash(plain)
+
+    # Frequent-autosave path: skip only when the newest existing backup already
+    # holds exactly this content. Important operations always create a fresh copy.
+    if reason not in FORCE_BACKUP_REASONS:
+        existing = sorted(
+            (p for p in s.project_backup_dir.glob("*.json") if p.is_file()),
+            key=lambda p: (p.stat().st_mtime, p.name), reverse=True,
+        )
+        if existing:
+            try:
+                newest_data = json.loads(existing[0].read_text(encoding="utf-8"))
+                if isinstance(newest_data, dict) and _project_content_hash(_plain_project(newest_data)) == content_hash:
+                    return None
+            except (OSError, ValueError):
+                pass
+
     ts = time.strftime("%Y%m%d-%H%M%S")
-    # Hash the project to avoid duplicate backups
-    content = json.dumps(project, sort_keys=True)
-    content_hash = hashlib.sha256(content.encode()).hexdigest()[:8]
-    filename = f"{ts}-{reason}-{content_hash}.json"
-    backup_path = s.project_backup_dir / filename
-    
-    # Check if identical backup exists recently (within last hour)
-    for existing in s.project_backup_dir.glob("*.json"):
-        if existing.name.endswith(f"-{content_hash}.json"):
-            # Same content, skip backup
-            return None
-    
-    # Redact API keys from backup for extra safety (they're in the main project anyway)
-    backup_data = {
-        **project,
-        "_backup_time": ts,
-        "_backup_reason": reason,
-    }
-    backup_path.write_text(json.dumps(backup_data, ensure_ascii=False, indent=1), encoding="utf-8")
-    
-    # Cleanup old backups
-    cleanup_old_backups(s.project_backup_dir, MAX_PROJECT_BACKUPS, BACKUP_RETENTION_DAYS)
-    
+    backup_data = {**plain, "_backup_time": ts, "_backup_reason": reason}
+    text = json.dumps(backup_data, ensure_ascii=False, indent=1)
+    filename = ""
+    backup_path = s.project_backup_dir / "placeholder.json"
+    for _ in range(100):
+        # Unique suffix: two copies in the same second never collide.
+        filename = f"{ts}-{reason}-{content_hash}-{secrets.token_hex(3)}.json"
+        backup_path = s.project_backup_dir / filename
+        if not backup_path.exists():
+            break
+    else:
+        raise OSError("Nie udało się wygenerować unikalnej nazwy kopii projektu")
+
+    _atomic_write_text(backup_path, text, 0o600)
+
+    protected = {filename} | {Path(str(p)).name for p in (protect or ())}
+    cleanup_old_backups(s.project_backup_dir, MAX_PROJECT_BACKUPS, BACKUP_RETENTION_DAYS, protected=protected)
+
     return filename
 
 
-def cleanup_old_backups(backup_dir: Path, max_count: int, max_age_days: int) -> None:
-    """Remove old backups exceeding count or age limits."""
+def cleanup_old_backups(backup_dir: Path, max_count: int, max_age_days: int, protected: Any = None) -> None:
+    """Remove old automatic backups exceeding count/age limits.
+
+    Never removes: manual backups, the newest backup, or names in ``protected``
+    (e.g. the just-created copy or the copy currently being restored).
+    """
     if not backup_dir.exists():
         return
-    
-    backups = sorted(backup_dir.glob("*.json"), key=lambda p: p.stat().st_mtime, reverse=True)
+    protected_names = {Path(str(p)).name for p in (protected or ())}
+    try:
+        backups = sorted(
+            (p for p in backup_dir.glob("*.json") if p.is_file()),
+            key=lambda p: (p.stat().st_mtime, p.name), reverse=True,
+        )
+    except OSError:
+        return
+    if not backups:
+        return
+    if backups:
+        protected_names.add(backups[0].name)  # newest copy is always kept
+    eligible = [b for b in backups if b.name not in protected_names and _backup_reason_of(b) != "manual"]
     cutoff_time = time.time() - max_age_days * 86400
-    
-    for i, backup in enumerate(backups):
-        if i >= max_count or backup.stat().st_mtime < cutoff_time:
+    for i, backup in enumerate(eligible):
+        try:
+            expired = backup.stat().st_mtime < cutoff_time
+        except OSError:
+            continue
+        if i >= max_count or expired:
             try:
                 backup.unlink()
             except OSError:
@@ -181,13 +297,18 @@ def list_project_backups(s: Settings) -> list[dict]:
         except (OSError, ValueError):
             continue
     
-    return backups[:MAX_PROJECT_BACKUPS]
+    # Newest MAX entries, plus any (retention-protected) manual copies beyond that.
+    result = backups[:MAX_PROJECT_BACKUPS]
+    seen = {b["filename"] for b in result}
+    result.extend(b for b in backups[MAX_PROJECT_BACKUPS:] if b["reason"] == "manual" and b["filename"] not in seen)
+    return result
 
 
 def get_project_backup(s: Settings, filename: str) -> dict | None:
     """Load a specific backup, with security validation."""
-    # Security: validate filename to prevent path traversal
-    if not re.match(r'^[0-9]{8}-[0-9]{6}-[a-z]+-[a-f0-9]+\.json$', filename):
+    # Security: validate filename to prevent path traversal. Reasons may contain
+    # hyphens (before-save/-deploy/-restore/-replace); all existing copies stay readable.
+    if not _valid_project_backup_name(filename):
         return None
     
     path = s.project_backup_dir / filename
@@ -210,23 +331,134 @@ def get_project_backup(s: Settings, filename: str) -> dict | None:
         return None
 
 
-def list_esphome_backups(s: Settings) -> list[dict]:
-    """List ESPHome configuration backups."""
+def _esphome_backup_dirs(s: Settings) -> list[Path]:
+    """All ESPHome backup directories (old and new naming), newest first."""
     if not s.esphome_backup_dir.exists():
         return []
-    
+    try:
+        dirs = [d for d in s.esphome_backup_dir.iterdir() if d.is_dir() and ESPHOME_BACKUP_RE.match(d.name)]
+    except OSError:
+        return []
+    return sorted(dirs, key=lambda p: (p.stat().st_mtime, p.name), reverse=True)
+
+
+def _backup_yaml_files(backup_path: Path) -> list[str]:
+    """YAML files stored in a backup, as paths relative to the backup dir (incl. konfigurator/)."""
+    out = []
+    for f in backup_path.rglob("*.yaml"):
+        if f.is_file():
+            out.append(f.relative_to(backup_path).as_posix())
+    return sorted(out)
+
+
+def _read_esphome_manifest(backup_path: Path) -> dict | None:
+    manifest = backup_path / "manifest.json"
+    if not manifest.is_file():
+        return None
+    try:
+        data = json.loads(manifest.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _protected_esphome_backups(s: Settings, dirs_desc: list[Path] | None = None) -> set[str]:
+    """Dirnames retention must never delete: the newest, the oldest (first copies of
+    hand-written files usually live there), and the earliest backup holding each
+    hand-written (non-generated, non-konfigurator) file."""
+    dirs = dirs_desc if dirs_desc is not None else _esphome_backup_dirs(s)
+    if not dirs:
+        return set()
+    protected = {dirs[0].name, dirs[-1].name}
+    seen_hand: set[str] = set()
+    for path in reversed(dirs):  # oldest first
+        for rel in _backup_yaml_files(path):
+            if rel in seen_hand or rel.startswith("konfigurator/"):
+                continue
+            try:
+                head = (path / rel).read_text(encoding="utf-8", errors="replace")[:400]
+            except OSError:
+                continue
+            if GENERATED_MARK not in head:
+                seen_hand.add(rel)
+                protected.add(path.name)
+    return protected
+
+
+def _snapshot_esphome_files(s: Settings, rel_paths: list[str], project_backup: str | None = None) -> tuple[str, list[str], list[str]]:
+    """Copy the current state of ``rel_paths`` into a new unique backup directory.
+
+    Returns (dirname, existed, missing) and writes manifest.json describing the pre-state:
+    ``files`` existed and were copied; ``created`` did not exist (an operation creates them).
+    Raises OSError after removing the partial backup.
+    """
+    _ensure_private_dir(s.esphome_backup_dir)
+    dirname = ""
+    backup_path = s.esphome_backup_dir / "placeholder"
+    for _ in range(100):
+        dirname = f"{time.strftime('%Y%m%d-%H%M%S')}-{secrets.token_hex(3)}"
+        backup_path = s.esphome_backup_dir / dirname
+        if not backup_path.exists():
+            break
+    else:
+        raise OSError("Nie udało się wygenerować unikalnej nazwy kopii ESPHome")
+    existed: list[str] = []
+    missing: list[str] = []
+    try:
+        _ensure_private_dir(backup_path)
+        for rel in rel_paths:
+            if not SAFE_PATH.match(rel):
+                raise web.HTTPBadRequest(text=f"Niedozwolona ścieżka: {rel!r}")
+            src = s.esphome_dir / rel
+            if src.is_file():
+                dst = backup_path / rel
+                _ensure_private_dir(dst.parent)
+                shutil.copy2(src, dst)
+                try:
+                    dst.chmod(0o600)
+                except OSError:
+                    pass
+                existed.append(rel)
+            else:
+                missing.append(rel)
+        manifest = {
+            "version": 1,
+            "time": dirname,
+            "files": existed,
+            "created": missing,
+            "project_backup": project_backup,
+        }
+        _atomic_write_text(backup_path / "manifest.json", json.dumps(manifest, ensure_ascii=False, indent=1), 0o600)
+    except BaseException:
+        shutil.rmtree(backup_path, ignore_errors=True)
+        raise
+    return dirname, existed, missing
+
+
+def _esphome_backup_relpath(s: Settings, dirname: str) -> str:
+    return str((s.esphome_backup_dir / dirname).relative_to(s.config_dir))
+
+
+def list_esphome_backups(s: Settings) -> list[dict]:
+    """List ESPHome configuration backups (old and new names, incl. konfigurator/*.yaml)."""
     backups = []
-    for path in sorted(s.esphome_backup_dir.iterdir(), key=lambda p: p.stat().st_mtime, reverse=True):
-        if path.is_dir() and re.match(r'^\d{8}-\d{6}$', path.name):
-            files = list(path.glob("*.yaml"))
-            backups.append({
-                "dirname": path.name,
-                "time": f"{path.name[:4]}-{path.name[4:6]}-{path.name[6:8]} {path.name[9:11]}:{path.name[11:13]}:{path.name[13:15]}",
-                "files": [f.name for f in files],
-                "file_count": len(files),
-            })
-    
-    return backups[:MAX_ESPHOME_BACKUPS]
+    for path in _esphome_backup_dirs(s):
+        files = _backup_yaml_files(path)
+        manifest = _read_esphome_manifest(path)
+        backups.append({
+            "dirname": path.name,
+            "time": f"{path.name[:4]}-{path.name[4:6]}-{path.name[6:8]} {path.name[9:11]}:{path.name[11:13]}:{path.name[13:15]}",
+            "files": files,
+            "file_count": len(files),
+            "has_manifest": manifest is not None,
+            "created": manifest.get("created", []) if manifest else [],
+            "project_backup": manifest.get("project_backup") if manifest else None,
+        })
+    result = backups[:MAX_ESPHOME_BACKUPS]
+    seen = {b["dirname"] for b in result}
+    protected = _protected_esphome_backups(s)
+    result.extend(b for b in backups[MAX_ESPHOME_BACKUPS:] if b["dirname"] in protected and b["dirname"] not in seen)
+    return result
 
 
 # ---------------------------------------------------------------- files
@@ -304,55 +536,69 @@ def plan_files(s: Settings, files: list[dict], secrets: dict[str, str]) -> list[
     return out
 
 
-def apply_files(s: Settings, files: list[dict], secrets: dict[str, str], force: list[str]) -> dict:
+def apply_files(s: Settings, files: list[dict], secrets: dict[str, str], force: list[str], project_backup: str | None = None) -> dict:
     plan = {p["path"]: p for p in plan_files(s, files, secrets)}
     blocked = [p for p, v in plan.items() if v["foreign"] and p not in force]
     if blocked:
         raise web.HTTPConflict(text=json.dumps({"blocked": blocked}), content_type="application/json")
-    backup = s.esphome_backup_dir / time.strftime("%Y%m%d-%H%M%S")
-    written = []
-    for f in files:
-        if plan[f["path"]]["status"] == "same":
-            continue
-        target = safe_target(s.esphome_dir, f["path"])
-        target.parent.mkdir(parents=True, exist_ok=True)
-        if target.exists():
-            (backup / f["path"]).parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(target, backup / f["path"])
-        target.write_text(f["content"], encoding="utf-8")
-        written.append(f["path"])
+
     sec_path = s.esphome_dir / "secrets.yaml"
-    old = sec_path.read_text(encoding="utf-8") if sec_path.exists() else ""
-    new, changed = merge_secrets(old, secrets)
-    if changed:
-        s.esphome_dir.mkdir(parents=True, exist_ok=True)
-        if sec_path.exists():
-            backup.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(sec_path, backup / "secrets.yaml")
-        sec_path.write_text(new, encoding="utf-8")
+    old_sec = sec_path.read_text(encoding="utf-8") if sec_path.exists() else ""
+    new_sec, sec_changed = merge_secrets(old_sec, secrets)
+
+    targets = [f["path"] for f in files if plan[f["path"]]["status"] != "same"]
+    rel_paths = targets + (["secrets.yaml"] if sec_changed else [])
+
+    backup_dirname: str | None = None
+    if rel_paths:
+        # Snapshot the full pre-state first; if that fails nothing is written.
+        try:
+            backup_dirname, _, _ = _snapshot_esphome_files(s, rel_paths, project_backup=project_backup)
+        except web.HTTPException:
+            raise
+        except OSError as e:
+            raise web.HTTPInternalServerError(
+                text=f"Nie udało się utworzyć kopii zapasowej plików ESPHome — zapis przerwany, pliki bez zmian ({e})") from e
+
+    written = []
+    content_by_path = {f["path"]: f["content"] for f in files}
+    for rel in targets:
+        target = safe_target(s.esphome_dir, rel)
+        try:
+            mode = target.stat().st_mode & 0o777 if target.exists() else 0o644
+        except OSError:
+            mode = 0o644
+        _atomic_write_text(target, content_by_path[rel], mode)
+        written.append(rel)
+    if sec_changed:
+        _atomic_write_text(sec_path, new_sec, 0o600)
         written.append("secrets.yaml")
-    
-    # Cleanup old ESPHome backups
-    cleanup_esphome_backups(s)
-    
-    return {"written": written, "backup": str(backup.relative_to(s.config_dir)) if backup.exists() else None}
+
+    if backup_dirname:
+        cleanup_esphome_backups(s, protected={backup_dirname})
+
+    return {
+        "written": written,
+        "backup": _esphome_backup_relpath(s, backup_dirname) if backup_dirname else None,
+        "project_backup": project_backup,
+    }
 
 
-def cleanup_esphome_backups(s: Settings) -> None:
-    """Remove old ESPHome configuration backups."""
+def cleanup_esphome_backups(s: Settings, protected: Any = None) -> None:
+    """Remove old ESPHome backups, keeping the newest, the just-created/source copies
+    named in ``protected``, and the earliest copies of hand-written files."""
     if not s.esphome_backup_dir.exists():
         return
-    
-    backups = sorted(
-        [d for d in s.esphome_backup_dir.iterdir() if d.is_dir() and re.match(r'^\d{8}-\d{6}$', d.name)],
-        key=lambda p: p.stat().st_mtime,
-        reverse=True
-    )
-    
+    backups = _esphome_backup_dirs(s)
+    keep = _protected_esphome_backups(s, backups) | {Path(str(p)).name for p in (protected or ())}
+    eligible = [b for b in backups if b.name not in keep]
     cutoff_time = time.time() - BACKUP_RETENTION_DAYS * 86400
-    
-    for i, backup in enumerate(backups):
-        if i >= MAX_ESPHOME_BACKUPS or backup.stat().st_mtime < cutoff_time:
+    for i, backup in enumerate(eligible):
+        try:
+            expired = backup.stat().st_mtime < cutoff_time
+        except OSError:
+            continue
+        if i >= MAX_ESPHOME_BACKUPS or expired:
             try:
                 shutil.rmtree(backup)
             except OSError:
@@ -360,37 +606,65 @@ def cleanup_esphome_backups(s: Settings) -> None:
 
 
 def restore_esphome_backup(s: Settings, dirname: str) -> dict:
-    """Restore ESPHome files from a backup."""
-    # Security: validate dirname
-    if not re.match(r'^\d{8}-\d{6}$', dirname):
+    """Restore ESPHome files from a backup (old or new naming, incl. konfigurator/*.yaml).
+
+    With a manifest (new backups) files created by the original write are removed and the
+    previous contents restored. Without one (legacy backups) stored YAML files are copied back.
+    A snapshot of the current state is taken first; if it fails, nothing is changed.
+    Restoring files does not upload firmware to any controller.
+    """
+    if not ESPHOME_BACKUP_RE.match(dirname or "") or "/" in dirname or "\\" in dirname:
         raise web.HTTPBadRequest(text="Nieprawidłowa nazwa kopii zapasowej")
-    
+
     backup_path = s.esphome_backup_dir / dirname
     if not backup_path.exists() or not backup_path.is_dir():
         raise web.HTTPNotFound(text="Kopia zapasowa nie istnieje")
-    
-    # Ensure path is within backup directory
+
     try:
         backup_path.resolve().relative_to(s.esphome_backup_dir.resolve())
     except ValueError:
         raise web.HTTPBadRequest(text="Nieprawidłowa ścieżka")
-    
-    # Create a new backup before restoring
-    current_backup = s.esphome_backup_dir / time.strftime("%Y%m%d-%H%M%S")
-    restored = []
-    
-    for backup_file in backup_path.glob("*.yaml"):
-        target = s.esphome_dir / backup_file.name
-        if target.exists():
-            current_backup.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(target, current_backup / backup_file.name)
-        shutil.copy2(backup_file, target)
-        restored.append(backup_file.name)
-    
+
+    manifest = _read_esphome_manifest(backup_path)
+    stored = [rel for rel in _backup_yaml_files(backup_path) if SAFE_PATH.match(rel)]
+    manifest_files = [p for p in (manifest.get("files", []) if manifest else []) if isinstance(p, str) and SAFE_PATH.match(p)]
+    manifest_created = [p for p in (manifest.get("created", []) if manifest else []) if isinstance(p, str) and SAFE_PATH.match(p)]
+    affected = sorted(set(stored) | set(manifest_files) | set(manifest_created))
+
+    current_backup: str | None = None
+    if affected:
+        try:
+            current_backup, _, _ = _snapshot_esphome_files(
+                s, affected, project_backup=(manifest.get("project_backup") if manifest else None))
+        except web.HTTPException:
+            raise
+        except OSError as e:
+            raise web.HTTPInternalServerError(
+                text=f"Nie udało się utworzyć kopii bieżących plików przed przywróceniem — przywracanie przerwane ({e})") from e
+
+    removed: list[str] = []
+    for rel in manifest_created:
+        target = safe_target(s.esphome_dir, rel)
+        if target.is_file():
+            target.unlink()
+            removed.append(rel)
+
+    restored: list[str] = []
+    for rel in stored:
+        target = safe_target(s.esphome_dir, rel)
+        data = (backup_path / rel).read_bytes()
+        _atomic_write_bytes(target, data, 0o600 if rel == "secrets.yaml" else 0o644)
+        restored.append(rel)
+
+    if current_backup:
+        cleanup_esphome_backups(s, protected={dirname, current_backup})
+
     return {
         "restored": restored,
+        "removed": removed,
         "from": dirname,
-        "current_backup": str(current_backup.relative_to(s.config_dir)) if current_backup.exists() else None
+        "current_backup": _esphome_backup_relpath(s, current_backup) if current_backup else None,
+        "project_backup": manifest.get("project_backup") if manifest else None,
     }
 
 
@@ -415,7 +689,7 @@ def create_app(s: Settings, ingress_only: bool = False) -> web.Application:
 
     app = web.Application(client_max_size=8 * 1024 * 1024, middlewares=[security_middleware])
     jobs: dict[str, Job] = {}
-    ha = HA(s.ha_url, s.ha_token, s.config_dir)
+    ha = HA(s.ha_url, s.ha_token, s.config_dir, automation_backup_dir=s.ha_automation_backup_dir)
     routes = web.RouteTableDef()
     project_file = s.data_dir / "projekt.json"
 
@@ -424,6 +698,27 @@ def create_app(s: Settings, ingress_only: bool = False) -> web.Application:
             return await request.json()
         except ValueError as e:
             raise web.HTTPBadRequest(text="Niepoprawny JSON") from e
+
+    def require_project_backup(reason: str, protect: Any = (), when: str = "operacji") -> str | None:
+        """Create a required backup of the current project file.
+
+        Returns the backup filename, or None when there is no project yet.
+        Raises a readable 500 (and callers must not change any data) if the
+        current project cannot be read or the backup cannot be written.
+        """
+        if not project_file.exists():
+            return None
+        try:
+            current = json.loads(project_file.read_text(encoding="utf-8"))
+            return create_project_backup(s, current, reason, protect=protect)
+        except (OSError, ValueError) as e:
+            _LOG.error("Backup %s failed before %s: %s", reason, when, e)
+            raise web.HTTPInternalServerError(
+                text=f"Nie udało się utworzyć kopii zapasowej projektu przed {when} — operacja przerwana, dane bez zmian ({e})") from e
+
+    def write_project_file(data: dict) -> None:
+        s.data_dir.mkdir(parents=True, exist_ok=True)
+        _atomic_write_text(project_file, json.dumps(data, ensure_ascii=False, indent=1), 0o600)
 
     @routes.get("/api/status")
     async def status(_: web.Request) -> web.Response:
@@ -444,20 +739,25 @@ def create_app(s: Settings, ingress_only: bool = False) -> web.Application:
     async def put_project(request: web.Request) -> web.Response:
         data = await body(request)
         validate_project(data)
-        
+
         s.data_dir.mkdir(parents=True, exist_ok=True)
-        
-        # Create backup of existing project before overwriting
+
         if project_file.exists():
+            # Unchanged content needs no new copy and must never block the save.
             try:
                 old_data = json.loads(project_file.read_text(encoding="utf-8"))
-                create_project_backup(s, old_data, "before-save")
-            except (OSError, ValueError):
-                pass
-        
-        tmp = project_file.with_suffix(".tmp")
-        tmp.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
-        tmp.replace(project_file)
+            except (OSError, ValueError) as e:
+                raise web.HTTPInternalServerError(
+                    text=f"Nie udało się odczytać obecnego projektu przed zapisem — zapis przerwany, dane bez zmian ({e})") from e
+            unchanged = isinstance(old_data, dict) and _project_content_hash(_plain_project(old_data)) == _project_content_hash(data)
+            if not unchanged:
+                # A failed required backup aborts the save; the project stays untouched.
+                require_project_backup("before-save", when="zapisem projektu")
+
+        try:
+            write_project_file(data)
+        except OSError as e:
+            raise web.HTTPInternalServerError(text=f"Nie udało się zapisać projektu ({e})") from e
         return web.json_response({"ok": True, "saved": time.time()})
 
     # ---- Backup endpoints
@@ -477,9 +777,14 @@ def create_app(s: Settings, ingress_only: bool = False) -> web.Application:
     async def create_backup(request: web.Request) -> web.Response:
         if not project_file.exists():
             raise web.HTTPNotFound(text="Brak projektu do zapisania")
-        data = json.loads(project_file.read_text(encoding="utf-8"))
-        filename = create_project_backup(s, data, "manual")
+        filename = require_project_backup("manual", when="utworzeniem kopii ręcznej")
         return web.json_response({"created": filename})
+
+    @routes.post("/api/backups/projects/before-replace")
+    async def backup_before_replace(_: web.Request) -> web.Response:
+        """Copy the current project before the UI replaces it (auto setup / AI / wizard)."""
+        filename = require_project_backup("before-replace", when="zastąpieniem projektu")
+        return web.json_response({"created": filename, "exists": project_file.exists()})
 
     @routes.post("/api/backups/projects/{filename}/restore")
     async def restore_backup(request: web.Request) -> web.Response:
@@ -488,24 +793,21 @@ def create_app(s: Settings, ingress_only: bool = False) -> web.Application:
         if backup is None:
             raise web.HTTPNotFound(text="Kopia zapasowa nie istnieje")
         
-        # Create backup of current project before restoring
-        if project_file.exists():
-            try:
-                old_data = json.loads(project_file.read_text(encoding="utf-8"))
-                create_project_backup(s, old_data, "before-restore")
-            except (OSError, ValueError):
-                pass
-        
-        # Restore
-        s.data_dir.mkdir(parents=True, exist_ok=True)
-        project_file.write_text(json.dumps(backup, ensure_ascii=False, indent=1), encoding="utf-8")
+        # Copy the current project first (never deleting the copy we restore from);
+        # if that fails, abort without touching the project.
+        require_project_backup("before-restore", protect={filename}, when="przywróceniem kopii")
+
+        try:
+            write_project_file(backup)
+        except OSError as e:
+            raise web.HTTPInternalServerError(text=f"Nie udało się przywrócić kopii projektu ({e})") from e
         return web.json_response({"restored": filename})
 
     @routes.delete("/api/backups/projects/{filename}")
     async def delete_backup(request: web.Request) -> web.Response:
         filename = request.match_info["filename"]
-        # Security: validate filename
-        if not re.match(r'^[0-9]{8}-[0-9]{6}-[a-z]+-[a-f0-9]+\.json$', filename):
+        # Security: validate filename (hyphenated reasons such as before-save are valid)
+        if not _valid_project_backup_name(filename):
             raise web.HTTPBadRequest(text="Nieprawidłowa nazwa pliku")
         
         path = s.project_backup_dir / filename
@@ -538,33 +840,64 @@ def create_app(s: Settings, ingress_only: bool = False) -> web.Application:
     @routes.post("/api/apply")
     async def apply(request: web.Request) -> web.Response:
         d = await body(request)
-        
-        # Create project backup before applying changes
-        if project_file.exists():
-            try:
-                project_data = json.loads(project_file.read_text(encoding="utf-8"))
-                create_project_backup(s, project_data, "before-deploy")
-            except (OSError, ValueError):
-                pass
-        
-        return web.json_response(apply_files(s, d.get("files", []), d.get("secrets", {}), d.get("force", [])))
+
+        # Guaranteed project copy before deploying; linked from the ESPHome backup manifest.
+        # If it fails, nothing is written.
+        project_backup = require_project_backup("before-deploy", when="wdrożeniem plików")
+
+        return web.json_response(apply_files(
+            s, d.get("files", []), d.get("secrets", {}), d.get("force", []), project_backup=project_backup))
 
     # ---- ESPHome jobs
+    async def _terminate_proc(proc: asyncio.subprocess.Process) -> None:
+        if proc.returncode is not None:
+            return
+        try:
+            proc.terminate()
+        except ProcessLookupError:
+            return
+        try:
+            await asyncio.wait_for(proc.wait(), timeout=5)
+        except (asyncio.TimeoutError, TimeoutError):
+            try:
+                proc.kill()
+            except ProcessLookupError:
+                pass
+            await proc.wait()
+
     async def run_job(job: Job, *args: str) -> None:
         job.add("$ esphome " + " ".join(args))
+        deadline = job.started + JOB_TIMEOUT_S
         try:
             job.proc = await asyncio.create_subprocess_exec(
                 s.esphome_bin, *args, cwd=s.esphome_dir, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
                 env={**os.environ, "PYTHONUNBUFFERED": "1", "ESPHOME_NO_COLOR": "1"})
             assert job.proc.stdout
-            async for raw in job.proc.stdout:
-                if job.is_timed_out():
-                    job.proc.terminate()
+            while True:
+                remaining = deadline - time.time()
+                if remaining <= 0:
+                    await _terminate_proc(job.proc)
                     job.add("[TIMEOUT - przekroczono limit czasu]")
                     job.status = "error"
                     return
+                try:
+                    # Independent of output: a silent process is timed out at the deadline.
+                    raw = await asyncio.wait_for(job.proc.stdout.readline(), timeout=remaining)
+                except (asyncio.TimeoutError, TimeoutError):
+                    await _terminate_proc(job.proc)
+                    job.add("[TIMEOUT - przekroczono limit czasu]")
+                    job.status = "error"
+                    return
+                if not raw:
+                    break
                 job.add(re.sub(r"\x1b\[[0-9;]*m", "", raw.decode("utf-8", "replace")))
-            rc = await job.proc.wait()
+            try:
+                rc = await asyncio.wait_for(job.proc.wait(), timeout=max(0.1, deadline - time.time() + 5))
+            except (asyncio.TimeoutError, TimeoutError):
+                await _terminate_proc(job.proc)
+                job.add("[TIMEOUT - przekroczono limit czasu]")
+                job.status = "error"
+                return
             job.status = "ok" if rc == 0 else "error"
             job.add(f"[koniec, kod {rc}]")
         except FileNotFoundError:
@@ -574,8 +907,10 @@ def create_app(s: Settings, ingress_only: bool = False) -> web.Application:
             job.status = "error"
             job.add(f"Błąd: {e}")
 
-    def start(title: str, *args: str) -> web.Response:
-        job = Job(uuid.uuid4().hex[:12], title)
+    def start(title: str, *args: str, node: str | None = None) -> web.Response:
+        if node and any(j.node == node and j.status == "running" for j in jobs.values()):
+            raise web.HTTPConflict(text=f"Zadanie dla sterownika {node} już trwa — poczekaj na jego zakończenie")
+        job = Job(uuid.uuid4().hex[:12], title, node=node)
         jobs[job.id] = job
         asyncio.get_running_loop().create_task(run_job(job, *args))
         return web.json_response({"job": job.id})
@@ -588,7 +923,8 @@ def create_app(s: Settings, ingress_only: bool = False) -> web.Application:
 
     @routes.post("/api/esphome/validate/{node}")
     async def validate(request: web.Request) -> web.Response:
-        return start(f"Sprawdzenie {request.match_info['node']}", "config", node_file(request))
+        node = request.match_info["node"]
+        return start(f"Sprawdzenie {node}", "config", node_file(request), node=node)
 
     @routes.post("/api/esphome/install/{node}")
     async def install(request: web.Request) -> web.Response:
@@ -600,7 +936,7 @@ def create_app(s: Settings, ingress_only: bool = False) -> web.Application:
             raise web.HTTPBadRequest(text="Niepoprawny adres")
         if len(device) > 100:
             raise web.HTTPBadRequest(text="Adres jest zbyt długi")
-        return start(f"Wgrywanie {request.match_info['node']}", "run", f, "--no-logs", "--device", device)
+        return start(f"Wgrywanie {request.match_info['node']}", "run", f, "--no-logs", "--device", device, node=request.match_info["node"])
 
     @routes.get("/api/jobs/{id}")
     async def job_get(request: web.Request) -> web.Response:
@@ -608,7 +944,7 @@ def create_app(s: Settings, ingress_only: bool = False) -> web.Application:
         if not job:
             raise web.HTTPNotFound()
         since = int(request.query.get("since", 0))
-        return web.json_response({"status": job.status, "title": job.title, "lines": job.lines[since:], "next": len(job.lines)})
+        return web.json_response({"status": job.status, "title": job.title, "node": job.node, "lines": job.lines[since:], "next": len(job.lines)})
 
     @routes.delete("/api/jobs/{id}")
     async def job_stop(request: web.Request) -> web.Response:
@@ -679,12 +1015,30 @@ def create_app(s: Settings, ingress_only: bool = False) -> web.Application:
                                         inp["ha_device_id"] = mapping["ha_device_id"]
                                         changed = True
                 if changed:
-                    project_file.write_text(json.dumps(project, ensure_ascii=False, indent=1), encoding="utf-8")
+                    _atomic_write_text(project_file, json.dumps(project, ensure_ascii=False, indent=1), 0o600)
                     _LOG.info("Persisted %d device mappings to project", len(mappings_to_save))
             
             return web.json_response({"log": clean_log})
         except HAError as e:
             raise web.HTTPBadGateway(text=str(e)) from e
+
+    @routes.get("/api/ha/automation-backups")
+    async def ha_automation_backups(_: web.Request) -> web.Response:
+        return web.json_response(ha.list_automation_backups())
+
+    @routes.post("/api/ha/automation-backups/{filename}/restore")
+    async def ha_automation_backup_restore(request: web.Request) -> web.Response:
+        need_ha()
+        filename = request.match_info["filename"]
+        if not valid_automation_backup_name(filename):
+            raise web.HTTPBadRequest(text="Nieprawidłowa nazwa kopii automatyzacji")
+        try:
+            restored = await ha.restore_automation_backup(filename)
+        except FileNotFoundError as e:
+            raise web.HTTPNotFound(text="Kopia automatyzacji nie istnieje") from e
+        except HAError as e:
+            raise web.HTTPBadGateway(text=str(e)) from e
+        return web.json_response({"restored": restored, "from": filename})
 
     @routes.get("/api/ha/entities/{node}")
     async def ha_entities(request: web.Request) -> web.Response:

@@ -631,8 +631,9 @@ export function vDeploy(ctx) {
   const planHtml = D.plan ? `<table class="tbl plan"><tbody>${D.plan.map((f) => `<tr><td><code>${h(f.path)}</code></td><td><span class="tag ${f.status === 'same' ? 'ha' : f.status === 'new' ? 'local' : 'ha_first'}">${{ same: 'bez zmian', new: 'nowy', changed: 'zmiana' }[f.status]}</span>
     ${f.foreign ? '<span class="tag err">plik pisany ręcznie</span>' : ''}</td><td>${f.diff ? `<details><summary>różnice</summary><pre class="code">${h(f.diff)}</pre></details>` : ''}</td></tr>`).join('')}</tbody></table>` : '';
   const ha = D.haDevices;
+  const installDis = (dis || errs.length || !server.esphome) ? ' disabled' : '';
   const ctrlRows = p.controllers.map((c) => { const inHa = ha && findHa(ha, c); return `<tr><td><b>${h(c.name)}</b><br><small class="meta">${h(c.node)} · ${h(ctrlHost(c))}</small></td>
-    <td><button class="btn small" data-act="d-validate" data-n="${h(c.node)}"${dis}>Sprawdź</button> <button class="btn small" data-act="d-install" data-n="${h(c.node)}"${dis || (server.esphome ? '' : ' disabled')}>Wgraj</button>
+    <td><button class="btn small" data-act="d-validate" data-n="${h(c.node)}"${dis}>Sprawdź</button> <button class="btn small" data-act="d-install" data-n="${h(c.node)}"${installDis}>Wgraj</button>
       <button class="btn small ghost" data-act="d-test" data-n="${h(c.node)}" title="Test wyjść">Test</button></td>
     <td>${!server.ha ? '<span class="meta">brak połączenia z HA</span>' : inHa ? '<span class="tag local">w HA</span>' : `<button class="btn small" data-act="d-add" data-n="${h(c.node)}"${dis}>Dodaj do HA</button>`}</td></tr>`; }).join('');
   const addErrHtml = D.addErrors.length ? `<div class="problems">${D.addErrors.map((e) => `<div class="problem" style="--c:var(--warn)">${h(e)}</div>`).join('')}</div>` : '';
@@ -648,7 +649,10 @@ export function vDeploy(ctx) {
       <p class="hint">Pierwsze wgranie trwa kilka minut (kompilacja). Sterownik musi być w sieci; gdy ma dziś inną nazwę, wpisz jego adres IP w ustawieniach sterownika.</p></div>
     <div class="card"><h2>3. Home Assistant</h2><p class="hint">Tworzy brakujące piętra, pokoje i etykiety, przypisuje urządzenia do pokoi i zapisuje automatyzacje z prefiksem <code>ks_</code> (stare z tym prefiksem usuwa, Twoich nie rusza).</p>
       ${addErrHtml}
-      <button class="btn" data-act="d-sync"${dis || (server.ha ? '' : ' disabled')}>Synchronizuj z Home Assistant</button></div></div>
+      <div class="row wrap"><button class="btn" data-act="d-sync"${dis || (server.ha ? '' : ' disabled')}>Synchronizuj z Home Assistant</button>
+      <button class="btn ghost" data-act="d-list-ha-backups"${server.ha ? '' : ' disabled'}>Pokaż kopie automatyzacji ks_</button></div>
+      <div id="ha-backups-list" style="margin-top:8px"></div>
+      <p class="hint">Przed synchronizacją konfigurator zapisuje kopię automatyzacji <code>ks_</code>, które zmieni lub usunie — możesz ją tu przywrócić.</p></div></div>
     <div class="card"><h2>Dziennik</h2><pre class="code log" id="joblog">${h(D.log.join('\n') || 'Tu pojawią się komunikaty.')}</pre></div></div>`;
 }
 
@@ -672,9 +676,9 @@ async function apply(ctx, force = []) {
   D.plan = null; return r;
 }
 
-async function ensureFilesWritten(ctx) {
+async function ensureFilesWritten(ctx, force = []) {
   const pl = await plan(ctx);
-  const foreign = pl.filter((f) => f.foreign).map((f) => f.path);
+  const foreign = pl.filter((f) => f.foreign && !force.includes(f.path)).map((f) => f.path);
   if (foreign.length) {
     const e = new Error(`Zablokowane przez pliki ręczne: ${foreign.join(', ')}`);
     e.blocked = foreign;
@@ -682,9 +686,22 @@ async function ensureFilesWritten(ctx) {
   }
   const changed = pl.filter((f) => f.status !== 'same');
   if (changed.length) {
-    await apply(ctx, []);
+    await apply(ctx, force);
   }
   return pl;
+}
+
+// Copy the server-side project before the UI replaces it wholesale (auto setup / AI / wizard).
+async function backupBeforeReplace(ctx) {
+  if (!server.on) return true;
+  try {
+    await api.post('api/backups/projects/before-replace');
+    return true;
+  } catch (e) {
+    ctx.toast(`Nie udało się utworzyć kopii projektu przed zastąpieniem — przerwano (${e.body || e.message})`);
+    say(`Nie udało się utworzyć kopii przed zastąpieniem projektu — nic nie zastąpiono`);
+    return false;
+  }
 }
 
 const JOB_TIMEOUT_MS = 15 * 60 * 1000; // 15 minutes
@@ -698,7 +715,8 @@ async function job(ctx, kind, node) {
   const st = await follow(id, kind === 'validate' ? (l) => buf.push(...l) : logLines, JOB_TIMEOUT_MS);
   D.job = null;
   if (st === 'timeout') {
-    say(`${kind === 'install' ? 'Wgrywanie' : 'Sprawdzenie'} ${node}: TIMEOUT po ${Math.round((Date.now() - startTime) / 60000)} min`);
+    try { await api.del(`api/jobs/${id}`); } catch { /* best effort */ }
+    say(`${kind === 'install' ? 'Wgrywanie' : 'Sprawdzenie'} ${node}: TIMEOUT po ${Math.round((Date.now() - startTime) / 60000)} min — zatrzymano zadanie`);
     return false;
   }
   if (kind === 'validate' && st !== 'ok') {
@@ -726,22 +744,75 @@ async function addToHa(ctx, c) {
 
 async function sync(ctx) {
   const r = await api.post('api/ha/sync', genHASync(ctx.P()));
-  logLines(r.log.map((x) => `  ${x}`)); say('Home Assistant zsynchronizowany');
+  logLines(r.log.map((x) => `  ${x}`));
+  const missing = r.log.filter((x) => x.includes('nie ma jeszcze w HA'));
+  if (missing.length) say(`Home Assistant zsynchronizowany częściowo — brakuje sterownika w HA: ${missing.join('; ')}`);
+  else say('Home Assistant zsynchronizowany');
+  return r.log;
 }
 
 async function doAll(ctx) {
   const p = ctx.P(); D.log = []; D.addErrors = [];
+  const partial = [];
+  const finishPartial = (msg) => {
+    say(`Wdrożenie częściowe${partial.length ? ` — ${partial.join('; ')}` : ''}${msg ? ` (${msg})` : ''}`);
+    ctx.toast('Wdrożenie zakończone częściowo');
+  };
+
+  const errs = validate(p).filter((x) => x.level === 'error');
+  if (errs.length) {
+    finishPartial('projekt ma błędy walidacji — nic nie zapisano ani nie wgrano');
+    return say(`Popraw błędy w projekcie i spróbuj ponownie: ${errs.map((x) => x.msg).join('; ')}`);
+  }
+
   const pl = await step(ctx, 'Porównuję pliki…', () => plan(ctx));
   const foreign = pl.filter((f) => f.foreign).map((f) => f.path);
-  if (foreign.length && !(await ctx.ask(`<h2>Nadpisać pliki pisane ręcznie?</h2><p>W katalogu ESPHome są już pliki o tych nazwach, ale nie pochodzą z konfiguratora: <b>${foreign.map(ctx.h).join(', ')}</b>. Kopia trafi do <code>.konfigurator-kopie</code>.</p>`))) return say('Przerwano');
+  const toWrite = pl.filter((f) => f.status !== 'same');
+  const summaryFiles = toWrite.length
+    ? `<ul>${toWrite.map((f) => `<li><code>${ctx.h(f.path)}</code> — ${f.status === 'new' ? 'nowy plik' : 'zmiana'}${f.foreign ? ' <b>(plik pisany ręcznie — zostanie nadpisany)</b>' : ''}</li>`).join('')}</ul>`
+    : '<p>Żadne pliki się nie zmienią (wszystkie aktualne).</p>';
+  const summarySteps = [
+    server.esphome
+      ? `Sprawdzenie plików każdego sterownika, potem wgranie na: ${p.controllers.map((c) => ctx.h(c.name)).join(', ') || 'brak sterowników'} (sterowniki zrestartują się).`
+      : 'Brak ESPHome w dodatku — pliki wgraj ręcznie w ESPHome Device Builder; wynik będzie częściowy.',
+    server.ha
+      ? 'Dodanie brakujących sterowników do Home Assistant oraz synchronizacja pięter, pokoi, etykiet i automatyzacji ks_.'
+      : 'Brak połączenia z Home Assistant — krok HA zostanie pominięty; wynik będzie częściowy.',
+  ].join('</li><li>');
+  const confirmed = await ctx.ask(`<h2>Wdrożyć zmiany?</h2>
+    <p><b>Pliki do zapisania:</b></p>${summaryFiles}
+    ${foreign.length ? `<p class="hint warn">Pliki pisane ręcznie (${foreign.map(ctx.h).join(', ')}) zostaną zastąpione; ich kopie trafią do <code>.konfigurator-kopie</code>.</p>` : ''}
+    <p><b>Kolejne kroki:</b></p><ul><li>${summarySteps}</li></ul>
+    <p class="hint">Nic nie zostanie zapisane ani wgrane, dopóki nie potwierdzisz.</p>`);
+  if (!confirmed) return say('Przerwano przed zapisem — nic nie zapisano ani nie wgrano');
+
   await step(ctx, 'Zapisuję pliki…', () => apply(ctx, foreign));
+
   if (server.esphome) {
-    for (const c of p.controllers) if (!(await step(ctx, `Sprawdzam ${c.name}…`, () => job(ctx, 'validate', c.node)))) return say('Popraw błędy w projekcie i spróbuj ponownie');
-    if (await ctx.ask(`<h2>Wgrać na sterowniki?</h2><p>Sterowniki (${p.controllers.map((c) => ctx.h(c.name)).join(', ')}) zrestartują się — na kilka sekund wyjścia mogą się wyłączyć. Pierwsza kompilacja trwa kilka minut.</p>`)) {
-      for (const c of p.controllers) if (!(await step(ctx, `Wgrywam ${c.name}…`, () => job(ctx, 'install', c.node)))) return say(`Nie udało się wgrać ${c.name} — sprawdź adres w ustawieniach sterownika`);
-    } else say('Pominięto wgrywanie');
-  } else say('Brak ESPHome w dodatku — wgraj pliki w ESPHome Device Builder (Install → Wirelessly)');
-  if (!server.ha) return say('Brak połączenia z HA — pomijam ten krok');
+    for (const c of p.controllers) {
+      if (!(await step(ctx, `Sprawdzam ${c.name}…`, () => job(ctx, 'validate', c.node)))) {
+        partial.push(`nieudane sprawdzenie ${c.name}`);
+        finishPartial();
+        return say('Popraw błędy w projekcie i spróbuj ponownie');
+      }
+    }
+    for (const c of p.controllers) {
+      if (!(await step(ctx, `Wgrywam ${c.name}…`, () => job(ctx, 'install', c.node)))) {
+        partial.push(`nieudane wgranie ${c.name}`);
+        finishPartial();
+        return say(`Nie udało się wgrać ${c.name} — sprawdź adres w ustawieniach sterownika`);
+      }
+    }
+  } else {
+    partial.push('pominięto wgrywanie — brak ESPHome w dodatku');
+    say('Brak ESPHome w dodatku — wgraj pliki w ESPHome Device Builder (Install → Wirelessly)');
+  }
+
+  if (!server.ha) {
+    partial.push('pomijam synchronizację HA — brak połączenia z Home Assistant');
+    finishPartial();
+    return;
+  }
   const devs = await step(ctx, 'Sprawdzam Home Assistant…', haDevices);
   let allAdded = true;
   for (const c of p.controllers) {
@@ -750,13 +821,16 @@ async function doAll(ctx) {
       if (!ok) allAdded = false;
     }
   }
-  await step(ctx, 'Synchronizuję HA…', () => sync(ctx));
+  if (!allAdded || D.addErrors.length) partial.push(`nie dodano do HA: ${D.addErrors.length} sterowników`);
+  const syncLog = await step(ctx, 'Synchronizuję HA…', () => sync(ctx));
+  const missingInHa = (syncLog || []).filter((x) => x.includes('nie ma jeszcze w HA'));
+  if (missingInHa.length) partial.push(`brak sterownika w HA podczas synchronizacji: ${missingInHa.join('; ')}`);
   await haDevices();
-  if (allAdded && D.addErrors.length === 0) {
+
+  if (partial.length === 0) {
     say('Gotowe ✔'); ctx.toast('Wdrożenie zakończone');
   } else {
-    say(`Gotowe z uwagami — ${D.addErrors.length} sterowników nie dodano do HA`);
-    ctx.toast('Wdrożenie zakończone z uwagami');
+    finishPartial();
   }
 }
 
@@ -850,8 +924,8 @@ export function onClick(ctx, b) {
       if (!D.autoProposal) return ctx.toast('Brak propozycji'), true;
       ctx.ask(`<h2>Zastosować propozycję?</h2>
         <p>Obecny projekt zostanie zastąpiony automatycznie wygenerowaną konfiguracją. Możesz to cofnąć przyciskiem „Cofnij".</p>
-        <p class="hint">Szczegóły możesz zmienić później na zakładkach Rozdzielnica i Przyciski.</p>`).then((ok) => {
-        if (ok && D.autoProposal) {
+        <p class="hint">Szczegóły możesz zmienić później na zakładkach Rozdzielnica i Przyciski.</p>`).then(async (ok) => {
+        if (ok && D.autoProposal && await backupBeforeReplace(ctx)) {
           ctx.setProject(D.autoProposal);
           D.autoProposal = null;
           ctx.toast('Projekt utworzony');
@@ -883,8 +957,8 @@ export function onClick(ctx, b) {
         <details><summary><b>Przyciski (${p.inputs.filter(i => i.kind !== 'unused').length})</b></summary>
         <table class="tbl" style="font-size:12px;margin:8px 0"><thead><tr><th>Sterownik</th><th>Wejście</th><th>Nazwa</th><th>Pokój</th><th>Przypisany</th></tr></thead>
         <tbody>${inputsTable || '<tr><td colspan="5">Brak przycisków</td></tr>'}</tbody></table></details>
-        <p class="hint" style="margin-top:12px">Obecny projekt zostanie zastąpiony. Możesz to cofnąć przyciskiem „Cofnij".</p>`).then((ok) => {
-        if (ok && D.autoProposal) {
+        <p class="hint" style="margin-top:12px">Obecny projekt zostanie zastąpiony. Możesz to cofnąć przyciskiem „Cofnij".</p>`).then(async (ok) => {
+        if (ok && D.autoProposal && await backupBeforeReplace(ctx)) {
           ctx.setProject(D.autoProposal);
           D.autoProposal = null;
           ctx.toast('Projekt utworzony — możesz go teraz edytować');
@@ -939,15 +1013,60 @@ export function onClick(ctx, b) {
       await apply(ctx, foreign);
     }); return true;
     case 'd-validate': run(`Sprawdzam ${b.dataset.n}…`, async () => {
-      try { await ensureFilesWritten(ctx); } catch (e) { if (e.blocked) { say(`Zablokowane przez: ${e.blocked.join(', ')}`); return; } throw e; }
-      await job(ctx, 'validate', b.dataset.n);
+      const node = b.dataset.n;
+      const pl = await plan(ctx);
+      const changed = pl.filter((f) => f.status !== 'same');
+      const foreign = pl.filter((f) => f.foreign).map((f) => f.path);
+      if (changed.length) {
+        const ok = await ctx.ask(`<h2>Zapisać pliki przed sprawdzeniem?</h2>
+          <p>Sprawdzenie sterownika <b>${ctx.h(node)}</b> używa plików zapisanych w katalogu ESPHome. Zmienione pliki: <b>${changed.map((f) => ctx.h(f.path)).join(', ')}</b>.</p>
+          ${foreign.length ? `<p class="hint warn">Pliki pisane ręcznie (${foreign.map(ctx.h).join(', ')}) zostaną nadpisane (z kopią w <code>.konfigurator-kopie</code>).</p>` : ''}
+          <p class="hint">Bez potwierdzenia plików nie nadpisujemy.</p>`);
+        if (!ok) { say(`Sprawdzenie ${node} anulowane — plików nie zapisano`); return; }
+      }
+      try { await ensureFilesWritten(ctx, foreign); } catch (e) { if (e.blocked) { say(`Zablokowane przez: ${e.blocked.join(', ')}`); return; } throw e; }
+      await job(ctx, 'validate', node);
     }); return true;
     case 'd-install': run(`Wgrywam ${b.dataset.n}…`, async () => {
-      try { await ensureFilesWritten(ctx); } catch (e) { if (e.blocked) { say(`Zablokowane przez: ${e.blocked.join(', ')}`); return; } throw e; }
-      await job(ctx, 'install', b.dataset.n);
+      const node = b.dataset.n;
+      const errs = validate(ctx.P()).filter((x) => x.level === 'error');
+      if (errs.length) {
+        say(`Nie można wgrać ${node} — projekt ma błędy walidacji: ${errs.map((x) => x.msg).join('; ')}`);
+        ctx.toast('Najpierw popraw błędy walidacji projektu');
+        return;
+      }
+      const c = ctx.P().controllers.find((x) => x.node === node);
+      const pl = await plan(ctx);
+      const changed = pl.filter((f) => f.status !== 'same');
+      const foreign = pl.filter((f) => f.foreign).map((f) => f.path);
+      const ok = await ctx.ask(`<h2>Wgrać na sterownik ${ctx.h(c?.name || node)}?</h2>
+        <p>${changed.length ? `Najpierw zapisane zostaną zmienione pliki: <b>${changed.map((f) => ctx.h(f.path)).join(', ')}</b>.` : 'Pliki w katalogu ESPHome są już aktualne.'}
+        ${foreign.length ? `<span class="hint warn">Pliki pisane ręcznie (${foreign.map(ctx.h).join(', ')}) zostaną nadpisane.</span>` : ''}</p>
+        <p>Sterownik (<code>${ctx.h(c ? ctrlHost(c) : node)}</code>) zrestartuje się — na kilka sekund wyjścia mogą się wyłączyć. Pierwsza kompilacja trwa kilka minut.</p>`);
+      if (!ok) { say(`Wgrywanie ${node} anulowane — nic nie wgrano`); return; }
+      try { await ensureFilesWritten(ctx, foreign); } catch (e) { if (e.blocked) { say(`Zablokowane przez: ${e.blocked.join(', ')}`); return; } throw e; }
+      await job(ctx, 'install', node);
     }); return true;
     case 'd-add': run('Dodaję do HA…', async () => { await addToHa(ctx, ctx.P().controllers.find((c) => c.node === b.dataset.n)); await haDevices(); }); return true;
     case 'd-sync': run('Synchronizuję HA…', () => sync(ctx)); return true;
+    case 'd-list-ha-backups': {
+      const list = document.getElementById('ha-backups-list');
+      if (!list) return true;
+      list.innerHTML = '<p class="hint">Ładowanie…</p>';
+      api.get('api/ha/automation-backups').then((backups) => {
+        list.innerHTML = backups.length
+          ? `<table class="tbl"><thead><tr><th>Data</th><th>Automatyzacje</th><th></th></tr></thead><tbody>${backups.map((bk) => `<tr><td><small>${ctx.h(bk.time)}</small></td><td>${ctx.h(bk.ids.join(', '))}</td><td><button class="btn small" data-act="d-restore-ha-backup" data-f="${ctx.h(bk.filename)}">Przywróć</button></td></tr>`).join('')}</tbody></table>`
+          : '<p class="hint">Brak kopii automatyzacji ks_.</p>';
+      }).catch((e) => { list.innerHTML = `<p class="hint err">Błąd: ${ctx.h(e.body || e.message)}</p>`; });
+      return true;
+    }
+    case 'd-restore-ha-backup': {
+      const filename = b.dataset.f;
+      ctx.ask(`<h2>Przywrócić kopię automatyzacji ks_?</h2><p>Automatyzacje zapisane w kopii <b>${ctx.h(filename)}</b> zostaną wysłane do Home Assistant. Nie zmienia to pozostałych automatyzacji ani nie wgrywa firmware na sterowniki.</p>`).then((ok) => {
+        if (ok) api.post(`api/ha/automation-backups/${filename}/restore`).then((r) => { say(`Przywrócono automatyzacje ks_: ${r.restored.join(', ')}`); ctx.toast('Przywrócono kopię automatyzacji'); }).catch((e) => { say(`Błąd przywracania kopii automatyzacji: ${e.body || e.message}`); ctx.toast('Nie udało się przywrócić kopii automatyzacji'); });
+      });
+      return true;
+    }
     case 'd-all': doAll(ctx).catch((e) => { D.busy = ''; say(`Błąd: ${e.body || e.message}`); ctx.render(); }); return true;
     case 'd-stop': if (D.job) api.del(`api/jobs/${D.job}`); return true;
     case 'd-test': {
@@ -1118,8 +1237,11 @@ export function onClick(ctx, b) {
     }
     case 's-restore-esphome': {
       const dirname = b.dataset.d;
-      ctx.ask(`<h2>Przywrócić pliki ESPHome?</h2><p>Pliki z kopii <b>${ctx.h(dirname)}</b> zastąpią obecne. Obecne pliki zostaną najpierw skopiowane.</p>`).then((ok) => {
-        if (ok) api.post(`api/backups/esphome/${dirname}/restore`).then((r) => ctx.toast(`Przywrócono: ${r.restored.join(', ')}`)).catch((e) => ctx.toast(`Błąd: ${e.message}`));
+      const linked = b.dataset.p;
+      ctx.ask(`<h2>Przywrócić pliki ESPHome?</h2><p>Pliki z kopii <b>${ctx.h(dirname)}</b> zastąpią obecne (pliki utworzone przez tamten zapis zostaną usunięte). Obecne pliki zostaną najpierw skopiowane.</p>
+        ${linked ? `<p class="hint">Ta kopia jest powiązana z kopią projektu <b>${ctx.h(linked)}</b> — aby przywrócić spójny stan, przywróć ją osobno z listy kopii projektu.</p>` : ''}
+        <p class="hint warn">Przywrócenie plików nie wgrywa firmware na sterownik — sterownik nadal działa z wgranym wcześniej oprogramowaniem.</p>`).then((ok) => {
+        if (ok) api.post(`api/backups/esphome/${dirname}/restore`).then((r) => ctx.toast(`Przywrócono pliki (bez wgrywania firmware): ${r.restored.join(', ')}${r.removed?.length ? `; usunięto: ${r.removed.join(', ')}` : ''}`)).catch((e) => ctx.toast(`Błąd: ${e.body || e.message}`));
       });
       return true;
     }
@@ -1154,8 +1276,8 @@ export function onClick(ctx, b) {
           <p>${ctx.h(r.summary)}</p>
           <div style="background:var(--bg2);padding:12px;border-radius:8px;margin:12px 0">${preview}</div>
           <details><summary>Szczegóły (JSON)</summary><pre class="code" style="max-height:200px;overflow:auto;font-size:11px">${ctx.h(JSON.stringify(p, null, 2))}</pre></details>
-          <p class="hint">Możesz projekt zatwierdzić lub wrócić i zmodyfikować opis.</p>`).then((ok) => {
-          if (ok && D.aiPreview?.project) {
+          <p class="hint">Możesz projekt zatwierdzić lub wrócić i zmodyfikować opis.</p>`).then(async (ok) => {
+          if (ok && D.aiPreview?.project && await backupBeforeReplace(ctx)) {
             ctx.setProject(D.aiPreview.project);
             D.aiPreview = null;
             ctx.toast('Projekt utworzony przez AI');
@@ -1197,8 +1319,8 @@ export function onClick(ctx, b) {
     case 'ai-apply': {
       if (!D.aiPreview) return ctx.toast('Brak podglądu do zastosowania'), true;
       const projectToApply = D.aiPreview.project || D.aiPreview;
-      ctx.ask(`<h2>Zastosować projekt z AI?</h2><p>Obecny projekt zostanie zastąpiony. Możesz to cofnąć przyciskiem „Cofnij".</p>`).then((ok) => {
-        if (ok && projectToApply) {
+      ctx.ask(`<h2>Zastosować projekt z AI?</h2><p>Obecny projekt zostanie zastąpiony. Możesz to cofnąć przyciskiem „Cofnij".</p>`).then(async (ok) => {
+        if (ok && projectToApply && await backupBeforeReplace(ctx)) {
           ctx.setProject(projectToApply);
           D.aiPreview = null;
           ctx.toast('Projekt zastosowany');
@@ -1248,16 +1370,19 @@ async function showEsphomeBackups(ctx) {
       list.innerHTML = '<p class="hint">Brak kopii zapasowych plików ESPHome.</p>';
       return;
     }
-    list.innerHTML = `<table class="tbl"><thead><tr><th>Data</th><th>Pliki</th><th></th></tr></thead><tbody>
-      ${backups.map((b) => `<tr><td><small>${ctx.h(b.time)}</small></td><td>${ctx.h(b.files.join(', '))}</td>
-        <td><button class="btn small" data-act="s-restore-esphome" data-d="${ctx.h(b.dirname)}">Przywróć</button></td></tr>`).join('')}
-    </tbody></table>`;
+    list.innerHTML = `<table class="tbl"><thead><tr><th>Data</th><th>Pliki</th><th>Kopia projektu</th><th></th></tr></thead><tbody>
+      ${backups.map((b) => `<tr><td><small>${ctx.h(b.time)}</small></td><td>${ctx.h(b.files.join(', '))}${b.created?.length ? `<br><small class="meta">utworzy ten zapis: ${ctx.h(b.created.join(', '))}</small>` : ''}</td>
+        <td>${b.project_backup ? `<code>${ctx.h(b.project_backup)}</code>` : '<span class="meta">—</span>'}</td>
+        <td><button class="btn small" data-act="s-restore-esphome" data-d="${ctx.h(b.dirname)}" data-p="${ctx.h(b.project_backup || '')}">Przywróć</button></td></tr>`).join('')}
+    </tbody></table>
+    <p class="hint warn">Przywrócenie plików nie wgrywa firmware na sterownik. Aby przywrócić też projekt powiązany z kopią, użyj przycisku „Przywróć” przy tej kopii projektu powyżej.</p>`;
   } catch (e) {
     list.innerHTML = `<p class="hint err">Błąd: ${ctx.h(e.message)}</p>`;
   }
 }
 
-function doBuild(ctx) {
+async function doBuild(ctx) {
+  if (!(await backupBeforeReplace(ctx))) return;
   const { project, warnings } = buildFromWizard({ name: W.name, floors: W.floors, controllers: W.controllers });
   ctx.setProject(project);
   for (const c of W.controllers.filter((x) => x.haEntry)) {
