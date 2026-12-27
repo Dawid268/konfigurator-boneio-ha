@@ -1,11 +1,11 @@
 # Konfigurator boneIO
 
 Panel **boneIO** w pasku bocznym: opisujesz dom, a dodatek przygotowuje ESPHome i Home Assistant.
-Nawigacja prowadzi w pięciu krokach: **1. Start → 2. Pokoje i urządzenia → 3. Automatyzacje →
-4. Wdrożenie → 5. Mój dom** (pasek postępu podpowiada następny krok). Widoki szczegółowe —
-Rozdzielnica, Pokoje, Przyciski, a w trybie zaawansowanym także Obwody i Eksport — są w pasku
-pod nawigacją. Przełącznik trybu prosty/zaawansowany jest w górnym pasku; na telefonie znajdziesz
-go w menu **Projekt**.
+Nawigacja prowadzi w pięciu krokach: **Start → Pokoje i urządzenia → Automatyzacje →
+Wdrożenie → Mój dom**. Widoki szczegółowe — Rozdzielnica, Pokoje, Przyciski, Kopie i Asystent AI,
+a w trybie zaawansowanym także Obwody i Eksport — są w tym samym pasku nawigacji, obok kroków
+i podpowiedzi następnego kroku. Przełącznik trybu prosty/zaawansowany jest w górnym pasku; na
+telefonie znajdziesz go w menu **Projekt**.
 
 ## Nowy dom albo istniejąca instalacja
 
@@ -13,12 +13,13 @@ go w menu **Projekt**.
   i dopasuj liczby świateł, gniazd, rolet i przycisków, wybierz model sterownika — sterowniki
   już dodane do Home Assistant pojawią się na liście, dodasz je przyciskiem *Użyj* (z zachowaniem
   klucza API). Potem *Wygeneruj propozycję*.
-- **Istniejąca instalacja:** w panelu **Szybka konfiguracja** na karcie Start zeskanuj katalog
-  `esphome/` albo wklej plik YAML boneIO — konfigurator importuje prawdziwe wyjścia, wejścia
-  i akcje przycisków (także między sterownikami), z oryginalnymi identyfikatorami. Import tylko
-  uzupełnia projekt; nic nie jest nadpisywane bez podglądu.
-- Ręcznie projekt zbudujesz w kreatorze poniżej na karcie Start albo klikając zaciski na
-  Rozdzielnicy. Przykładowy dom jest tylko do podglądu i nie zapisuje się jako Twój projekt.
+- **Istniejąca instalacja:** w sekcji **Import istniejącej instalacji** na karcie Start zeskanuj
+  katalog `esphome/` albo wklej plik YAML boneIO — konfigurator importuje prawdziwe wyjścia,
+  wejścia i akcje przycisków (także między sterownikami), z oryginalnymi identyfikatorami. Import
+  tylko uzupełnia projekt; nic nie jest nadpisywane bez podglądu.
+- Ręcznie projekt zbudujesz w zwiniętej sekcji **Konfiguracja ręczna** na karcie Start albo
+  klikając zaciski na Rozdzielnicy. Przykładowy dom jest tylko do podglądu i nie zapisuje się
+  jako Twój projekt.
 
 ## Automatyczna konfiguracja i podgląd zmian
 

@@ -1,4 +1,5 @@
 import { test, expect } from '@playwright/test';
+import { existsSync, rmSync } from 'node:fs';
 
 const BASE_URL = 'http://localhost:8099';
 
@@ -187,20 +188,33 @@ test.describe('Tryb standalone', () => {
 });
 
 test.describe('Automatyczna konfiguracja', () => {
-  test('panel Szybka konfiguracja jest widoczny', async ({ page }) => {
-    await page.request.delete(`${BASE_URL}/api/project`).catch(() => {});
-    await page.goto(BASE_URL);
-    await page.click('text=Start');
-    await page.waitForTimeout(500);
-    
-    // Check that quick setup panel is visible (heading, not the hint text)
-    const quickSetup = page.locator('h2:has-text("Szybka konfiguracja")');
-    await expect(quickSetup).toBeVisible({ timeout: 5000 });
-    
-    // Check status items are shown (use more specific selectors)
+  test('ekran Start: jeden proces rozpoczęcia, import i ręczny edytor zwijany', async ({ page }) => {
+    // Pusty projekt: serwer nie ma endpointu DELETE /api/project, więc jak w etap5
+    // usuwamy plik projektu testowego i czyścimy localStorage przed nawigacją.
+    const projFile = '/tmp/ks-e2e/data/projekt.json';
+    if (existsSync(projFile)) rmSync(projFile);
+    await page.addInitScript(() => { try { localStorage.clear(); } catch { /* ignore */ } });
+    await page.goto(`${BASE_URL}/#start`);
+    await expect(page.locator('#first-start')).toBeVisible({ timeout: 10000 });
+
+    // Jeden proces: nie ma osobnego panelu „Szybka konfiguracja” ani karty szybkiego dostępu.
+    await expect(page.locator('h2:has-text("Szybka konfiguracja")')).toHaveCount(0);
+    await expect(page.locator('h2:has-text("Szybki dostęp")')).toHaveCount(0);
+    // Import istniejącej instalacji jest dostępny od razu (zwijany nagłówek widoczny).
+    await expect(page.locator('#start-import > summary')).toBeVisible();
+    await expect(page.locator('#start-import > summary')).toContainText('Import istniejącej instalacji');
+
+    // Status wykrywania w jednym wierszu.
     await expect(page.locator('.status-item:has-text("Sterowniki")')).toBeVisible();
     await expect(page.locator('.status-item:has-text("Pokoje")')).toBeVisible();
     await expect(page.locator('.status-item:has-text("Asystent AI")')).toBeVisible();
+
+    // Konfiguracja ręczna jest opcją drugorzędną: zwinięta, otwiera się na żądanie.
+    await expect(page.locator('#manual-details > summary')).toBeVisible();
+    await expect(page.locator('#manual-details > summary')).toContainText('Konfiguracja ręczna');
+    expect(await page.evaluate(() => (document.getElementById('manual-details') as HTMLDetailsElement | null)?.open)).toBe(false);
+    await page.locator('#manual-details > summary').click();
+    await expect(page.locator('#wz')).toBeVisible();
   });
 
   test('API /api/ha/bindings zwraca dokładne powiązania (albo błąd bez HA)', async ({ page }) => {

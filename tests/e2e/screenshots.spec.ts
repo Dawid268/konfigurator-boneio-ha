@@ -123,6 +123,9 @@ test.describe('Screenshots dla dokumentacji', () => {
     await expect(page.locator('[data-ov-input="r1:in_02"] [data-ov-input-state]')).toContainText('pojedyncze naciśnięcie');
     await expect(page.locator('[data-ov-input="r1:in_32"] [data-ov-input-state]')).toHaveText('zamknięte');
     await expect(page.locator('body')).not.toContainText('2026-01-01T');
+    // Panel ostatnich naciśnięć zgodny z wierszami przycisków od pierwszego pobrania.
+    await expect(page.locator('#ov-presses')).toContainText('Salon wejście');
+    await expect(page.locator('#ov-presses')).not.toContainText('Brak wykrytych naciśnięć');
     await page.screenshot({ path: shotPath('screenshot-przeglad.png'), fullPage: true });
 
     await page.setViewportSize({ width: 390, height: 844 });
@@ -130,6 +133,11 @@ test.describe('Screenshots dla dokumentacji', () => {
     await expect(page.locator('[data-ov-circuit="r1_o03"] [data-ov-state]')).toHaveText('włączone', { timeout: 10000 });
     const overflow = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
     expect(overflow).toBeLessThanOrEqual(1);
+    const nameFits = await page.evaluate(() => {
+      const el = document.querySelector('[data-ov-circuit="r1_o04"] .ov-name') as HTMLElement | null;
+      return el ? el.scrollWidth <= el.clientWidth + 1 : false;
+    });
+    expect(nameFits).toBe(true);
     await page.screenshot({ path: shotPath('screenshot-przeglad-mobilny.png'), fullPage: true });
   });
 
@@ -138,6 +146,10 @@ test.describe('Screenshots dla dokumentacji', () => {
     await seedSample(page);
     await page.goto(`${BASE_URL}/#asystent`);
     await expect(page.locator('h1')).toContainText('Asystent AI', { timeout: 10000 });
+    // Kontrolka pliku wygląda jak przycisk aplikacji i jest osiągalna z klawiatury.
+    await expect(page.locator('.file-pick label[for="ai-image"]')).toContainText('Wybierz zdjęcie');
+    await page.locator('#ai-image').focus();
+    await expect(page.locator('#ai-image')).toBeFocused();
     await page.screenshot({ path: shotPath('screenshot-asystent.png'), fullPage: true });
 
     await page.goto(`${BASE_URL}/#wdrozenie`);

@@ -119,8 +119,8 @@ async function buildProposal(ctx) {
   const hasWizardRooms = W.floors.some((f) => (f.rooms || []).some((r) => r.name));
   const hasProjectData = ctx.P().controllers.length > 0 || ctx.P().circuits.length > 0 || ctx.P().areas.length > 0;
   if (!hasWizardRooms && !hasWizardCtrl && !hasFoundCtrl && !imports.some((p) => p?.node) && !hasProjectData) {
-    ctx.toast('Najpierw zaznacz pokoje i wybierz sterownik poniżej');
-    const panel = document.getElementById('first-start') || document.getElementById('wz');
+    ctx.toast('Najpierw zaznacz pokoje i wybierz sterownik');
+    const panel = document.getElementById('first-start') || document.getElementById('start-status');
     panel?.scrollIntoView({ behavior: 'smooth' });
     panel?.querySelector('input[type=checkbox]')?.focus({ preventScroll: true });
     return;
@@ -283,18 +283,17 @@ function aiStatusHtml(ctx) {
   const st = D.aiStatus;
   const prov = st?.provider || ctx.P().settings?.ai?.provider || '';
   if (st?.available) {
-    return `<p class="hint"><span class="tag local">Dostępny</span> Dostawca: <b>${h(st.providers?.[prov]?.name || prov)}</b>.
-      Klucze API sterowników, własne YAML i adresy nigdy nie są wysyłane do dostawcy.</p>`;
+    return `<p class="hint"><span class="tag local">Dostępny</span> Dostawca: <b>${h(st.providers?.[prov]?.name || prov)}</b>. Klucze sterowników nie są wysyłane.</p>`;
   }
   const envKeys = prov ? (st?.providers?.[prov]?.env_keys || []) : [];
   const envHint = envKeys.length
     ? `albo zmienne środowiskowe: ${envKeys.map((k) => `<code>${h(k)}</code>`).join(', ')}`
-    : 'albo zmienne środowiskowe <code>KS_AI_KEY</code> (dowolny dostawca), <code>OPENAI_API_KEY</code> lub <code>ANTHROPIC_API_KEY</code> — zależnie od dostawcy';
-  return `<div class="hint warn" style="margin-bottom:12px"><b>Asystent AI jest opcjonalny i teraz niedostępny</b> —
-    konfigurator działa bez niego (automatyczna konfiguracja i edytory poniżej działają normalnie). Aby włączyć AI:
-    <ol style="margin:6px 0 6px 18px"><li>W opcjach dodatku Home Assistant ustaw <code>ai_provider</code> na <code>meta</code>, <code>openai</code> albo <code>anthropic</code>.</li>
-    <li>Ustaw <code>ai_api_key</code> (klucz wybranego dostawcy), ${envHint}.</li>
-    <li>Zapisz opcje dodatku i odśwież tę stronę — stan zaktualizuje się sam.</li></ol></div>`;
+    : 'albo zmienne środowiskowe <code>KS_AI_KEY</code>, <code>OPENAI_API_KEY</code> lub <code>ANTHROPIC_API_KEY</code>';
+  return `<div class="hint warn" style="margin-bottom:12px"><b>Asystent AI jest wyłączony</b> — konfigurator działa bez niego.
+    <details style="margin-top:6px"><summary><b>Jak włączyć</b></summary>
+    <ol style="margin:6px 0 6px 18px"><li>W opcjach dodatku ustaw <code>ai_provider</code> (<code>meta</code>, <code>openai</code> albo <code>anthropic</code>).</li>
+    <li>Ustaw <code>ai_api_key</code> albo ${envHint}.</li>
+    <li>Zapisz opcje i odśwież stronę.</li></ol></details></div>`;
 }
 
 function aiImageHtml(ctx) {
@@ -306,9 +305,9 @@ function aiImageHtml(ctx) {
       <span class="meta">${h(D.aiImage.name)} · ${kb} KB</span>
       <button class="btn small ghost" data-act="ai-image-remove">✕ Usuń zdjęcie</button></div>`;
   }
-  return `<label class="f"><span>Zdjęcie (opcjonalnie): rozdzielnica lub plan</span>
-    <input type="file" id="ai-image" accept="image/png,image/jpeg,image/webp"></label>
-    <p class="hint">Dozwolone formaty: JPEG, PNG, WebP; maks. 5 MB. Zdjęcie zobaczy tylko wybrany dostawca AI.</p>`;
+  return `<span class="f"><span>Zdjęcie rozdzielnicy lub planu (opcjonalnie)</span>
+    <span class="file-pick"><input type="file" id="ai-image" accept="image/png,image/jpeg,image/webp"><label class="btn" for="ai-image">Wybierz zdjęcie</label><span class="meta">Nie wybrano pliku</span></span></span>
+    <p class="hint">JPEG, PNG lub WebP · maks. 5 MB.</p>`;
 }
 
 function aiPreviewHtml(ctx) {
@@ -351,11 +350,10 @@ function aiPanelHtml(ctx) {
   const options = `<option value="">Z opcji dodatku / wyłączony</option>`
     + Object.entries(providers).map(([k, v]) => `<option value="${h(k)}"${k === selProv ? ' selected' : ''}>${h(v.name || k)}</option>`).join('');
   return `<div class="ai-panel">
-    <p class="hint">Opisz po polsku, co ma powstać albo co zmienić w obecnym projekcie. Najpierw zobaczysz podgląd konkretnych zmian (stara → nowa wartość) —
-    nic nie zmieni się bez Twojej akceptacji. Pominięte przez AI pola i elementy zostają bez zmian; usunięcie propozycja pokazuje osobno.</p>
+    <p class="hint">Opisz, co dodać lub zmienić. Najpierw zobaczysz podgląd — nic nie zmieni się bez zgody.</p>
     ${aiStatusHtml(ctx)}
     <label class="f"><span>Dostawca AI</span><select id="ai-provider" data-set="ai.provider">${options}</select></label>
-    <p class="hint" style="margin:8px 0 4px">Przykładowe polecenia (kliknij, aby wstawić):</p>
+    <p class="hint" style="margin:8px 0 4px">Przykłady (kliknij, aby wstawić):</p>
     <div class="row wrap" style="gap:6px;margin-bottom:10px">${AI_EXAMPLES.map((e, i) =>
       `<button class="btn small ghost" data-act="ai-example" data-i="${i}">💡 ${h(e.label)}</button>`).join('')}</div>
     <label class="f"><span>Opis / polecenie</span>
@@ -369,7 +367,7 @@ function aiPanelHtml(ctx) {
 }
 
 export function vAi(ctx) {
-  return `<h1>Asystent AI</h1><p class="lede">Opcjonalny asystent: tworzy projekt z opisu po polsku albo edytuje obecny — zawsze najpierw pokazuje podgląd zmian do zatwierdzenia.</p>
+  return `<h1>Asystent AI</h1><p class="lede">Opisz zmianę po polsku. Zobaczysz podgląd i zatwierdzisz go przed zapisem.</p>
     <div class="card">${aiPanelHtml(ctx)}</div>`;
 }
 
@@ -638,46 +636,28 @@ export function vStart(ctx) {
           : '<p class="hint">W katalogu ESPHome nie ma plików YAML.</p><button class="btn small" data-act="auto-scan">Skanuj ponownie</button>';
   const profileSelect = !hasAnyCtrl ? `<label class="f" style="max-width:420px"><span>Model sterownika do dodania (nie wykryto żadnego)</span>
       <select id="auto-profile">${PROFILES.map((p) => `<option value="${h(p.id)}"${p.id === 'boneio-gen1-v07' ? ' selected' : ''}>${h(p.label)}</option>`).join('')}</select></label>` : '';
-  const autoSetupHtml = `<div class="card highlight" style="margin-bottom:24px;border-left:4px solid var(--accent)">
-      <h2 style="margin-top:0">⚡ Szybka konfiguracja</h2>
-      <p class="hint" style="margin-bottom:12px">Automatyczna konfiguracja bez AI: uzupełnia obecny projekt danymi z kreatora poniżej, Home Assistant (sterowniki i same pokoje — bez wymyślonych obwodów) oraz zeskanowanymi plikami ESPHome. Najpierw zobaczysz podgląd różnic — nic nie zmieni się bez Twojego zatwierdzenia.</p>
-      <div class="auto-setup-status" style="display:grid;gap:12px;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));margin-bottom:12px">
-        <div class="status-item" style="padding:12px;background:var(--bg2);border-radius:8px">
-          <div style="font-weight:600;margin-bottom:4px">🔌 Sterowniki</div>
-          ${foundUsable ? `<span class="tag local">${foundUsable} w HA</span>` : '<span class="meta">brak w HA (można dodać ręcznie)</span>'}
-        </div>
-        <div class="status-item" style="padding:12px;background:var(--bg2);border-radius:8px">
-          <div style="font-weight:600;margin-bottom:4px">🏠 Pokoje</div>
-          ${D.haAreas?.length ? `<span class="tag local">${D.haAreas.length} w HA</span>` : '<span class="meta">brak w HA (opisz dom poniżej)</span>'}
-        </div>
-        <div class="status-item" style="padding:12px;background:var(--bg2);border-radius:8px">
-          <div style="font-weight:600;margin-bottom:4px">📁 Pliki ESPHome</div>
-          ${server.on ? (filesCount ? `<span class="tag local">${filesCount} plików</span>` : '<span class="meta">brak / nieskanowane</span>') : '<span class="meta">tylko wklejony YAML</span>'}
-        </div>
-        <div class="status-item" style="padding:12px;background:var(--bg2);border-radius:8px">
-          <div style="font-weight:600;margin-bottom:4px">🤖 Asystent AI</div>
-          ${D.aiStatus?.available ? '<span class="tag local">Dostępny</span>' : '<span class="meta">opcjonalny, nieskonfigurowany</span>'}
-        </div>
-      </div>
-      ${!server.on ? '<p class="hint warn">Tryb przeglądarki: działa automatyczna konfiguracja z kreatora i wklejonych plików YAML; skanowanie katalogu i klucze z HA wymagają serwera dodatku.</p>' : ''}
-      ${!server.ha && server.on ? '<p class="hint">Home Assistant jest niedostępny — szybka konfiguracja działa dalej (kreator + pliki ESPHome).</p>' : ''}
-      ${profileSelect}
-      <button class="btn primary big" data-act="auto-setup" style="width:100%;margin-bottom:8px">🚀 Automatyczna konfiguracja</button>
-      <details style="margin-top:10px"><summary><b>Pliki ESPHome do importu</b></summary>
-        <div style="margin-top:8px">${filesHtml}</div>
-        <label class="f" style="margin-top:12px"><span>Albo wklej plik YAML (boneIO / wygenerowany)</span>
-          <textarea id="auto-yaml" rows="4" placeholder="esphome:&#10;  name: boneio-r1&#10;..."></textarea></label>
-        <button class="btn small" data-act="auto-import-paste">Importuj wklejony plik do propozycji</button>
-        ${D.pastedImports?.length ? `<p class="hint">Wklejonych plików w propozycji: ${D.pastedImports.length}</p>` : ''}
-      </details>
-      ${server.on ? `
-        <div style="margin-top:16px;padding-top:16px;border-top:1px solid var(--border)">
-          <div class="row wrap">${D.aiStatus?.available ? '<span class="tag local">AI dostępne</span>' : '<span class="meta">AI opcjonalne — konfigurator działa bez niego</span>'}
-            <span class="grow"></span><a class="btn small" href="#asystent">🤖 Otwórz asystenta AI</a></div>
-          ${D.aiStatus?.available ? '' : '<p class="hint">Aby włączyć: w opcjach dodatku ustaw <code>ai_provider</code> (meta, openai albo anthropic) i <code>ai_api_key</code> albo zmienne środowiskowe — dokładne instrukcje znajdziesz w zakładce „Asystent AI”.</p>'}
-        </div>` : ''}
+  const statusLineHtml = `<div class="start-status-line">
+      <span class="status-item">Sterowniki: ${foundUsable ? `<b>${foundUsable} w HA</b>` : 'brak w HA'}</span>
+      <span class="status-item">Pokoje: ${D.haAreas?.length ? `<b>${D.haAreas.length} w HA</b>` : 'brak w HA'}</span>
+      <span class="status-item">Pliki ESPHome: ${server.on ? (filesCount ? `<b>${filesCount}</b>` : 'brak') : 'skanowanie niedostępne'}</span>
+      <span class="status-item">Asystent AI: ${D.aiStatus?.available ? '<b>dostępny</b>' : 'opcjonalny'}</span>
     </div>`;
-
+  const importHtml = `<details class="start-import" id="start-import"><summary>Import istniejącej instalacji (ESPHome / Home Assistant)</summary>
+      ${!server.on ? '<p class="hint">Skanowanie katalogu działa w dodatku do Home Assistant. Wklej plik YAML poniżej.</p>' : ''}
+      ${server.on && !server.ha ? '<p class="hint">Home Assistant jest niedostępny — import z plików działa dalej.</p>' : ''}
+      ${ctx.firstRun?.() ? '' : foundHtml}
+      ${haAreasBtn ? `<div class="row wrap" style="margin:6px 0">${haAreasBtn}</div>` : ''}
+      <div style="margin-top:8px">${filesHtml}</div>
+      <label class="f" style="margin-top:12px"><span>Albo wklej plik YAML</span>
+        <textarea id="auto-yaml" rows="4" placeholder="esphome:&#10;  name: boneio-r1&#10;..."></textarea></label>
+      <div class="row wrap" style="gap:8px">
+        <button class="btn small" data-act="auto-import-paste">Importuj wklejony plik</button>
+        <button class="btn small ghost" data-act="start-manual">Edytor ręczny</button>
+        <button class="btn small ghost" data-act="start-sample">Przykładowy dom</button>
+      </div>
+      ${D.pastedImports?.length ? `<p class="hint">Wklejonych plików w propozycji: ${D.pastedImports.length}</p>` : ''}
+      <p class="hint">Import uzupełnia propozycję prawdziwymi obwodami z pliku — bez zgadywania. <a href="#asystent">Asystent AI</a> jest opcjonalny.</p>
+    </details>`;
   const guidedRooms = W.floors[0]?.rooms || [];
   const guidedCanGenerate = guidedRooms.some((r) => r.name)
     || W.controllers.length > 0 || foundUsable > 0
@@ -693,44 +673,52 @@ export function vStart(ctx) {
     </div>`;
   }).join('');
   const guidedFoundHtml = foundUsable ? `<p class="hint">Znalezione w Home Assistant — kliknij „Użyj”, aby dodać sterownik do projektu:</p>${(W.found || []).filter((d) => profileFromDevice(d)?.profile && !W.controllers.some((c) => c.haEntry === d.entry_id)).map((d) => `<div class="wz-ctrl"><b>${h(d.name || d.title)}</b><span class="meta">${h(d.model || '?')} · ${h(d.host)}</span><button class="btn small" data-act="w-use" data-e="${h(d.entry_id)}">Użyj</button></div>`).join('')}` : '';
+  const proj = ctx.P();
+  const prErrs = validate(proj).filter((x) => x.level === 'error').length;
+  const hasActions = proj.inputs.some((i) => i.kind === 'button' && (i.single || i.double || i.hold)) || (proj.ruleIR || []).length > 0;
+  const nextStepHtml = prErrs
+    ? `Popraw błędy (${prErrs}), a potem przejdź do <a href="#wdrozenie">Wdrożenie</a>.`
+    : !proj.circuits.length
+      ? `Dodaj urządzenia w zakładce <a href="#sterowniki">Pokoje i urządzenia</a>.`
+      : !hasActions
+        ? `Ustaw przyciski w zakładce <a href="#przyciski">Przyciski</a>.`
+        : `Gotowe — przejdź do <a href="#wdrozenie">Wdrożenie</a>, aby wgrać sterowniki.`;
+  const existingHtml = `<div class="card" id="start-status" style="margin-bottom:24px;border-left:4px solid var(--ok)">
+      <h2 style="margin-top:0">Twój projekt: ${h(proj.name)}</h2>
+      <p style="margin:0">${proj.areas.length} pokoi · ${proj.circuits.length} obwodów · ${proj.inputs.filter((i) => i.kind !== 'unused').length} wejść · ${proj.controllers.length} sterowników</p>
+      <p style="margin:8px 0 0"><b>Następny krok:</b> ${nextStepHtml}</p>
+      ${statusLineHtml}
+      ${profileSelect}
+      <div class="row wrap" style="gap:8px">
+        <button class="btn primary" data-act="auto-setup">Wygeneruj propozycję</button>
+        <button class="btn ghost" data-act="start-manual">Edytor ręczny</button>
+      </div>
+      ${importHtml}
+    </div>`;
   const welcomeHtml = ctx.firstRun?.() ? `<div class="card highlight" id="first-start" style="margin-bottom:24px;border-left:4px solid var(--ok)">
       <h2 style="margin-top:0">Jak zacząć?</h2>
-      <p class="lede" style="margin-bottom:12px">To jest pusty projekt — przykładowy dom nie jest tu wczytany jako Twój. Opisz swój dom w trzech krokach, a konfigurator przygotuje propozycję obwodów i przycisków. Nic nie wymyślamy bez Twojej wiedzy: propozycję najpierw zobaczysz w podglądzie.</p>
+      <p class="hint" style="margin-top:0">Nowy, pusty projekt. Zaznacz pokoje, wybierz sterownik i wygeneruj propozycję — najpierw ją zobaczysz, nic nie zapiszemy bez zgody.</p>
+      ${statusLineHtml}
       <h3>1. Pokoje</h3>
-      <p class="hint" style="margin-top:0">Zaznacz gotowe pokoje jednym kliknięciem i dopasuj liczby: ile świateł, gniazd, rolet i przycisków ma być w każdym pokoju. Własny pokój dodasz w kreatorze poniżej.</p>
+      <p class="hint" style="margin-top:0">Zaznacz pokoje i dopasuj liczby. Własny pokój dodasz ręcznie poniżej.</p>
       <div class="first-rooms">${firstRoomsHtml}</div>
       <h3>2. Sterownik</h3>
       ${guidedFoundHtml}
       <label class="f" style="max-width:420px"><span>Model sterownika</span>
         <select id="first-profile">${PROFILES.map((p) => `<option value="${h(p.id)}"${p.id === (D.firstProfile || 'boneio-gen1-v07') ? ' selected' : ''}>${h(p.label)}</option>`).join('')}</select></label>
-      <p class="hint">Jeśli sterownik jest już dodany w Home Assistant, użyj przycisku „Użyj” powyżej — model wybierzesz tylko, gdy nie ma go w HA. Więcej sterowników dodasz w kreatorze poniżej.</p>
-      <h3>3. Wygeneruj propozycję</h3>
+      <p class="hint">Wybierz model, jeśli sterownika nie ma w HA. Kolejny dodasz później.</p>
+      ${importHtml}
+      <h3 style="margin-top:16px">3. Wygeneruj propozycję</h3>
       <button class="btn primary big" data-act="auto-setup"${guidedCanGenerate ? '' : ' disabled'}>Wygeneruj propozycję</button>
-      <p class="hint">${guidedCanGenerate ? 'Powstanie propozycja z zaznaczonymi pokojami i wybranym sterownikiem — sprawdzisz ją przed zatwierdzeniem.' : 'Najpierw zaznacz co najmniej jeden pokój powyżej albo zaimportuj istniejącą konfigurację poniżej.'}</p>
-      <details style="margin-top:8px"><summary><b>Masz już pliki ESPHome albo urządzenia w Home Assistant?</b></summary>
-        <p class="hint" style="margin-top:8px">Zeskanuj katalog ESPHome albo wklej plik YAML w panelu „Szybka konfiguracja” poniżej — konfigurator zaimportuje prawdziwe obwody i przyciski z pliku, bez zgadywania. Urządzenia z Home Assistant możesz też dodać przyciskiem „Użyj” w kroku 2.</p>
-        <div class="row wrap" style="gap:8px">
-          <button class="btn" data-act="auto-scan">📁 Skanuj katalog ESPHome</button>
-          <button class="btn" data-act="start-manual">✍️ Ręcznie (kreator poniżej)</button>
-          <button class="btn ghost" data-act="start-sample">Zobacz przykładowy dom</button>
-        </div></details>
-    </div>` : '';
-
+      <p class="hint">${guidedCanGenerate ? 'Powstanie propozycja — sprawdzisz ją przed zatwierdzeniem.' : 'Najpierw zaznacz co najmniej jeden pokój albo zaimportuj instalację powyżej.'}</p>
+    </div>` : existingHtml;
   const proposalHtml = renderProposalPreview(ctx);
 
-  return `<h1>Start — opisz swój dom</h1>
-  <p class="lede">Konfigurator automatycznie rozłoży obwody na sterowniki, podłączy przyciski i przygotuje wszystko dla ESPHome i Home Assistant.</p>
+  return `<h1>Start</h1>
+  <p class="lede">Opisz dom, a przygotujemy propozycję obwodów i przycisków. Nic nie zapiszemy bez Twojej zgody.</p>
   ${welcomeHtml}
-  <div class="card" style="margin-bottom:24px"><h2 style="margin-top:0">Szybki dostęp</h2>
-    <div class="row wrap">
-      <a class="btn" href="#ustawienia">Kopie zapasowe i przywracanie</a>
-      <a class="btn" href="#ustawienia">Import pliku YAML</a>
-      <a class="btn" href="#asystent">Asystent AI</a>
-      <a class="btn" href="#przeglad">Mój dom</a>
-    </div>
-    <p class="hint" style="margin-bottom:0">Kopie projektu powstają też automatycznie przed większymi zmianami. Import YAML uzupełnia projekt o sterownik opisany w pliku ESPHome.</p></div>
-  ${autoSetupHtml}
   ${proposalHtml}
+  <details class="card manual-box" id="manual-details" style="margin-bottom:24px"><summary>Konfiguracja ręczna <span class="meta">edytor domu, pokoi i sterowników</span></summary>
   <div class="wz-grid" id="wz"><div>
     <label class="f"><span>Nazwa domu</span><input type="text" data-wn value="${h(W.name)}"></label>
     ${floors}<div class="row wrap"><button class="btn" data-act="w-add-floor">+ Piętro</button>${haAreasBtn}</div></div>
@@ -738,9 +726,10 @@ export function vStart(ctx) {
     ${noCtrlHint}
     ${hasContent ? `<div class="wz-need"><div class="${okOut ? 'ok' : 'bad'}">Wyjścia: <b>${n.out}</b> potrzebne / ${n.have.out} dostępne</div><div class="${okIn ? 'ok' : 'bad'}">Wejścia: <b>${n.inp}</b> potrzebne / ${n.have.in} dostępne</div>
     ${W.controllers.length && fits ? '<div class="ok">Wszystko się mieści ✔</div>' : W.controllers.length ? `<div class="bad">${h(n.warnings[0])}${n.warnings.length > 1 ? ` (+${n.warnings.length - 1})` : ''}</div><button class="btn small" data-act="w-fit">Dobierz sterowniki automatycznie</button>` : ''}</div>` : ''}
-    <p class="hint">Każda roleta zajmuje 2 wyjścia i 2 przyciski (góra/dół). Przycisk pokoju: kliknięcie — światło, podwójne — drugie światło, przytrzymanie — gasi cały pokój.</p>
+    <p class="hint">Każda roleta zajmuje 2 wyjścia i 2 przyciski (góra/dół).</p>
     <button class="btn primary big" data-act="w-build"${canBuild ? '' : ' disabled'}>Utwórz projekt</button>
-    <p class="hint">Obecny projekt zostanie zastąpiony — możesz to cofnąć przyciskiem „Cofnij".</p></aside></div>`;
+    <p class="hint">Obecny projekt zostanie zastąpiony — cofnięcie: „Cofnij”.</p></aside></div>
+  </details>`;
 }
 
 
@@ -827,7 +816,7 @@ export function vDeploy(ctx) {
       <button class="btn small ghost" data-act="d-test" data-n="${h(c.node)}" title="Test wyjść i rozpoznawanie wejść">Test wejść/wyjść</button></td>
     <td>${!server.ha ? '<span class="meta">brak połączenia z HA</span>' : inHa ? '<span class="tag local">w HA</span>' : `<button class="btn small" data-act="d-add" data-n="${h(c.node)}"${dis}>Dodaj do HA</button>`}</td></tr>`; }).join('');
   const addErrHtml = D.addErrors.length ? `<div class="problems">${D.addErrors.map((e) => `<div class="problem" style="--c:var(--warn)">${h(e)}</div>`).join('')}</div>` : '';
-  return `<h1>Wdrożenie</h1><p class="lede">Jeden przycisk zapisuje pliki w ESPHome, sprawdza je, wgrywa na sterowniki, dodaje sterowniki do Home Assistant i ustawia piętra, pokoje, etykiety i automatyzacje. Każdy krok możesz też uruchomić osobno.</p>
+  return `<h1>Wdrożenie</h1><p class="lede">Zapisz pliki, wgraj je na sterowniki i zsynchronizuj z Home Assistant — jednym przyciskiem lub osobno.</p>
   ${errs.length ? `<div class="problems">${errs.map((x) => `<div class="problem" style="--c:var(--err)">${h(x.msg)}</div>`).join('')}</div>` : ''}
   <div class="row" style="margin:6px 0 18px"><button class="btn primary big" data-act="d-all"${dis || (errs.length ? ' disabled' : '')}>Zrób wszystko</button>
     ${busy ? `<span class="spin"></span><b>${h(busy)}</b><button class="btn small ghost" data-act="d-stop">Przerwij</button>` : ''}<span class="grow"></span>
@@ -838,7 +827,7 @@ export function vDeploy(ctx) {
     <div class="card"><h2>2. Sterowniki</h2><table class="tbl"><tbody>${ctrlRows}</tbody></table>
       <p class="hint">Pierwsze wgranie trwa kilka minut (kompilacja). Sterownik musi być w sieci; gdy ma dziś inną nazwę, wpisz jego adres IP w ustawieniach sterownika.</p>
       ${ioPanelHtml(ctx)}</div>
-    <div class="card"><h2>3. Home Assistant</h2><p class="hint">Tworzy brakujące piętra, pokoje i etykiety, przypisuje urządzenia do pokoi i zapisuje automatyzacje z prefiksem <code>ks_</code>. Automatyzacje ks_ spoza projektu pokazuje przed synchronizacją i usuwa je dopiero po Twoim potwierdzeniu; Twoich automatyzacji nie rusza.</p>
+    <div class="card"><h2>3. Home Assistant</h2><p class="hint">Tworzy piętra, pokoje i etykiety oraz automatyzacje <code>ks_</code>.</p><details><summary><b>Szczegóły</b></summary><p class="hint">Automatyzacje <code>ks_</code> spoza projektu usuwa dopiero po potwierdzeniu. Twoich automatyzacji nie rusza.</p></details>
       ${addErrHtml}
       <div class="row wrap"><button class="btn" data-act="d-sync"${dis || (server.ha ? '' : ' disabled')}>Synchronizuj z Home Assistant</button>
       <button class="btn ghost" data-act="d-list-ha-backups"${server.ha ? '' : ' disabled'}>Pokaż kopie automatyzacji ks_</button></div>
@@ -974,10 +963,10 @@ function ioPanelHtml(ctx) {
     ${!server.on ? '<p class="hint warn">Panel testowy działa w dodatku do Home Assistant (połączony serwer).</p>' : ''}
     ${server.on && !server.ha ? '<p class="hint warn">Brak połączenia z Home Assistant — test wyjść i nasłuch wymagają HA.</p>' : ''}
     <h3>Test wyjść</h3>
-    <p class="hint warn">Wyjścia sterują instalacją elektryczną. Każde przełączenie wymaga osobnego potwierdzenia i trafia do dokładnej encji obwodu w HA.</p>
+    <p class="hint warn">Test steruje prawdziwą instalacją — każde przełączenie wymaga potwierdzenia.</p>
     <table class="tbl"><tbody>${outRows}</tbody></table>
     <h3>Rozpoznawanie wejść</h3>
-    <p class="hint">Uruchom nasłuch, naciśnij fizyczny przycisk w ścianie — konfigurator wskaże konkretne wejście, a Ty je nazwiesz i przypiszesz do pokoju. Działają encje zdarzeń przycisków (gdy włączone jest wysyłanie kliknięć do HA), czujniki oraz wolne wejścia udostępnione opcją poniżej.</p>
+    <p class="hint">Naciśnij przycisk w ścianie. Konfigurator wskaże wejście — nazwiesz je i przypiszesz pokój.</p>
     <label class="check"><input type="checkbox" data-io-expose${p.settings?.exposeUnusedInputs ? ' checked' : ''}> Udostępniaj nieużywane wejścia (i przyciski rolety „trzymaj”) w HA, aby dało się je rozpoznać</label>
     <p class="hint">Po zmianie tej opcji zapisz pliki i wgraj firmware na sterownik (krok „Zrób wszystko”), zanim rozpoczniesz nasłuch dla wolnych wejść.</p>
     ${listenWarnings}
@@ -1212,14 +1201,14 @@ export function vSettings(ctx) {
   return `<h1>Ustawienia</h1><div class="dep-grid"><div>
   <div class="card"><h2>Przyciski</h2><div class="set3"><label class="f"><span>Maks. czas kliknięcia [s]</span>${num('click', t.click)}</label>
     <label class="f"><span>Przerwa przy podwójnym [s]</span>${num('gap', t.gap)}</label><label class="f"><span>Przytrzymanie od [s]</span>${num('hold', t.hold)}</label></div>
-    <p class="hint">Krótsze czasy = szybsza reakcja, ale trudniej trafić podwójne kliknięcie. Pojedyncze kliknięcie czeka na ewentualne drugie tylko wtedy, gdy przycisk ma przypisane podwójne.</p></div>
+    <p class="hint">Kliknięcie czeka na drugie tylko, gdy przycisk ma podwójne.</p></div>
   <div class="card"><h2>ESPHome</h2><label class="f"><span>Minimalna wersja ESPHome</span><input type="text" data-set="esphomeMin" value="${h(p.settings.esphomeMin)}"></label>
     <label class="f"><span>Strefa czasowa (reguły czasowe)</span><input type="text" data-set="timezone" value="${h(p.settings.timezone || 'Europe/Warsaw')}"></label>
     <label class="check"><input type="checkbox" data-io-expose${p.settings.exposeUnusedInputs ? ' checked' : ''}> Udostępniaj nieużywane wejścia w HA (rozpoznawanie przycisków)</label>
-    <p class="hint">Wolne wejścia pojawią się jako encje diagnostyczne, a przyciski rolety w trybie „trzymaj” dostaną encję zdarzeń — dzięki temu nasłuch w zakładce Wdrożenie rozpozna naciśnięty przycisk. Wymaga zapisania plików i wgrania firmware.</p></div>
-  <div class="card"><h2>Import obwodów z arkusza</h2><p class="hint">Wklej kolumny z Excela: <code>sterownik; wyjście; rodzaj; nazwa; pokój; etykiety; zabezpieczenie; otwieranie [s]; zamykanie [s]</code>. Istniejące obwody na tych samych wyjściach zostaną zastąpione.</p>
+    <p class="hint">Dzięki temu nasłuch rozpozna też wolne wejścia. Wymaga wgrania firmware.</p></div>
+  <div class="card"><h2>Import obwodów z arkusza</h2><p class="hint">Kolumny: <code>sterownik; wyjście; rodzaj; nazwa; pokój; etykiety; zabezpieczenie; otwieranie [s]; zamykanie [s]</code>.</p>
     <textarea id="csv" placeholder="R1;1;światło;Sufit;Salon;oświetlenie;F1"></textarea><button class="btn" data-act="s-csv">Importuj</button></div>
-  <div class="card"><h2>Import istniejących plików ESPHome</h2><p class="hint">Wklej zawartość pliku YAML boneIO, aby zaimportować rozpoznane wyjścia i wejścia do projektu. Dodaje nowy sterownik lub aktualizuje istniejący.</p>
+  <div class="card"><h2>Import istniejących plików ESPHome</h2><p class="hint">Wklej plik YAML — dodamy lub zaktualizujemy sterownik.</p>
     <textarea id="esphome-yaml" rows="6" placeholder="esphome:\n  name: boneio-r1\n..."></textarea><button class="btn" data-act="s-import-yaml">Analizuj i importuj</button>
     <div id="yaml-result" style="margin-top:8px"></div></div>
   <div class="card"><h2>Szablony przycisków</h2><p class="hint">Zastosuj standardowe przypisania do wszystkich wolnych przycisków w wybranym pokoju lub na całym sterowniku.</p>
@@ -1234,7 +1223,7 @@ export function vSettings(ctx) {
       ${p.areas.map((a) => `<option value="area:${h(a.id)}">Pokój: ${h(a.name)}</option>`).join('')}
     </select></label></div>
     <button class="btn" data-act="s-apply-template">Zastosuj szablon</button></div></div>
-  <div><div class="card"><h2>Własny YAML na sterowniku</h2><p class="hint">Dla zaawansowanych: dowolne sekcje ESPHome (czujniki, Modbus, 1-Wire…) dołączane do pliku sterownika jako pakiet. Konfigurator nie zmienia tego tekstu.</p>
+  <div><div class="card"><h2>Własny YAML na sterowniku</h2><p class="hint">Własne sekcje ESPHome (np. czujniki) doklejane do pliku sterownika.</p>
     ${p.controllers.map((c) => `<label class="f"><span>${h(c.name)} <code>${h(c.node)}</code></span><textarea class="mono" data-extra="${h(c.id)}" spellcheck="false" placeholder="sensor:\n  - platform: dallas_temp\n    ...">${h(c.extraYaml || '')}</textarea></label>`).join('')}</div>
   ${backupsHtml}
   <div class="card"><h2>Asystent AI</h2>
@@ -1408,7 +1397,9 @@ export function onClick(ctx, b) {
       return true;
     }
     case 'start-manual': {
-      document.getElementById('wz')?.scrollIntoView({ behavior: 'smooth' });
+      const det = document.getElementById('manual-details');
+      if (det) det.open = true;
+      det?.scrollIntoView({ behavior: 'smooth' });
       return true;
     }
     case 'start-sample': {

@@ -39,7 +39,7 @@ Przyciski działają lokalnie na sterowniku, także gdy HA nie działa.
 | Jeśli… | Zacznij od |
 |---|---|
 | chcesz po prostu, żeby działało | **tryb prosty**: zakładka *Start* → zaznacz gotowe pokoje albo opisz dom → *Wygeneruj propozycję* → sprawdź podgląd → *Wdrożenie* → **Zrób wszystko** |
-| masz już instalację | **import**: zakładka *Start* → *Szybka konfiguracja* → zeskanuj katalog ESPHome albo wklej plik YAML → sprawdź podgląd |
+| masz już instalację | **import**: zakładka *Start* → sekcja *Import istniejącej instalacji* → zeskanuj katalog ESPHome albo wklej plik YAML → sprawdź podgląd |
 | jesteś instalatorem albo znasz ESPHome | **tryb zaawansowany**: tabela obwodów, logika z klocków, podgląd YAML, własny YAML na sterowniku, import obwodów z Excela |
 
 Przełącznik trybu jest w górnym pasku — na telefonie w menu *Projekt*, żeby nagłówek został zwarty.
@@ -81,7 +81,7 @@ W tym samym miejscu (**⋮ → Repozytoria**) dodaj adres:
 
 ## Import istniejącej instalacji
 
-Na karcie **Start** panel *Szybka konfiguracja* skanuje katalog `esphome/` (w dodatku HA)
+Na karcie **Start** sekcja *Import istniejącej instalacji* skanuje katalog `esphome/` (w dodatku HA)
 albo przyjmuje wklejony plik YAML boneIO. Import odtwarza prawdziwe wyjścia, wejścia,
 powiązania przycisków (także akcje między sterownikami) i oryginalne identyfikatory ESPHome —
 po nich obwody i wejścia są potem dokładnie dopasowywane w Home Assistant, nigdy po nazwach.

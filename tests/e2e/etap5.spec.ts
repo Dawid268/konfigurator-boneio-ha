@@ -251,6 +251,23 @@ test.describe('Etap 5 — prowadzony interfejs i przegląd domu', () => {
     await expect(page.locator('[data-ov-input="r1:in_25"] [data-ov-input-state]')).toContainText('przytrzymanie naciśnięcie');
     await expect(page.locator('[data-ov-input="r1:in_32"] [data-ov-input-state]')).toHaveText('zamknięte');
     await expect(page.locator('body')).not.toContainText('2026-01-01T');
+    // Panel „Ostatnie naciśnięcia” jest uzupełniony już pierwszym pobraniem —
+    // nie przeczy wierszom przycisków, które pokazują te same naciśnięcia.
+    await expect(page.locator('#ov-presses')).toContainText('Salon wejście');
+    await expect(page.locator('#ov-presses')).toContainText('pojedyncze naciśnięcie');
+    await expect(page.locator('#ov-presses')).not.toContainText('Brak wykrytych naciśnięć');
+    // Wiersz przycisku jest zwarty: nazwa i stan w jednej linii (desktop).
+    const inputLine = await page.evaluate(() => {
+      const row = document.querySelector('[data-ov-input="r1:in_02"]');
+      const name = row?.querySelector('.ov-name')?.getBoundingClientRect();
+      const state = row?.querySelector('[data-ov-input-state]')?.getBoundingClientRect();
+      return name && state ? Math.abs(name.top - state.top) : 999;
+    });
+    expect(inputLine).toBeLessThan(3);
+    // Nawigacja: jeden rząd — kroki główne, widoki dodatkowe i kontekst postępu w #tabs.
+    await expect(page.locator('#tabs #stepbar')).toBeVisible();
+    await expect(page.locator('#tabs #subtabs a[href="#ustawienia"]')).toBeVisible();
+    expect(await page.locator('#tabs a').count()).toBeGreaterThanOrEqual(12);
     // Pokój bez świateł (tylko gniazdo) nie pokazuje akcji „Wyłącz wszystkie światła”.
     const garaz = page.locator('section.ov-area[aria-label="Pokój Garaż"]');
     await expect(garaz.locator('[data-ov-circuit="r1_o12"]')).toBeVisible();
@@ -296,7 +313,7 @@ test.describe('Etap 5 — prowadzony interfejs i przegląd domu', () => {
   test('przegląd bez HA pokazuje tylko konfigurację projektu', async ({ page }) => {
     await seedProject(page, dom());
     await page.goto(`${BASE_URL}/#przeglad`);
-    await expect(page.locator('#ov-status')).toContainText('Home Assistant nie jest połączony');
+    await expect(page.locator('#ov-status')).toContainText('Brak połączenia z Home Assistant');
     await expect(page.locator('[data-act="ov-out"]')).toHaveCount(0);
     await expect(page.locator('[data-ov-circuit="r1_o03"] [data-ov-state]')).toHaveText('brak danych z HA');
   });
@@ -309,10 +326,16 @@ test.describe('Etap 5 — prowadzony interfejs i przegląd domu', () => {
     await expect(page.locator('[data-ov-circuit="r1_o03"] [data-ov-state]')).toHaveText('włączone', { timeout: 10000 });
     const overflow = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
     expect(overflow).toBeLessThanOrEqual(1);
-    // Nagłówek + nawigacja + podnawigacja + pasek postępu nie mogą zjadać ekranu.
-    const chromeHeight = await page.evaluate(() => ['.top', '#tabs', '#subtabs', '#stepbar']
+    // Nazwy urządzeń nie są ucinane na telefonie („Gniazdo tarasowe”, nie „Gniazd…”).
+    const nameFits = await page.evaluate(() => {
+      const el = document.querySelector('[data-ov-circuit="r1_o11"] .ov-name') as HTMLElement | null;
+      return el ? el.scrollWidth <= el.clientWidth + 1 : false;
+    });
+    expect(nameFits).toBe(true);
+    // Nagłówek + jeden rząd nawigacji (kroki, widoki, postęp) nie mogą zjadać ekranu.
+    const chromeHeight = await page.evaluate(() => ['.top', '#tabs']
       .reduce((sum, sel) => sum + (document.querySelector(sel)?.getBoundingClientRect().height || 0), 0));
-    expect(chromeHeight).toBeLessThan(170);
+    expect(chromeHeight).toBeLessThan(150);
     await page.screenshot({ path: shotPath('etap5-przeglad-mobilny.png'), fullPage: true });
     await page.goto(`${BASE_URL}/#start`);
     await page.waitForTimeout(800);

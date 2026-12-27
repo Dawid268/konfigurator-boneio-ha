@@ -5,7 +5,7 @@ import { sampleProject, emptyProject } from './model.js';
 import { defineBlocks, TOOLBOX, compileWorkspace, irToState, triggerText } from './blocks.js';
 import { server, detect, api } from './api.js';
 import * as W from './wdrozenie.js';
-import { icon, describe, linkMap, GESTURES, GESTURE_SHORT, openPicker, closePicker, pickerOpen, describeInputState, formatLocalDateTime } from './io.js';
+import { icon, describe, linkMap, GESTURES, GESTURE_SHORT, openPicker, closePicker, pickerOpen, describeInputState } from './io.js';
 
 const KEY = 'konfigurator.project.v1';
 const VIEWS = ['start', 'asystent', 'przeglad', 'sterowniki', 'obwody', 'przyciski', 'logika', 'pokoje', 'wdrozenie', 'eksport', 'ustawienia'];
@@ -153,11 +153,14 @@ function renderSteps() {
   const dots = steps.map((s, i) => `<span class="step-dot${s.done ? ' done' : ''}${i === curIdx ? ' current' : ''}"></span>`).join('');
   el.innerHTML = `<span class="step-label">Krok ${curIdx >= 0 ? curIdx + 1 : 1} z ${steps.length}</span>`
     + `<span class="step-dots" aria-hidden="true">${dots}</span>`
-    + (next ? `<span class="step-next">Następny krok: <a href="${next.href}">${h(next.name)}</a></span>` : '<span class="step-next">Wszystko gotowe — zajrzyj do „Mój dom”.</span>');
+    + (next ? `<span class="step-next">Dalej: <a href="${next.href}">${h(next.name)}</a></span>` : '<span class="step-next">Wszystko gotowe.</span>');
 }
 function render() {
-  document.querySelectorAll('#tabs a').forEach((a) => a.setAttribute('aria-current', a.hash === STEP_OF[ui.view] ? 'page' : 'false'));
-  document.querySelectorAll('#subtabs a').forEach((a) => a.setAttribute('aria-current', a.hash === `#${ui.view}` ? 'page' : 'false'));
+  document.querySelectorAll('#tabs a').forEach((a) => {
+    const inSub = !!a.closest('.nav-sub');
+    const cur = inSub ? a.hash === `#${ui.view}` : a.hash === STEP_OF[ui.view];
+    a.setAttribute('aria-current', cur ? 'page' : 'false');
+  });
   renderSteps();
   if (ui.noticeView && ui.view !== ui.noticeView) { ui.notice = null; ui.noticeView = null; }
   const logic = ui.view === 'logika';
@@ -203,8 +206,20 @@ function ovCtrlInfo(entry) {
   return { text: 'nieznany', cls: '' };
 }
 function ovPressesHtml() {
-  if (!ovLastPresses.length) return '<p class="hint" style="margin:0">Brak wykrytych naciśnięć w tej sesji — naciśnij przycisk, a pojawi się tutaj.</p>';
-  return `<ul class="ov-presses">${ovLastPresses.map((pr) => `<li>${icon('button')}<span><b>${h(pr.name)}</b><small>${h(pr.detail)} · ${h(pr.at)}</small></span></li>`).join('')}</ul>`;
+  if (!ovLastPresses.length) {
+    return ovHaOn()
+      ? '<p class="hint" style="margin:0">Brak wykrytych naciśnięć — naciśnij przycisk.</p>'
+      : '<p class="hint" style="margin:0">Połącz Home Assistant, aby zobaczyć naciśnięcia.</p>';
+  }
+  return `<ul class="ov-presses">${ovLastPresses.map((pr) => `<li>${icon('button')}<span><b>${h(pr.name)}</b><small>${h(pr.detail)}${pr.at ? ` · ${h(pr.at)}` : ''}</small></span></li>`).join('')}</ul>`;
+}
+function ovPressEntry(b, inp) {
+  const label = describeInputState(inp, b).text;
+  if (!label.includes('naciśnię')) return null;
+  const sep = label.indexOf(' · ');
+  return { input_id: b.input_id, name: b.name || inp?.name || b.input_id,
+    detail: sep > 0 ? label.slice(0, sep) : label,
+    at: sep > 0 ? label.slice(sep + 3) : '', ts: Date.parse(b.state) || 0 };
 }
 function ovControlButtons(c) {
   const b = ovBindingOf(c); const info = ovStateInfo(b);
@@ -228,10 +243,8 @@ function ovCircuitRow(c) {
 }
 function ovInputRow(inp) {
   const key = `${inp.ctrl}:${inp.ch}`; const b = ui.ovByInput[key] || null; const info = ovInputStateInfo(inp, b);
-  const last = ovLastPresses.find((pr) => pr.input_id === key);
   return `<div class="ov-circuit ov-input" data-ov-input="${h(key)}">${icon(inp.kind)}
-    <span class="ov-name-wrap"><span class="ov-name" title="${h(inp.name || inp.ch)}">${h(inp.name || inp.ch)}</span>
-    <span class="meta ov-last">${last ? `ostatnie: ${h(last.detail)} · ${h(last.at)}` : ''}</span></span>
+    <span class="ov-name" title="${h(inp.name || inp.ch)}">${h(inp.name || inp.ch)}</span>
     <span class="ov-state ov-st-${info.cls}" data-ov-input-state role="status">${h(info.text)}</span></div>`;
 }
 function ovListHtml() {
@@ -294,10 +307,10 @@ function vOverview() {
     </div>`;
   }).join('');
   const banner = ha
-    ? `<p class="ov-banner" id="ov-status" role="status">${ui.ovErr ? `Błąd pobierania stanu z Home Assistant: ${h(ui.ovErr)}` : ui.haStatus ? 'Połączono z Home Assistant — stany odświeżają się automatycznie.' : 'Łączenie z Home Assistant…'}</p>`
-    : `<p class="ov-banner warn" id="ov-status" role="status">Home Assistant nie jest połączony — poniżej pokazuję wyłącznie konfigurację projektu, bez udawanych stanów na żywo. Otwórz tę stronę w dodatku do Home Assistant, aby sterować urządzeniami.</p>`;
-  return `<h1>Mój dom — przegląd na żywo</h1>
-    <p class="lede">Urządzenia pogrupowane według pięter i pokoi. Stany pochodzą z dokładnych encji Home Assistant; sterowanie trafia do encji danego obwodu.</p>
+    ? `<p class="ov-banner" id="ov-status" role="status">${ui.ovErr ? `Błąd pobierania stanu z Home Assistant: ${h(ui.ovErr)}` : ui.haStatus ? 'Połączono z Home Assistant.' : 'Łączenie z Home Assistant…'}</p>`
+    : `<p class="ov-banner warn" id="ov-status" role="status">Brak połączenia z Home Assistant — pokazuję tylko projekt. Otwórz tę stronę w dodatku do HA, aby sterować.</p>`;
+  return `<h1>Mój dom</h1>
+    <p class="lede">Urządzenia według pokoi. Stany i sterowanie działają przez Home Assistant.</p>
     ${banner}
     <div class="row ov-tools">
       <label class="ov-search"><span class="vh">Szukaj urządzeń i pokoi</span>
@@ -339,23 +352,29 @@ async function fetchHaStatus() {
       for (const b of entry.circuits || []) if (b.circuit_id) ui.ovByCircuit[b.circuit_id] = b;
       for (const b of entry.inputs || []) if (b.input_id) ui.ovByInput[b.input_id] = b;
     }
-    // Record button presses as state changes between polls (this session only).
+    // Presses list: seed it with the last known press of every button on the
+    // first poll (so the panel never contradicts the labelled rows), then add
+    // an entry whenever a button state changes between polls.
+    let pressesTouched = false;
     for (const entry of bindings.controllers) {
       for (const b of entry.inputs || []) {
         if (!b.input_id || b.kind === 'unused') continue;
         const prev = ovPrevInputStates[b.input_id];
         const cur = b.state ?? null;
-        if (prev !== undefined && cur !== null && prev !== cur) {
-          const inp = P.inputs.find((i) => `${i.ctrl}:${i.ch}` === b.input_id) || { kind: b.kind };
-          const label = describeInputState(inp, { ...b, state: cur }).text;
-          const sep = label.indexOf(' · ');
-          ovLastPresses.unshift({ input_id: b.input_id, name: b.name || inp?.name || b.input_id,
-            detail: sep > 0 ? label.slice(0, sep) : label,
-            at: (sep > 0 ? label.slice(sep + 3) : null) || formatLocalDateTime(new Date()) || '' });
-          if (ovLastPresses.length > 10) ovLastPresses.length = 10;
+        const inp = P.inputs.find((i) => `${i.ctrl}:${i.ch}` === b.input_id) || { kind: b.kind };
+        const isButton = (inp.kind || b.kind) === 'button';
+        if (isButton && cur !== null && cur !== prev && cur !== 'unavailable' && b.available) {
+          const pr = ovPressEntry({ ...b, state: cur }, inp);
+          if (pr && !ovLastPresses.some((x) => x.input_id === pr.input_id && x.detail === pr.detail && x.at === pr.at)) {
+            ovLastPresses.unshift(pr); pressesTouched = true;
+          }
         }
         ovPrevInputStates[b.input_id] = cur;
       }
+    }
+    if (pressesTouched) {
+      ovLastPresses.sort((a, b2) => (b2.ts || 0) - (a.ts || 0));
+      if (ovLastPresses.length > 10) ovLastPresses.length = 10;
     }
     updateOverviewLive();
   } catch (e) {
@@ -373,7 +392,7 @@ function updateOverviewLive() {
     banner.className = `ov-banner${ui.ovErr ? ' warn' : ''}`;
     banner.textContent = ui.ovErr
       ? `Błąd pobierania stanu z Home Assistant: ${ui.ovErr} — ponawiam automatycznie.`
-      : 'Połączono z Home Assistant — stany odświeżają się automatycznie.';
+      : 'Połączono z Home Assistant.';
   }
   const upd = document.getElementById('ov-updated');
   if (upd) upd.textContent = ui.haStatus && !ui.ovErr ? `zaktualizowano ${new Date().toLocaleTimeString('pl-PL')}` : '';
@@ -393,9 +412,6 @@ function updateOverviewLive() {
     const info = ovInputStateInfo(inp, ui.ovByInput[key] || null);
     const st = row.querySelector('[data-ov-input-state]');
     if (st) { st.textContent = info.text; st.className = `ov-state ov-st-${info.cls}`; }
-    const last = ovLastPresses.find((pr) => pr.input_id === key);
-    const lastEl = row.querySelector('.ov-last');
-    if (lastEl) lastEl.textContent = last ? `ostatnie: ${last.detail} · ${last.at}` : '';
   }
   for (const c of P.controllers) {
     const card = document.querySelector(`[data-ov-ctrl="${CSS.escape(c.id)}"]`);
@@ -427,7 +443,7 @@ function vCabinet() {
   const ctrl = ctrlById(P, ui.ctrl);
   const list = P.controllers.map((c) => `<button class="ctrl-card" data-act="pick-ctrl" data-id="${h(c.id)}" aria-pressed="${c.id === ui.ctrl}">
     <b>${h(c.name)}</b><span>${h(profileOf(c).short)} · ${h(c.node)}</span><span class="cc-n">${P.circuits.filter((x) => x.ctrl === c.id).length} obwodów · ${P.inputs.filter((x) => x.ctrl === c.id && x.kind !== 'unused').length} wejść</span></button>`).join('');
-  const head = `<div class="vhead"><div><h1>Rozdzielnica</h1><p class="lede">Kliknij zacisk, żeby go opisać. Przyciski łączysz z wyjściami, wskazując je na rozdzielnicy — po najechaniu widać, co z czym jest połączone.</p></div></div>`;
+  const head = `<div class="vhead"><div><h1>Rozdzielnica</h1><p class="lede">Kliknij zacisk, aby go opisać. Przyciski łączysz ze wskazanymi wyjściami.</p></div></div>`;
   if (!ctrl) return `${head}<div class="blank card">${icon('button', 'big')}<h2>Nie ma jeszcze sterowników</h2><p>Opisz dom w zakładce Start albo dodaj sterownik ręcznie.</p><div class="row"><a class="btn primary" href="#start">Przejdź do Start</a><button class="btn" data-act="dlg-ctrl">Dodaj sterownik</button></div></div>`;
   return `${head}<div class="cab"><div class="ctrl-list">${list}<button class="btn ghost add" data-act="dlg-ctrl">${icon('plus')}Dodaj sterownik</button></div><div>${pickBar()}${module(ctrl)}</div></div>`;
 }
@@ -592,7 +608,7 @@ function renderDrawer() {
 function vCircuits() {
   const rows = P.circuits.filter((c) => (!ui.fCtrl || c.ctrl === ui.fCtrl) && (!ui.fArea || c.area === ui.fArea)
     && (!ui.q || `${c.name} ${areaById(P, c.area)?.name} ${(c.labels || []).join(' ')} ${c.fuse}`.toLowerCase().includes(ui.q.toLowerCase())));
-  return `<h1>Obwody</h1><p class="lede">Jeden wiersz to jeden obwód w rozdzielnicy. Nazwę piszesz bez pokoju — pokój przypisuje go do obszaru w Home Assistant.</p>
+  return `<h1>Obwody</h1><p class="lede">Jeden wiersz to jeden obwód. Pokój wybierz w kolumnie „Pokój”.</p>
   <div class="filters"><select data-ui="fCtrl"><option value="">Wszystkie sterowniki</option>${P.controllers.map((c) => `<option value="${h(c.id)}"${ui.fCtrl === c.id ? ' selected' : ''}>${h(c.name)}</option>`).join('')}</select>
   <select data-ui="fArea">${areaOptions(ui.fArea, 'Wszystkie pokoje')}</select><input type="text" data-ui="q" placeholder="Szukaj…" value="${h(ui.q)}">
   <span class="grow"></span><button class="btn" data-act="dlg-circuit">+ Dodaj obwód</button></div>
@@ -621,7 +637,7 @@ function vInputs() {
     if (!v) return `<button class="act sm empty" data-act="pick-action" data-key="${h(r.ctrl.id)}:${h(r.io.id)}" data-g="${k}" aria-haspopup="dialog" aria-label="${h(GESTURES.find((g) => g[0] === k)[1])}: nic. Dodaj akcję">${icon('plus')}<span>dodaj</span></button>`;
     return `<button class="act sm${v ? '' : ' empty'}" data-act="pick-action" data-key="${h(r.ctrl.id)}:${h(r.io.id)}" data-g="${k}" aria-haspopup="dialog" aria-label="${h(GESTURES.find((g) => g[0] === k)[1])}: ${h(dd.text)}. Zmień">
       <span class="pk-ic" data-type="${dd.icon}">${icon(dd.icon)}${dd.dir ? icon(dd.dir, 'dir') : ''}</span><span class="pk-tx"><b>${h(v ? dd.text : 'nic')}</b>${v && dd.sub ? `<small>${h(dd.sub)}</small>` : ''}</span></button>${placeTag(rules, r.inp, k)}`; };
-  return `<h1>Przyciski i wejścia</h1><p class="lede">Macierz: które wejście co robi przy kliknięciu, podwójnym kliknięciu i przytrzymaniu. Zielone reguły działają na sterowniku bez Home Assistant; żółte obejmują kilka sterowników i idą przez HA.</p>
+  return `<h1>Przyciski i wejścia</h1><p class="lede">Co robi każde wejście po kliknięciu, podwójnym kliknięciu i przytrzymaniu.</p>
   <div class="filters"><select data-ui="fCtrl"><option value="">Wszystkie sterowniki</option>${P.controllers.map((c) => `<option value="${h(c.id)}"${ui.fCtrl === c.id ? ' selected' : ''}>${h(c.name)}</option>`).join('')}</select>
   <label class="check"><input type="checkbox" data-ui="unused"${ui.unused ? ' checked' : ''}> pokaż wolne wejścia</label></div>
   <div class="card scroll"><table class="stack"><thead><tr><th>Wejście</th><th>Nazwa</th><th>Pokój</th><th>Rodzaj</th><th>${icon('single')} Kliknięcie</th><th>${icon('double')} Podwójne</th><th>${icon('hold')} Przytrzymanie</th><th>Gdy HA działa</th></tr></thead><tbody>
@@ -636,7 +652,8 @@ function vInputs() {
 
 function vRooms() {
   const count = (aid) => `${P.circuits.filter((c) => c.area === aid).length} obw. · ${P.inputs.filter((i) => i.area === aid && i.kind !== 'unused').length} wej.`;
-  return `<h1>Piętra i pokoje</h1><p class="lede">Z tej listy powstają piętra i obszary w Home Assistant, a w ESPHome każdy obwód dostaje swój pokój. Ustal je przed pierwszą adopcją sterowników — HA przyjmuje pokój z firmware tylko przy pierwszym dodaniu.</p>
+  return `<h1>Piętra i pokoje</h1><p class="lede">Piętra i pokoje z tej listy trafiają do Home Assistant.</p>
+  <details style="margin-bottom:14px"><summary><b>Uwaga przy pierwszym wgraniu</b></summary><p class="hint">Ustal pokoje przed pierwszym dodaniem sterownika w HA — HA przyjmuje je z firmware tylko przy pierwszym dodaniu.</p></details>
   <div class="floors">${P.floors.map((f) => `<div class="card"><div class="fl-head"><input type="text" data-floor="${h(f.id)}" data-k="name" value="${h(f.name)}" aria-label="Nazwa piętra" style="font-weight:700">
     <input type="number" data-floor="${h(f.id)}" data-k="level" value="${h(f.level ?? 0)}" aria-label="Poziom" style="max-width:76px"></div>
     ${P.areas.filter((a) => a.floor === f.id).map((a) => `<div class="area"><input type="text" data-area="${h(a.id)}" data-k="name" value="${h(a.name)}" aria-label="Nazwa pokoju"><span class="cnt">${count(a.id)}</span>
@@ -647,7 +664,7 @@ function vRooms() {
 }
 
 function vLogicHead() {
-  return `<h1>Automatyzacje</h1><p class="lede" style="margin-bottom:0">Ułóż regułę z klocków „Kiedy” i akcji. Narzędzie samo decyduje, gdzie ją uruchomić: na sterowniku (działa bez HA), gdy wszystko jest na jednym sterowniku, albo w Home Assistant, gdy reguła obejmuje kilka sterowników. Proste przypisania przycisków ustawiasz w zakładce Przyciski.</p>`;
+  return `<h1>Automatyzacje</h1><p class="lede" style="margin-bottom:0">Ułóż regułę z klocków. Miejsce uruchomienia dobieramy automatycznie.</p>`;
 }
 
 const FILES = () => [
@@ -669,7 +686,7 @@ function vExport() {
   let text = ''; let err = '';
   try { text = f.get(); } catch (e) { err = String(e.message || e); }
   const pr = problems(); const col = { error: 'var(--err)', warn: 'var(--warn)', info: 'var(--switch)' };
-  return `<h1>Eksport</h1><p class="lede">Gotowe pliki do skopiowania. Każdy sterownik ma jeden plik ESPHome z obszarami, urządzeniami podrzędnymi, zdarzeniami przycisków i lokalną logiką; reguły obejmujące kilka sterowników trafiają do automatyzacji HA.</p>
+  return `<h1>Eksport</h1><p class="lede">Gotowe pliki do skopiowania — po jednym na sterownik.</p>
   ${pr.length ? `<div class="problems">${pr.map((p) => `<div class="problem" style="--c:${col[p.level]}">${h(p.msg)}</div>`).join('')}</div>` : ''}
   <div class="exp"><div><div class="files">${files.map((x) => `<button data-act="file" data-id="${h(x.id)}" aria-pressed="${x.id === f.id}"><span>${h(x.name)}</span><small>${h(x.sub)}</small></button>`).join('')}</div>
   <div class="card" style="margin-top:12px"><h2>Wdrożenie ręczne</h2><p class="hint">Z dodatkiem do HA wszystko to robi przycisk w zakładce <a href="#wdrozenie">Wdrożenie</a>.</p><ol class="steps"><li>Dopisz <b>secrets.yaml</b> w ESPHome Device Builder (Secrets).</li><li>Dla każdego sterownika wklej jego plik w Device Builder i wybierz Install → Wirelessly. Przy pierwszym wgraniu podaj stary adres w ustawieniach sterownika.</li><li>Dodaj sterowniki w HA (Ustawienia → Urządzenia → ESPHome) — obwody pojawią się jako osobne urządzenia we właściwych pokojach.</li><li>Wklej <b>automations.yaml</b> (tylko reguły międzysterownikowe).</li><li>Wydrukuj <b>zestawienie.md</b> do rozdzielnicy.</li></ol></div></div>
@@ -730,7 +747,7 @@ function renderRules() {
     return `<button class="rule" data-act="rule" data-id="${h(r.id)}" data-block="${h(r.blockId)}" aria-pressed="${sel?.id === r.id}" style="text-align:left"><b>${h(r.title)}</b><small>${h(triggerText(P, r))}</small> <span class="tag ${p[0]}">${p[1]}</span></button>`; }).join('')
     || '<p class="hint">Przeciągnij klocek z kategorii „Kiedy”, żeby utworzyć regułę.</p>'}
     ${blockProblems.map((p) => `<div class="problem" style="--c:var(--warn)">${h(p.msg)}</div>`).join('')}
-    <p class="hint">Oprócz reguł z klocków: ${bind.length} przypisań z tabeli Przyciski (${bind.filter((r) => r.place.where === 'local').length} lokalnie)${rules.some((r) => r.origin === 'auto') ? ` i ${rules.filter((r) => r.origin === 'auto').length} automatyczne (z szybkiej konfiguracji — nie są klockami i nie znikną przy edycji powyżej)` : ''}.</p>${prev}`;
+    <p class="hint">Ponadto: ${bind.length} przypisań przycisków${rules.some((r) => r.origin === 'auto') ? ` i ${rules.filter((r) => r.origin === 'auto').length} automatyczne` : ''}.</p>${prev}`;
 }
 
 // ---------- dialogs ----------
