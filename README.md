@@ -38,6 +38,7 @@ Przyciski działają lokalnie na sterowniku, także gdy HA nie działa.
 | Jeśli… | Zacznij od |
 |---|---|
 | chcesz po prostu, żeby działało | **tryb prosty**: zakładka *Start* → wpisz pokoje → *Utwórz projekt* → *Wdrożenie* → **Zrób wszystko** |
+| wolisz opisać dom słowami | **asystent AI**: zakładka *Start* → wpisz opis po polsku → *Wygeneruj z opisu* → zatwierdź → *Wdrożenie* |
 | jesteś instalatorem albo znasz ESPHome | **tryb zaawansowany**: tabela obwodów, logika z klocków, podgląd YAML, własny YAML na sterowniku, import obwodów z Excela |
 
 Przełącznik trybu jest w górnym pasku. Oba tryby pracują na tym samym projekcie.
@@ -105,12 +106,13 @@ Serwer domyślnie słucha tylko na `127.0.0.1` i nie ma własnego logowania — 
 konfigurator/            dodatek HA (config.yaml, Dockerfile, DOCS.md)
   app/server.py          backend (aiohttp): pliki, zadania ESPHome, API
   app/ha.py              Home Assistant: rejestry, automatyzacje, dodawanie ESPHome
+  app/ai.py              asystent AI: generowanie projektów z opisów
   app/web/               GUI (czysty JavaScript, bez budowania)
     js/gen.js            generator ESPHome / HA — jedyne źródło YAML
     js/model.js          model projektu, przykładowy dom, kreator
     js/profiles-boneio.js  profile płyt (z tools/extract_profiles.py)
 tools/                   testy generatora, sprawdzanie esphome config, ekstrakcja profili
-tests/                   testy backendu
+tests/                   testy backendu (w tym testy AI)
 docs/ARCHITEKTURA.md     jak to działa i co dalej
 ```
 

@@ -1,7 +1,7 @@
 // "Start" wizard (for non-technical users), "Wdrożenie" (one-click deploy through the add-on) and "Ustawienia".
 import { PROFILES, outputs, inputs, slug, genFiles, secretsMap, genHASync, profileFromDevice, parseCircuitsCSV, validate } from './gen.js';
 import { buildFromWizard, ROOM_PRESETS } from './model.js';
-import { server, api, follow } from './api.js';
+import { server, api, aiApi, follow } from './api.js';
 
 export const REPO_URL = 'https://github.com/Dawid268/konfigurator-boneio-ha';
 const BONEIO = PROFILES.filter((p) => p.vendor === 'boneIO' || p.id.startsWith('boneio'));
@@ -15,6 +15,10 @@ const W = {
     { name: 'Piętro', rooms: [room('Sypialnia', { covers: 1 }), room('Pokój dziecka', { covers: 1 }), room('Łazienka')] }],
   controllers: [{ profile: 'boneio-gen1-v07', name: 'Rozdzielnica', node: 'boneio-r1', address: '' }],
   found: null, // devices discovered in HA
+  aiDescription: '', // AI assistant description
+  aiGenerating: false,
+  aiError: '',
+  aiPreview: null, // generated project preview before applying
 };
 const D = { plan: null, log: [], busy: '', haDevices: null };
 
@@ -30,32 +34,55 @@ function need() {
 export function vStart(ctx) {
   const { h } = ctx; const n = need();
   const okOut = n.out <= n.have.out; const okIn = n.inp <= n.have.in; const fits = !n.warnings.length;
-  const num = (fi, ri, k, v) => `<input type="number" min="0" max="20" data-w="${fi}:${ri}:${k}" value="${h(v)}" aria-label="${k}">`;
+  const num = (fi, ri, k, v) => `<input type="number" min="0" max="20" inputmode="numeric" data-w="${fi}:${ri}:${k}" value="${h(v)}" aria-label="${k}">`;
   const floors = W.floors.map((f, fi) => `<div class="card wz-floor"><div class="fl-head"><input type="text" data-w="${fi}::name" value="${h(f.name)}" aria-label="Nazwa piętra" style="font-weight:700">
-      <button class="btn small ghost" data-act="w-del-floor" data-f="${fi}">Usuń piętro</button></div>
+      <button class="btn small ghost touch" data-act="w-del-floor" data-f="${fi}">Usuń piętro</button></div>
     <table class="wz"><thead><tr><th>Pokój</th><th title="Obwody oświetlenia">Światła</th><th title="Gniazda sterowane">Gniazda</th><th>Rolety</th><th title="Przyciski w ścianie (bez przycisków rolet)">Przyciski</th><th></th></tr></thead>
     <tbody>${f.rooms.map((r, ri) => `<tr><td><input type="text" data-w="${fi}:${ri}:name" value="${h(r.name)}" aria-label="Nazwa pokoju"></td>
       <td>${num(fi, ri, 'lights', r.lights)}</td><td>${num(fi, ri, 'sockets', r.sockets)}</td><td>${num(fi, ri, 'covers', r.covers)}</td><td>${num(fi, ri, 'buttons', r.buttons)}</td>
-      <td><button class="btn small ghost" data-act="w-del-room" data-f="${fi}" data-r="${ri}" aria-label="Usuń ${h(r.name)}">✕</button></td></tr>`).join('')}</tbody></table>
-    <div class="row wrap">${(ROOM_PRESETS[f.name] || ROOM_PRESETS.Parter).filter((p) => !f.rooms.some((r) => r.name === p)).map((p) => `<button class="btn small ghost" data-act="w-add-room" data-f="${fi}" data-n="${h(p)}">+ ${h(p)}</button>`).join('')}
-      <button class="btn small" data-act="w-add-room" data-f="${fi}" data-n="">+ inny pokój</button></div></div>`).join('');
+      <td><button class="btn small ghost touch" data-act="w-del-room" data-f="${fi}" data-r="${ri}" aria-label="Usuń ${h(r.name)}">✕</button></td></tr>`).join('')}</tbody></table>
+    <div class="row wrap">${(ROOM_PRESETS[f.name] || ROOM_PRESETS.Parter).filter((p) => !f.rooms.some((r) => r.name === p)).map((p) => `<button class="btn small ghost touch" data-act="w-add-room" data-f="${fi}" data-n="${h(p)}">+ ${h(p)}</button>`).join('')}
+      <button class="btn small touch" data-act="w-add-room" data-f="${fi}" data-n="">+ inny pokój</button></div></div>`).join('');
   const ctrls = W.controllers.map((c, ci) => { const k = cap(c.profile); return `<div class="wz-ctrl"><select data-wc="${ci}:profile">${BONEIO.map((p) => `<option value="${p.id}"${p.id === c.profile ? ' selected' : ''}>${h(p.label)}</option>`).join('')}</select>
-    <input type="text" data-wc="${ci}:name" value="${h(c.name)}" aria-label="Nazwa sterownika"><button class="btn small ghost" data-act="w-del-ctrl" data-c="${ci}" aria-label="Usuń sterownik">✕</button>
+    <input type="text" data-wc="${ci}:name" value="${h(c.name)}" aria-label="Nazwa sterownika"><button class="btn small ghost touch" data-act="w-del-ctrl" data-c="${ci}" aria-label="Usuń sterownik">✕</button>
     <span class="meta">${k.out} wyjść · ${k.in} wejść${c.haEntry ? ' · <span class="tag local">z HA</span>' : ''}</span></div>`; }).join('');
   const found = (W.found || []).filter((d) => !W.controllers.some((c) => c.haEntry === d.entry_id));
   const foundHtml = server.on ? (W.found === null ? '<p class="hint">Szukam sterowników w Home Assistant…</p>'
     : found.length ? `<p class="hint">Znalezione w Home Assistant:</p>${found.map((d) => { const g = profileFromDevice(d); return `<div class="wz-ctrl"><b>${h(d.name || d.title)}</b><span class="meta">${h(d.model || '?')} · ${h(d.host)}</span>
-      ${g?.profile ? `<button class="btn small" data-act="w-use" data-e="${h(d.entry_id)}">Użyj</button>` : '<span class="meta">nieobsługiwana płyta</span>'}</div>`; }).join('')}` : '<p class="hint">W Home Assistant nie ma jeszcze sterowników ESPHome — dodaj je ręcznie poniżej.</p>') : '';
+      ${g?.profile ? `<button class="btn small touch" data-act="w-use" data-e="${h(d.entry_id)}">Użyj</button>` : '<span class="meta">nieobsługiwana płyta</span>'}</div>`; }).join('')}` : '<p class="hint">W Home Assistant nie ma jeszcze sterowników ESPHome — dodaj je ręcznie poniżej.</p>') : '';
+  
+  // AI assistant section
+  const aiAvailable = server.on && server.ai?.has_key;
+  const aiSection = server.on ? `<div class="card ai-card">
+    <h2>Asystent AI</h2>
+    <p class="hint">Opisz swój dom po polsku — AI wygeneruje projekt. Możesz też wkleić zdjęcie planu lub schematu elektrycznego.</p>
+    <textarea id="ai-desc" placeholder="Np.: Mam parter z holem, salonem z 2 światłami i roletą okna tarasowego, kuchnią i łazienką. Na piętrze sypialnia z roletą, pokój dziecka i łazienka. Wszędzie po jednym przycisku. Sterownik boneIO 32x10." ${!aiAvailable ? 'disabled' : ''}>${h(W.aiDescription)}</textarea>
+    ${W.aiError ? `<div class="ai-error">${h(W.aiError)}</div>` : ''}
+    ${W.aiGenerating ? '<div class="ai-loading"><span class="spin"></span> Generuję projekt…</div>' : ''}
+    ${W.aiPreview ? `<div class="ai-preview">
+      <h3>Podgląd wygenerowanego projektu</h3>
+      <p>${h(W.aiPreview.name)} · ${W.aiPreview.floors?.length || 0} pięter · ${W.aiPreview.areas?.length || 0} pokoi · ${W.aiPreview.circuits?.length || 0} obwodów</p>
+      <div class="row"><button class="btn primary touch" data-act="ai-apply">Użyj tego projektu</button><button class="btn touch" data-act="ai-discard">Odrzuć</button></div>
+    </div>` : ''}
+    <div class="row">
+      <button class="btn touch${aiAvailable ? ' primary' : ''}" data-act="ai-generate" ${!aiAvailable || W.aiGenerating ? 'disabled' : ''}>
+        ${W.aiGenerating ? 'Generuję…' : 'Wygeneruj z opisu'}
+      </button>
+      ${!aiAvailable ? `<a class="btn ghost touch" href="#ustawienia">Skonfiguruj AI</a>` : ''}
+    </div>
+  </div>` : '';
+  
   return `<h1>Start — opisz swój dom</h1><p class="lede">Wpisz pokoje i ile w każdym jest świateł, gniazd, rolet i przycisków. Konfigurator sam rozłoży obwody na wyjścia sterowników, podłączy przyciski i przygotuje wszystko dla ESPHome i Home Assistant. Szczegóły zmienisz później na rozdzielnicy.</p>
   <div class="wz-grid"><div>
+    ${aiSection}
     <label class="f"><span>Nazwa domu</span><input type="text" data-wn value="${h(W.name)}"></label>
-    ${floors}<button class="btn" data-act="w-add-floor">+ Piętro</button></div>
-  <aside class="card wz-side"><h2>Sterowniki</h2>${foundHtml}${ctrls}<button class="btn small" data-act="w-add-ctrl">+ Sterownik</button>
+    ${floors}<button class="btn touch" data-act="w-add-floor">+ Piętro</button></div>
+  <aside class="card wz-side"><h2>Sterowniki</h2>${foundHtml}${ctrls}<button class="btn small touch" data-act="w-add-ctrl">+ Sterownik</button>
     <div class="wz-need"><div class="${okOut ? 'ok' : 'bad'}">Wyjścia: <b>${n.out}</b> potrzebne / ${n.have.out} dostępne</div><div class="${okIn ? 'ok' : 'bad'}">Wejścia: <b>${n.inp}</b> potrzebne / ${n.have.in} dostępne</div>
-    ${fits ? '<div class="ok">Wszystko się mieści ✔</div>' : `<div class="bad">${h(n.warnings[0])}${n.warnings.length > 1 ? ` (+${n.warnings.length - 1})` : ''}</div><button class="btn small" data-act="w-fit">Dobierz sterowniki automatycznie</button>`}</div>
+    ${fits ? '<div class="ok">Wszystko się mieści ✔</div>' : `<div class="bad">${h(n.warnings[0])}${n.warnings.length > 1 ? ` (+${n.warnings.length - 1})` : ''}</div><button class="btn small touch" data-act="w-fit">Dobierz sterowniki automatycznie</button>`}</div>
     <p class="hint">Każda roleta zajmuje 2 wyjścia i 2 przyciski (góra/dół). Przycisk pokoju: kliknięcie — światło, podwójne — drugie światło, przytrzymanie — gasi cały pokój.</p>
-    <button class="btn primary big" data-act="w-build">Utwórz projekt</button>
-    <p class="hint">Obecny projekt zostanie zastąpiony — przycisk „Cofnij” go przywróci.</p></aside></div>`;
+    <button class="btn primary big touch" data-act="w-build">Utwórz projekt</button>
+    <p class="hint">Obecny projekt zostanie zastąpiony — przycisk „Cofnij" go przywróci.</p></aside></div>`;
 }
 
 export async function discover(ctx) {
@@ -79,6 +106,42 @@ function fit() {
   }
 }
 
+// ---------------------------------------------------------------- AI assistant
+async function aiGenerate(ctx) {
+  const desc = document.getElementById('ai-desc')?.value?.trim();
+  if (!desc) { ctx.toast('Wpisz opis domu'); return; }
+  W.aiDescription = desc;
+  W.aiGenerating = true;
+  W.aiError = '';
+  W.aiPreview = null;
+  ctx.render();
+  
+  try {
+    const result = await aiApi.generate(desc, null);
+    W.aiPreview = result.project;
+    W.aiGenerating = false;
+    ctx.render();
+  } catch (e) {
+    W.aiGenerating = false;
+    W.aiError = e.body || e.message || 'Błąd generowania projektu';
+    ctx.render();
+  }
+}
+
+function aiApply(ctx) {
+  if (!W.aiPreview) return;
+  ctx.setProject(W.aiPreview);
+  W.aiPreview = null;
+  W.aiDescription = '';
+  ctx.toast('Projekt wygenerowany przez AI — sprawdź rozdzielnicę');
+  location.hash = '#sterowniki';
+}
+
+function aiDiscard(ctx) {
+  W.aiPreview = null;
+  ctx.render();
+}
+
 // ---------------------------------------------------------------- deployment
 const ctrlHost = (c) => c.address || `${c.node}.local`;
 function logLines(lines) {
@@ -95,9 +158,9 @@ export function vDeploy(ctx) {
     return `<h1>Wdrożenie</h1><p class="lede">Ta strona działa teraz w samej przeglądarce, więc nie może sama zapisać plików ani wgrać sterowników. Masz dwie drogi:</p>
     <div class="dep-grid"><div class="card"><h2>Automatycznie — dodatek do Home Assistant</h2><ol class="steps">
       <li>W Home Assistant: <b>Ustawienia → Dodatki → Sklep z dodatkami</b>, menu ⋮ → <b>Repozytoria</b>.</li>
-      <li>Dodaj adres: <code>${h(REPO_URL)}</code></li><li>Zainstaluj „Konfigurator boneIO” i włącz „Pokaż na pasku bocznym”.</li>
-      <li>W konfiguratorze w HA wczytaj ten projekt (menu „Wczytaj”) i kliknij <b>Zrób wszystko</b>.</li></ol>
-      <button class="btn" data-act="copy-json">Kopiuj projekt do przeniesienia</button></div>
+      <li>Dodaj adres: <code>${h(REPO_URL)}</code></li><li>Zainstaluj „Konfigurator boneIO" i włącz „Pokaż na pasku bocznym".</li>
+      <li>W konfiguratorze w HA wczytaj ten projekt (menu „Wczytaj") i kliknij <b>Zrób wszystko</b>.</li></ol>
+      <button class="btn touch" data-act="copy-json">Kopiuj projekt do przeniesienia</button></div>
     <div class="card"><h2>Ręcznie — kopiuj i wklej</h2><p>Zakładka <a href="#eksport">Eksport</a> ma gotowe pliki: YAML dla każdego sterownika, <code>secrets.yaml</code> i automatyzacje HA, z instrukcją krok po kroku.</p></div></div>`;
   }
   const busy = D.busy; const dis = busy ? ' disabled' : '';
@@ -105,20 +168,20 @@ export function vDeploy(ctx) {
     ${f.foreign ? '<span class="tag err">plik pisany ręcznie</span>' : ''}</td><td>${f.diff ? `<details><summary>różnice</summary><pre class="code">${h(f.diff)}</pre></details>` : ''}</td></tr>`).join('')}</tbody></table>` : '';
   const ha = D.haDevices;
   const ctrlRows = p.controllers.map((c) => { const inHa = ha && findHa(ha, c); return `<tr><td><b>${h(c.name)}</b><br><small class="meta">${h(c.node)} · ${h(ctrlHost(c))}</small></td>
-    <td><button class="btn small" data-act="d-validate" data-n="${h(c.node)}"${dis}>Sprawdź</button> <button class="btn small" data-act="d-install" data-n="${h(c.node)}"${dis || (server.esphome ? '' : ' disabled')}>Wgraj</button></td>
-    <td>${!server.ha ? '<span class="meta">brak połączenia z HA</span>' : inHa ? '<span class="tag local">w HA</span>' : `<button class="btn small" data-act="d-add" data-n="${h(c.node)}"${dis}>Dodaj do HA</button>`}</td></tr>`; }).join('');
+    <td><button class="btn small touch" data-act="d-validate" data-n="${h(c.node)}"${dis}>Sprawdź</button> <button class="btn small touch" data-act="d-install" data-n="${h(c.node)}"${dis || (server.esphome ? '' : ' disabled')}>Wgraj</button></td>
+    <td>${!server.ha ? '<span class="meta">brak połączenia z HA</span>' : inHa ? '<span class="tag local">w HA</span>' : `<button class="btn small touch" data-act="d-add" data-n="${h(c.node)}"${dis}>Dodaj do HA</button>`}</td></tr>`; }).join('');
   return `<h1>Wdrożenie</h1><p class="lede">Jeden przycisk zapisuje pliki w ESPHome, sprawdza je, wgrywa na sterowniki, dodaje sterowniki do Home Assistant i ustawia piętra, pokoje, etykiety i automatyzacje. Każdy krok możesz też uruchomić osobno.</p>
   ${errs.length ? `<div class="problems">${errs.map((x) => `<div class="problem" style="--c:var(--err)">${h(x.msg)}</div>`).join('')}</div>` : ''}
-  <div class="row" style="margin:6px 0 18px"><button class="btn primary big" data-act="d-all"${dis || (errs.length ? ' disabled' : '')}>Zrób wszystko</button>
-    ${busy ? `<span class="spin"></span><b>${h(busy)}</b><button class="btn small ghost" data-act="d-stop">Przerwij</button>` : ''}<span class="grow"></span>
+  <div class="row" style="margin:6px 0 18px"><button class="btn primary big touch" data-act="d-all"${dis || (errs.length ? ' disabled' : '')}>Zrób wszystko</button>
+    ${busy ? `<span class="spin"></span><b>${h(busy)}</b><button class="btn small ghost touch" data-act="d-stop">Przerwij</button>` : ''}<span class="grow"></span>
     <span class="meta">ESPHome: ${server.esphome ? 'dostępny' : 'brak — wgrywaj w ESPHome Device Builder'} · Home Assistant: ${server.ha ? 'połączony' : 'brak'}</span></div>
   <div class="dep-grid"><div>
     <div class="card"><h2>1. Pliki ESPHome</h2><p class="hint">Trafiają do <code>${h(server.info?.esphome_dir || 'esphome')}</code>. Zmieniane pliki są wcześniej kopiowane do <code>.konfigurator-kopie</code>.</p>
-      <div class="row"><button class="btn" data-act="d-plan"${dis}>Pokaż zmiany</button><button class="btn" data-act="d-apply"${dis}>Zapisz pliki</button></div>${planHtml}</div>
+      <div class="row"><button class="btn touch" data-act="d-plan"${dis}>Pokaż zmiany</button><button class="btn touch" data-act="d-apply"${dis}>Zapisz pliki</button></div>${planHtml}</div>
     <div class="card"><h2>2. Sterowniki</h2><table class="tbl"><tbody>${ctrlRows}</tbody></table>
       <p class="hint">Pierwsze wgranie trwa kilka minut (kompilacja). Sterownik musi być w sieci; gdy ma dziś inną nazwę, wpisz jego adres IP w ustawieniach sterownika.</p></div>
     <div class="card"><h2>3. Home Assistant</h2><p class="hint">Tworzy brakujące piętra, pokoje i etykiety, przypisuje urządzenia do pokoi i zapisuje automatyzacje z prefiksem <code>ks_</code> (stare z tym prefiksem usuwa, Twoich nie rusza).</p>
-      <button class="btn" data-act="d-sync"${dis || (server.ha ? '' : ' disabled')}>Synchronizuj z Home Assistant</button></div></div>
+      <button class="btn touch" data-act="d-sync"${dis || (server.ha ? '' : ' disabled')}>Synchronizuj z Home Assistant</button></div></div>
     <div class="card"><h2>Dziennik</h2><pre class="code log" id="joblog">${h(D.log.join('\n') || 'Tu pojawią się komunikaty.')}</pre></div></div>`;
 }
 
@@ -182,18 +245,35 @@ async function doAll(ctx) {
 // ---------------------------------------------------------------- settings (advanced)
 export function vSettings(ctx) {
   const { h, P } = ctx; const p = P(); const t = p.settings.timing || { click: 0.4, gap: 0.3, hold: 0.7 };
-  const num = (k, v, step = 0.05) => `<input type="number" step="${step}" min="0.05" max="5" data-set="timing.${k}" value="${h(v)}">`;
+  const num = (k, v, step = 0.05) => `<input type="number" step="${step}" min="0.05" max="5" inputmode="decimal" data-set="timing.${k}" value="${h(v)}">`;
+  
+  // AI configuration section
+  const ai = server.ai || {};
+  const aiSection = server.on ? `<div class="card"><h2>Asystent AI</h2>
+    <p class="hint">Asystent AI może generować projekty z opisów po polsku. Klucz API jest przechowywany tylko na serwerze.</p>
+    <label class="f"><span>Dostawca</span><select data-ai="provider">
+      <option value="meta"${ai.provider === 'meta' ? ' selected' : ''}>Meta Muse (muse-ember-1.1)</option>
+      <option value="openai"${ai.provider === 'openai' ? ' selected' : ''}>OpenAI (gpt-4o)</option>
+      <option value="anthropic"${ai.provider === 'anthropic' ? ' selected' : ''}>Anthropic (Claude)</option>
+    </select></label>
+    <label class="f"><span>Klucz API</span><input type="password" data-ai="api_key" placeholder="${ai.has_key ? '••••••••• (zapisany)' : 'Wklej klucz API'}" autocomplete="off"></label>
+    <label class="f"><span>Model (opcjonalnie)</span><input type="text" data-ai="model" value="${h(ai.model || '')}" placeholder="${h(ai.provider === 'meta' ? 'muse-ember-1.1' : ai.provider === 'openai' ? 'gpt-4o' : 'claude-sonnet-4-20250514')}"></label>
+    <button class="btn touch" data-act="ai-save">Zapisz ustawienia AI</button>
+    ${ai.has_key ? '<p class="hint ok">Asystent AI jest skonfigurowany i gotowy do użycia.</p>' : '<p class="hint">Aby użyć asystenta AI, wklej klucz API wybranego dostawcy.</p>'}
+  </div>` : '';
+  
   return `<h1>Ustawienia</h1><div class="dep-grid"><div>
+  ${aiSection}
   <div class="card"><h2>Przyciski</h2><div class="set3"><label class="f"><span>Maks. czas kliknięcia [s]</span>${num('click', t.click)}</label>
     <label class="f"><span>Przerwa przy podwójnym [s]</span>${num('gap', t.gap)}</label><label class="f"><span>Przytrzymanie od [s]</span>${num('hold', t.hold)}</label></div>
     <p class="hint">Krótsze czasy = szybsza reakcja, ale trudniej trafić podwójne kliknięcie. Pojedyncze kliknięcie czeka na ewentualne drugie tylko wtedy, gdy przycisk ma przypisane podwójne.</p></div>
   <div class="card"><h2>ESPHome</h2><label class="f"><span>Minimalna wersja ESPHome</span><input type="text" data-set="esphomeMin" value="${h(p.settings.esphomeMin)}"></label>
     <label class="f"><span>Strefa czasowa (reguły czasowe)</span><input type="text" data-set="timezone" value="${h(p.settings.timezone || 'Europe/Warsaw')}"></label></div>
   <div class="card"><h2>Import obwodów z arkusza</h2><p class="hint">Wklej kolumny z Excela: <code>sterownik; wyjście; rodzaj; nazwa; pokój; etykiety; zabezpieczenie; otwieranie [s]; zamykanie [s]</code>. Istniejące obwody na tych samych wyjściach zostaną zastąpione.</p>
-    <textarea id="csv" placeholder="R1;1;światło;Sufit;Salon;oświetlenie;F1"></textarea><button class="btn" data-act="s-csv">Importuj</button></div></div>
+    <textarea id="csv" placeholder="R1;1;światło;Sufit;Salon;oświetlenie;F1"></textarea><button class="btn touch" data-act="s-csv">Importuj</button></div></div>
   <div><div class="card"><h2>Własny YAML na sterowniku</h2><p class="hint">Dla zaawansowanych: dowolne sekcje ESPHome (czujniki, Modbus, 1-Wire…) dołączane do pliku sterownika jako pakiet. Konfigurator nie zmienia tego tekstu.</p>
     ${p.controllers.map((c) => `<label class="f"><span>${h(c.name)} <code>${h(c.node)}</code></span><textarea class="mono" data-extra="${h(c.id)}" spellcheck="false" placeholder="sensor:\n  - platform: dallas_temp\n    ...">${h(c.extraYaml || '')}</textarea></label>`).join('')}</div>
-  <div class="card"><h2>Projekt</h2><div class="row wrap"><button class="btn" data-act="s-download">Pobierz plik projektu</button><button class="btn" data-act="copy-json">Kopiuj projekt</button></div>
+  <div class="card"><h2>Projekt</h2><div class="row wrap"><button class="btn touch" data-act="s-download">Pobierz plik projektu</button><button class="btn touch" data-act="copy-json">Kopiuj projekt</button></div>
     <p class="hint">Plik projektu zawiera klucze API sterowników — traktuj go jak hasło.</p></div></div></div>`;
 }
 
@@ -213,6 +293,7 @@ export function onChange(ctx, t) {
     return true;
   }
   if (t.dataset.extra) { ctx.mutate(() => { ctx.P().controllers.find((c) => c.id === t.dataset.extra).extraYaml = v; }, { render: false }); ctx.toast('Zapisano własny YAML'); return true; }
+  if (t.id === 'ai-desc') { W.aiDescription = v; return true; }
   return false;
 }
 
@@ -237,6 +318,22 @@ export function onClick(ctx, b) {
       if (warnings.length) ctx.ask(`<h2>Projekt utworzony, ale…</h2><ul>${warnings.map((w) => `<li>${ctx.h(w)}</li>`).join('')}</ul><p>Dodaj sterownik albo zmniejsz liczby i utwórz projekt ponownie.</p>`);
       location.hash = '#sterowniki'; return true;
     }
+    // AI actions
+    case 'ai-generate': aiGenerate(ctx); return true;
+    case 'ai-apply': aiApply(ctx); return true;
+    case 'ai-discard': aiDiscard(ctx); return true;
+    case 'ai-save': {
+      const provider = document.querySelector('[data-ai="provider"]')?.value || 'meta';
+      const api_key = document.querySelector('[data-ai="api_key"]')?.value || '';
+      const model = document.querySelector('[data-ai="model"]')?.value || '';
+      aiApi.setConfig({ provider, api_key: api_key || undefined, model }).then((r) => {
+        server.ai = r.config;
+        ctx.toast('Ustawienia AI zapisane');
+        ctx.render();
+      }).catch((e) => ctx.toast(`Błąd: ${e.message}`));
+      return true;
+    }
+    // Deploy actions
     case 'd-plan': run('Porównuję pliki…', () => plan(ctx)); return true;
     case 'd-apply': run('Zapisuję pliki…', async () => {
       const pl = await plan(ctx); const foreign = pl.filter((f) => f.foreign).map((f) => f.path);

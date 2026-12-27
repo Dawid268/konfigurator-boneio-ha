@@ -25,6 +25,7 @@ from pathlib import Path
 from aiohttp import web
 
 from .ha import HA, HAError
+from .ai import AIAssistant, AIConfig, AIError, load_ai_config, save_ai_config
 
 _LOG = logging.getLogger("konfigurator")
 WEB_DIR = Path(__file__).parent / "web"
@@ -164,12 +165,17 @@ def create_app(s: Settings, ingress_only: bool = False) -> web.Application:
         except ValueError as e:
             raise web.HTTPBadRequest(text="Niepoprawny JSON") from e
 
+    # ---- AI assistant
+    ai_config = load_ai_config(s.data_dir)
+    ai = AIAssistant(ai_config)
+
     @routes.get("/api/status")
     async def status(_: web.Request) -> web.Response:
         return web.json_response({
             "mode": "server", "ha": ha.available, "esphome": shutil.which(s.esphome_bin) is not None,
             "esphome_dir": str(s.esphome_dir), "has_project": project_file.exists(),
             "esphome_dir_exists": s.esphome_dir.is_dir(),
+            "ai": ai_config.to_safe_dict(),
         })
 
     @routes.get("/api/project")
@@ -289,6 +295,53 @@ def create_app(s: Settings, ingress_only: bool = False) -> web.Application:
             return web.json_response({"result": await ha.add_esphome(str(d["host"]), str(d["key"]), int(d.get("port", 6053)))})
         except HAError as e:
             raise web.HTTPBadGateway(text=str(e)) from e
+
+    # ---- AI assistant endpoints
+    @routes.get("/api/ai/config")
+    async def ai_config_get(_: web.Request) -> web.Response:
+        return web.json_response(ai_config.to_safe_dict())
+
+    @routes.put("/api/ai/config")
+    async def ai_config_put(request: web.Request) -> web.Response:
+        nonlocal ai_config, ai
+        d = await body(request)
+        ai_config = AIConfig(
+            provider=d.get("provider", "meta"),
+            api_key=d.get("api_key", ai_config.api_key),  # Keep old key if not provided
+            model=d.get("model", ""),
+            base_url=d.get("base_url", ""),
+            max_tokens=d.get("max_tokens", 8192),
+            temperature=d.get("temperature", 0.3),
+        )
+        save_ai_config(s.data_dir, ai_config)
+        ai = AIAssistant(ai_config)
+        return web.json_response({"ok": True, "config": ai_config.to_safe_dict()})
+
+    @routes.post("/api/ai/generate")
+    async def ai_generate(request: web.Request) -> web.Response:
+        if not ai.available:
+            raise web.HTTPServiceUnavailable(text="Asystent AI nie jest skonfigurowany — dodaj klucz API w ustawieniach")
+        d = await body(request)
+        description = d.get("description", "")
+        if not description.strip():
+            raise web.HTTPBadRequest(text="Podaj opis domu")
+        current_project = d.get("project")
+        try:
+            project = await ai.generate_project(description, current_project)
+            return web.json_response({"project": project})
+        except AIError as e:
+            raise web.HTTPBadRequest(text=str(e)) from e
+
+    @routes.post("/api/ai/suggest")
+    async def ai_suggest(request: web.Request) -> web.Response:
+        if not ai.available:
+            return web.json_response({"suggestions": []})
+        d = await body(request)
+        project = d.get("project")
+        if not project:
+            raise web.HTTPBadRequest(text="Brak projektu")
+        suggestions = await ai.suggest_improvements(project)
+        return web.json_response({"suggestions": suggestions})
 
     @routes.get("/")
     async def index(_: web.Request) -> web.FileResponse:

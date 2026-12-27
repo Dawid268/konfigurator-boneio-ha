@@ -1,6 +1,6 @@
 // Talks to the add-on backend when there is one. In a plain browser (or the published demo) every call fails
 // softly and the UI falls back to copy/paste export.
-export const server = { on: false, ha: false, esphome: false, info: null };
+export const server = { on: false, ha: false, esphome: false, ai: null, info: null };
 
 async function call(method, path, body) {
   const r = await fetch(path, { method, headers: body ? { 'Content-Type': 'application/json' } : {}, body: body ? JSON.stringify(body) : undefined });
@@ -15,6 +15,14 @@ export const api = {
   del: (p) => call('DELETE', p),
 };
 
+// AI assistant helpers
+export const aiApi = {
+  getConfig: () => api.get('api/ai/config'),
+  setConfig: (cfg) => api.put('api/ai/config', cfg),
+  generate: (description, project) => api.post('api/ai/generate', { description, project }),
+  suggest: (project) => api.post('api/ai/suggest', { project }),
+};
+
 export async function detect() {
   try {
     const ctl = new AbortController(); const t = setTimeout(() => ctl.abort(), 2500);
@@ -22,7 +30,7 @@ export async function detect() {
     if (!r.ok) return server;
     const s = await r.json();
     if (s?.mode !== 'server') return server;
-    Object.assign(server, { on: true, ha: !!s.ha, esphome: !!s.esphome, info: s });
+    Object.assign(server, { on: true, ha: !!s.ha, esphome: !!s.esphome, ai: s.ai || null, info: s });
   } catch { /* no backend */ }
   return server;
 }
