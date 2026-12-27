@@ -14,3 +14,9 @@ homeassistant_api: true
 map:
   - homeassistant_config:rw
 stage: experimental
+options:
+  ai_provider: ""
+  ai_api_key: ""
+schema:
+  ai_provider: "str?"
+  ai_api_key: "password?"

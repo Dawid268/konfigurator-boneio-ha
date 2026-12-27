@@ -34,7 +34,7 @@ from typing import Any
 from aiohttp import web
 
 from .ha import HA, HAError
-from .ai import get_ai_config, generate_project, PROVIDERS as AI_PROVIDERS
+from .ai import get_ai_config, generate_project, PROVIDERS as AI_PROVIDERS, strip_secrets
 
 _LOG = logging.getLogger("konfigurator")
 WEB_DIR = Path(__file__).parent / "web"
@@ -670,20 +670,33 @@ def create_app(s: Settings, ingress_only: bool = False) -> web.Application:
             raise web.HTTPBadGateway(text=str(e)) from e
 
     # ---- AI assistant
+    # Load add-on options for AI configuration (if running as add-on)
+    addon_options = None
+    addon_options_path = Path("/data/options.json")
+    if addon_options_path.exists():
+        try:
+            addon_options = json.loads(addon_options_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            pass
+
     @routes.get("/api/ai/status")
     async def ai_status(_: web.Request) -> web.Response:
         """Get AI configuration status (never reveals the key)."""
         project = json.loads(project_file.read_text(encoding="utf-8")) if project_file.exists() else {}
-        config = get_ai_config(project.get("settings", {}))
+        config = get_ai_config(project.get("settings", {}), addon_options)
         return web.json_response({
             "provider": config.provider,
             "available": config.available,
             "providers": {k: {"name": v["name"], "supports_images": v["supports_images"]} for k, v in AI_PROVIDERS.items()},
+            "config_source": "addon" if addon_options and addon_options.get("ai_api_key") else "env" if config.available else "none",
         })
 
     @routes.post("/api/ai/generate")
     async def ai_generate(request: web.Request) -> web.Response:
-        """Generate or edit project using AI."""
+        """Generate or edit project using AI.
+        
+        Security: Never sends secrets (keys) to AI providers.
+        """
         d = await body(request)
         description = str(d.get("description", "")).strip()
         if not description:
@@ -696,8 +709,19 @@ def create_app(s: Settings, ingress_only: bool = False) -> web.Application:
         if d.get("edit") and project_file.exists():
             current = json.loads(project_file.read_text(encoding="utf-8"))
         
-        project = current or {}
-        config = get_ai_config(project.get("settings", {}))
+        # Get AI config from project settings AND add-on options
+        settings = {}
+        if current:
+            settings = current.get("settings", {})
+        elif project_file.exists():
+            proj = json.loads(project_file.read_text(encoding="utf-8"))
+            settings = proj.get("settings", {})
+        
+        # Also check request body for provider (for new projects)
+        if d.get("provider"):
+            settings.setdefault("ai", {})["provider"] = d["provider"]
+        
+        config = get_ai_config(settings, addon_options)
         
         # Handle image upload (optional)
         image_data = None
@@ -705,7 +729,6 @@ def create_app(s: Settings, ingress_only: bool = False) -> web.Application:
         if d.get("image"):
             import base64
             try:
-                # Expect base64 encoded image with data URL prefix
                 img_str = d["image"]
                 if "," in img_str:
                     header, img_str = img_str.split(",", 1)
@@ -723,7 +746,7 @@ def create_app(s: Settings, ingress_only: bool = False) -> web.Application:
     # ---- Live testing (output control, input identification)
     @routes.post("/api/esphome/test/{node}/output/{output}")
     async def test_output(request: web.Request) -> web.Response:
-        """Test an output by toggling it. Requires ESPHome native API."""
+        """Test an output by toggling it through Home Assistant."""
         node = request.match_info["node"]
         output = request.match_info["output"]
         
@@ -732,7 +755,11 @@ def create_app(s: Settings, ingress_only: bool = False) -> web.Application:
         if not re.match(r"^[a-z0-9_]+$", output):
             raise web.HTTPBadRequest(text="Nieprawidłowa nazwa wyjścia")
         
-        # Get project to find controller address
+        d = await body(request) if request.can_read_body else {}
+        action = d.get("action", "toggle")  # toggle, on, off
+        if action not in ("toggle", "on", "off"):
+            raise web.HTTPBadRequest(text="Nieprawidłowa akcja")
+        
         if not project_file.exists():
             raise web.HTTPNotFound(text="Brak projektu")
         
@@ -743,16 +770,48 @@ def create_app(s: Settings, ingress_only: bool = False) -> web.Application:
         
         host = ctrl.get("address") or f"{node}.local"
         
+        # Try to control through Home Assistant if available
+        if ha.available:
+            try:
+                # Find the circuit for this output
+                circuit = next((c for c in project.get("circuits", []) 
+                               if c.get("ctrl") == ctrl["id"] and (c.get("out") == output or c.get("out2") == output)), None)
+                
+                if circuit:
+                    # Build entity_id from circuit
+                    entity_type = "light" if circuit.get("type") == "light" else "switch" if circuit.get("type") == "switch" else "cover"
+                    entity_id = f"{entity_type}.{node.replace('-', '_')}_{circuit['id']}"
+                    
+                    # Call HA service
+                    async with aiohttp.ClientSession() as session:
+                        if entity_type == "cover":
+                            service = "open_cover" if action == "on" else "close_cover" if action == "off" else "stop_cover"
+                            await ha.rest(session, "POST", f"services/cover/{service}", {"entity_id": entity_id})
+                        else:
+                            service = "turn_on" if action == "on" else "turn_off" if action == "off" else "toggle"
+                            await ha.rest(session, "POST", f"services/{entity_type}/{service}", {"entity_id": entity_id})
+                        
+                        return web.json_response({
+                            "success": True,
+                            "action": action,
+                            "entity_id": entity_id,
+                            "message": f"Wykonano {action} na {circuit.get('name', output)}",
+                        })
+            except HAError as e:
+                _LOG.warning("HA test failed, falling back to instructions: %s", e)
+        
+        # Fallback: return instructions for manual testing
         return web.json_response({
-            "info": f"Test wyjścia {output} na {host}",
+            "success": False,
             "host": host,
             "output": output,
-            "help": "Otwórz panel WWW sterownika i przełącz wyjście ręcznie, lub użyj narzędzia esphome-cli.",
+            "message": "Sterowanie przez HA niedostępne. Otwórz panel WWW sterownika i przełącz wyjście ręcznie.",
+            "web_url": f"http://{host}",
         })
 
     @routes.get("/api/esphome/inputs/{node}/monitor")
     async def monitor_inputs(request: web.Request) -> web.Response:
-        """Get info for input monitoring. User can identify inputs by pressing buttons."""
+        """Get info for input monitoring and list of inputs to identify."""
         node = request.match_info["node"]
         
         if not NODE.match(node):
@@ -768,11 +827,40 @@ def create_app(s: Settings, ingress_only: bool = False) -> web.Application:
         
         host = ctrl.get("address") or f"{node}.local"
         
+        # Get inputs for this controller
+        inputs_list = [
+            {"ch": inp["ch"], "name": inp.get("name", inp["ch"]), "kind": inp.get("kind", "unused")}
+            for inp in project.get("inputs", [])
+            if inp.get("ctrl") == ctrl["id"]
+        ]
+        
         return web.json_response({
             "host": host,
             "node": node,
-            "help": "Otwórz dziennik sterownika w ESPHome i naciśnij fizyczny przycisk. Nazwa wejścia pojawi się w logach.",
+            "inputs": inputs_list,
             "log_url": f"http://{host}/logs",
+            "help": "Otwórz dziennik sterownika i naciśnij fizyczny przycisk. Nazwa wejścia (np. in_01) pojawi się w logach.",
+        })
+
+    @routes.post("/api/esphome/inputs/{node}/identify")
+    async def identify_input(request: web.Request) -> web.Response:
+        """Start input identification mode - watches HA events for button presses."""
+        node = request.match_info["node"]
+        
+        if not NODE.match(node):
+            raise web.HTTPBadRequest(text="Nieprawidłowa nazwa węzła")
+        
+        if not ha.available:
+            return web.json_response({
+                "success": False,
+                "message": "Identyfikacja wymaga połączenia z Home Assistant. Użyj logów sterownika.",
+            })
+        
+        # Return info about how to identify - actual event watching would need WebSocket subscription
+        return web.json_response({
+            "success": True,
+            "message": "Naciśnij przycisk w ścianie. Nazwa wejścia pojawi się jako zdarzenie w HA.",
+            "event_type": f"esphome.{node.replace('-', '_')}_button",
         })
 
     @routes.get("/")

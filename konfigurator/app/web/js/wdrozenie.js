@@ -19,78 +19,183 @@ function emptyWizard() {
   };
 }
 let W = emptyWizard();
-const D = { plan: null, log: [], busy: '', haDevices: null, haAreas: null, addErrors: [], aiPreview: null, yamlImport: null };
+const D = { plan: null, log: [], busy: '', haDevices: null, haAreas: null, addErrors: [], aiPreview: null, yamlImport: null, aiStatus: undefined };
 
-// Simple YAML parser for ESPHome files (extracts node name, outputs, inputs)
+// YAML parser for ESPHome/boneIO files
+// Supports: konfigurator-generated files, official boneIO format
 function parseEsphomeYaml(yaml, project) {
   try {
-    const result = { node: null, profile: null, outputs: [], inputs: [], error: null };
+    const result = { 
+      node: null, 
+      profile: null, 
+      outputs: [], 
+      inputs: [], 
+      warnings: [],
+      error: null,
+      source: null, // 'konfigurator' | 'boneio-official' | 'unknown'
+    };
     
-    // Extract node name from esphome: name:
-    const nameMatch = yaml.match(/esphome:\s*\n\s*name:\s*["']?([a-z0-9_-]+)["']?/i);
-    if (nameMatch) result.node = nameMatch[1];
-    
-    // Detect profile from packages or model references
-    if (yaml.includes('boneio-32x10') || yaml.includes('32x10')) result.profile = 'boneio-gen1-v07';
-    else if (yaml.includes('boneio-8x10a') || yaml.includes('8x10a')) result.profile = 'boneio-8x10a-gen2';
-    else if (yaml.includes('input24') || yaml.includes('Input24')) result.profile = 'boneio-input24-gen2';
-    
-    // Extract lights (outputs)
-    const lightMatches = yaml.matchAll(/light:\s*\n((?:\s+-[^\n]+\n?)+)/g);
-    for (const m of lightMatches) {
-      const block = m[1];
-      const items = block.matchAll(/-\s*(?:platform:\s*\w+\s*\n\s*)?(?:id:\s*["']?(\w+)["']?\s*\n\s*)?name:\s*["']?([^"'\n]+)["']?/g);
-      for (const item of items) {
-        const id = item[1] || `light_${result.outputs.length + 1}`;
-        const name = item[2]?.trim() || id;
-        // Try to map to output number
-        const outMatch = id.match(/out_?(\d+)|o(\d+)/i);
-        const outId = outMatch ? `out_${String(outMatch[1] || outMatch[2]).padStart(2, '0')}` : `out_${String(result.outputs.length + 1).padStart(2, '0')}`;
-        result.outputs.push({ id: outId, name, type: 'light' });
-      }
+    // Detect source format
+    if (yaml.includes('wygenerowane przez Konfigurator')) {
+      result.source = 'konfigurator';
+    } else if (yaml.includes('boneio.') || yaml.includes('boneIO')) {
+      result.source = 'boneio-official';
+    } else {
+      result.source = 'unknown';
     }
     
-    // Extract switches (outputs)
-    const switchMatches = yaml.matchAll(/switch:\s*\n((?:\s+-[^\n]+\n?)+)/g);
-    for (const m of switchMatches) {
-      const block = m[1];
-      const items = block.matchAll(/-\s*(?:platform:\s*\w+\s*\n\s*)?(?:id:\s*["']?(\w+)["']?\s*\n\s*)?name:\s*["']?([^"'\n]+)["']?/g);
-      for (const item of items) {
-        const id = item[1] || `switch_${result.outputs.length + 1}`;
-        const name = item[2]?.trim() || id;
-        // Skip internal switches
-        if (name.startsWith('local_') || name === 'restart' || id.includes('restart')) continue;
-        const outMatch = id.match(/out_?(\d+)|o(\d+)/i);
-        const outId = outMatch ? `out_${String(outMatch[1] || outMatch[2]).padStart(2, '0')}` : `out_${String(result.outputs.length + 1).padStart(2, '0')}`;
-        if (!result.outputs.some((o) => o.id === outId)) {
-          result.outputs.push({ id: outId, name, type: 'switch' });
+    // Extract node name from substitutions or esphome.name
+    const subsMatch = yaml.match(/substitutions:\s*\n\s*name:\s*["']?([a-z0-9_-]+)["']?/i);
+    const esphomeMatch = yaml.match(/esphome:\s*\n\s*name:\s*["']?\$?\{?name\}?["']?/i) || yaml.match(/esphome:\s*\n\s*name:\s*["']?([a-z0-9_-]+)["']?/i);
+    result.node = subsMatch?.[1] || (esphomeMatch?.[1] && esphomeMatch[1] !== '${name}' ? esphomeMatch[1] : null) || subsMatch?.[1];
+    
+    // Detect profile from project name or package references
+    const projectMatch = yaml.match(/project:\s*\n\s*name:\s*["']?boneio\.([^"'\s]+)["']?/i);
+    const packageMatch = yaml.match(/packages:\s*\n(?:\s+\w+:\s*!include[^\n]+\n)*\s+board:\s*!include[^\n]*(boneio[^/\n]+)/i);
+    const modelStr = projectMatch?.[1] || packageMatch?.[1] || '';
+    
+    if (modelStr.includes('32x10') || yaml.includes('boneio-32x10') || yaml.includes('32x10-lights')) {
+      result.profile = modelStr.includes('v0_5') || modelStr.includes('v0_6') ? 'boneio-gen1-v05' : 'boneio-gen1-v07';
+    } else if (modelStr.includes('8x10a') || yaml.includes('8x10a')) {
+      result.profile = 'boneio-8x10a-gen2';
+    } else if (modelStr.includes('input24') || yaml.includes('input24')) {
+      result.profile = 'boneio-input24-gen2';
+    }
+    
+    // Parse devices section (konfigurator format) - most reliable
+    const devicesMatch = yaml.match(/devices:\s*\n((?:\s+-[^\n]+\n|\s+\w+:[^\n]+\n)+)/);
+    if (devicesMatch) {
+      const devBlock = devicesMatch[1];
+      const deviceItems = devBlock.split(/\n\s+-\s+/).filter(Boolean);
+      for (const item of deviceItems) {
+        const idMatch = item.match(/id:\s*["']?dev_([^"'\s\n]+)["']?/);
+        const nameMatch = item.match(/name:\s*["']([^"']+)["']|name:\s*([^"\n]+)/);
+        const areaMatch = item.match(/area_id:\s*["']?a_([^"'\s\n]+)["']?/);
+        
+        if (idMatch && nameMatch) {
+          const devId = idMatch[1]; // e.g., "r1_o01" or "r1_in_01"
+          const name = (nameMatch[1] || nameMatch[2])?.trim();
+          const area = areaMatch?.[1] || '';
+          
+          if (devId.includes('_o') && !devId.includes('_in')) {
+            // Output (circuit)
+            const outNum = devId.match(/_o(\d+)/)?.[1];
+            if (outNum) {
+              const outId = `out_${outNum.padStart(2, '0')}`;
+              if (!result.outputs.some((o) => o.id === outId)) {
+                result.outputs.push({ id: outId, name, type: 'light', area, _devId: devId });
+              }
+            }
+          } else if (devId.includes('_in') || devId.includes('in_')) {
+            // Input
+            const inNum = devId.match(/_in_?(\d+)|in_(\d+)/)?.[1] || devId.match(/in_?(\d+)/)?.[1];
+            if (inNum) {
+              const inId = `in_${inNum.padStart(2, '0')}`;
+              if (!result.inputs.some((i) => i.id === inId)) {
+                result.inputs.push({ id: inId, name, area });
+              }
+            }
+          }
         }
       }
     }
     
-    // Extract binary_sensor (inputs)
-    const binaryMatches = yaml.matchAll(/binary_sensor:\s*\n((?:\s+-[^\n]+\n?)+)/g);
-    for (const m of binaryMatches) {
-      const block = m[1];
-      const items = block.matchAll(/-\s*(?:platform:\s*\w+\s*\n\s*)?(?:id:\s*["']?(\w+)["']?\s*\n\s*)?name:\s*["']?([^"'\n]+)["']?/g);
-      for (const item of items) {
-        const id = item[1] || `in_${result.inputs.length + 1}`;
-        const name = item[2]?.trim() || id;
-        const inMatch = id.match(/in_?(\d+)|i(\d+)/i);
-        const inId = inMatch ? `in_${String(inMatch[1] || inMatch[2]).padStart(2, '0')}` : `in_${String(result.inputs.length + 1).padStart(2, '0')}`;
-        if (!result.inputs.some((i) => i.id === inId)) {
-          result.inputs.push({ id: inId, name });
+    // Parse light/switch/cover/binary_sensor sections (fallback for official boneIO format)
+    if (result.outputs.length === 0) {
+      // Extract lights
+      const lightSection = yaml.match(/^light:\s*\n((?:[ \t]+[^\n]+\n)*)/m);
+      if (lightSection) {
+        const items = [...lightSection[1].matchAll(/-\s*(?:[^\n]*\n(?:[ \t]+[^\n]+\n)*)/g)];
+        for (const [item] of items) {
+          const idMatch = item.match(/id:\s*["']?c_([^"'\s\n]+)["']?/) || item.match(/id:\s*["']?([^"'\s\n]+)["']?/);
+          const nameMatch = item.match(/name:\s*["']([^"']+)["']|name:\s*"([^"]+)"/);
+          if (nameMatch) {
+            const name = (nameMatch[1] || nameMatch[2])?.trim();
+            const rawId = idMatch?.[1] || '';
+            const outMatch = rawId.match(/o(\d+)|out_?(\d+)/i);
+            if (outMatch) {
+              const outId = `out_${(outMatch[1] || outMatch[2]).padStart(2, '0')}`;
+              if (!result.outputs.some((o) => o.id === outId)) {
+                result.outputs.push({ id: outId, name, type: 'light', _guessed: !idMatch });
+              }
+            } else {
+              result.warnings.push(`Światło "${name}" - nie można określić numeru wyjścia`);
+            }
+          }
+        }
+      }
+      
+      // Extract switches
+      const switchSection = yaml.match(/^switch:\s*\n((?:[ \t]+[^\n]+\n)*)/m);
+      if (switchSection) {
+        const items = [...switchSection[1].matchAll(/-\s*(?:[^\n]*\n(?:[ \t]+[^\n]+\n)*)/g)];
+        for (const [item] of items) {
+          // Skip internal/system switches
+          if (item.includes('internal: true') || item.includes('platform: restart') || item.includes('local_control')) continue;
+          
+          const idMatch = item.match(/id:\s*["']?c_([^"'\s\n]+)["']?/) || item.match(/id:\s*["']?([^"'\s\n]+)["']?/);
+          const nameMatch = item.match(/name:\s*["']([^"']+)["']|name:\s*"([^"]+)"/);
+          if (nameMatch) {
+            const name = (nameMatch[1] || nameMatch[2])?.trim();
+            const rawId = idMatch?.[1] || '';
+            const outMatch = rawId.match(/o(\d+)|out_?(\d+)/i);
+            if (outMatch) {
+              const outId = `out_${(outMatch[1] || outMatch[2]).padStart(2, '0')}`;
+              if (!result.outputs.some((o) => o.id === outId)) {
+                result.outputs.push({ id: outId, name, type: 'switch', _guessed: !idMatch });
+              }
+            }
+          }
         }
       }
     }
+    
+    // Extract inputs from binary_sensor (fallback)
+    if (result.inputs.length === 0) {
+      const binarySection = yaml.match(/^binary_sensor:\s*\n((?:[ \t]+[^\n]+\n)*)/m);
+      if (binarySection) {
+        const items = [...binarySection[1].matchAll(/-\s*(?:[^\n]*\n(?:[ \t]+[^\n]+\n)*)/g)];
+        for (const [item] of items) {
+          const idMatch = item.match(/id:\s*["']?([^"'\s\n]+)["']?/);
+          const nameMatch = item.match(/name:\s*["']([^"']+)["']|name:\s*"([^"]+)"/);
+          if (nameMatch) {
+            const name = (nameMatch[1] || nameMatch[2])?.trim();
+            const rawId = idMatch?.[1] || '';
+            const inMatch = rawId.match(/in_?(\d+)/i);
+            if (inMatch) {
+              const inId = `in_${inMatch[1].padStart(2, '0')}`;
+              if (!result.inputs.some((i) => i.id === inId)) {
+                result.inputs.push({ id: inId, name, _guessed: !idMatch });
+              }
+            } else if (name) {
+              result.warnings.push(`Wejście "${name}" - nie można określić numeru`);
+            }
+          }
+        }
+      }
+    }
+    
+    // Add warnings for guessed values
+    const guessedOutputs = result.outputs.filter((o) => o._guessed);
+    const guessedInputs = result.inputs.filter((i) => i._guessed);
+    if (guessedOutputs.length) {
+      result.warnings.push(`${guessedOutputs.length} wyjść z niedokładnym przypisaniem - sprawdź ręcznie`);
+    }
+    if (guessedInputs.length) {
+      result.warnings.push(`${guessedInputs.length} wejść z niedokładnym przypisaniem - sprawdź ręcznie`);
+    }
+    
+    // Clean up internal flags
+    result.outputs.forEach((o) => delete o._guessed);
+    result.inputs.forEach((i) => delete i._guessed);
     
     if (!result.node && !result.outputs.length && !result.inputs.length) {
-      result.error = 'Nie znaleziono rozpoznawalnych elementów ESPHome w pliku YAML';
+      result.error = 'Nie znaleziono rozpoznawalnych elementów ESPHome w pliku YAML. Upewnij się, że to plik boneIO lub wygenerowany przez konfigurator.';
     }
     
     return result;
   } catch (e) {
-    return { error: `Błąd parsowania: ${e.message}`, outputs: [], inputs: [] };
+    return { error: `Błąd parsowania: ${e.message}`, outputs: [], inputs: [], warnings: [] };
   }
 }
 
@@ -136,7 +241,25 @@ export function vStart(ctx) {
       ${g?.profile ? `<button class="btn small" data-act="w-use" data-e="${h(d.entry_id)}">Użyj</button>` : '<span class="meta">nieobsługiwana płyta</span>'}</div>`; }).join('')}` : '<p class="hint">W Home Assistant nie ma jeszcze sterowników ESPHome — dodaj je ręcznie poniżej.</p>') : '';
   const noCtrlHint = !W.controllers.length ? '<p class="hint warn">Dodaj sterownik z Home Assistant (powyżej) lub ręcznie, żeby móc utworzyć projekt.</p>' : '';
   const haAreasBtn = server.on && D.haAreas?.length ? `<button class="btn small ghost" data-act="w-import-ha-areas">Importuj pokoje z HA (${D.haAreas.length})</button>` : '';
+  
+  // Quick AI panel at the top - visible only if AI is configured
+  const aiStatus = D.aiStatus;
+  const quickAiPanel = aiStatus?.available ? `<div class="card highlight" style="margin-bottom:24px;border-left:4px solid var(--accent)">
+    <h2 style="margin-top:0">🤖 Szybki start z AI</h2>
+    <p class="hint">Opisz swój dom po polsku — asystent AI automatycznie utworzy projekt z odpowiednimi pokojami, obwodami i sterownikami.</p>
+    <label class="f" style="margin:12px 0"><span>Opisz swój dom</span><textarea id="ai-quick" rows="3" placeholder="Np.: Dom parterowy, 4 pokoje (salon, sypialnia, kuchnia, łazienka). W salonie 3 światła i roleta. W każdym pokoju 2 przyciski."></textarea></label>
+    <div class="row wrap"><button class="btn primary" data-act="ai-quick-generate">Wygeneruj projekt z AI</button>
+      <span class="hint" style="margin-left:8px">lub opisz ręcznie poniżej</span></div>
+    ${D.aiPreview ? `<div class="ai-preview" style="margin-top:12px;padding:12px;background:var(--bg2);border-radius:8px"><h3 style="margin:0 0 8px">Podgląd zmian:</h3><pre style="white-space:pre-wrap;font-size:12px">${ctx.h(D.aiPreview)}</pre>
+      <div class="row wrap" style="margin-top:8px"><button class="btn primary" data-act="ai-apply">Zastosuj</button><button class="btn ghost" data-act="ai-cancel">Anuluj</button></div></div>` : ''}
+  </div>` : (server.on ? `<div class="card" style="margin-bottom:24px;opacity:0.8">
+    <h2 style="margin-top:0">🤖 Automatyczna konfiguracja</h2>
+    <p class="hint">Asystent AI może automatycznie utworzyć projekt na podstawie opisu. Skonfiguruj go w <a href="#ustawienia">Ustawieniach</a> (sekcja "Asystent AI").</p>
+    ${W.found?.length ? '<p class="hint">Znaleziono sterowniki w Home Assistant — możesz je dodać z panelu obok.</p>' : ''}
+  </div>` : '');
+  
   return `<h1>Start — opisz swój dom</h1><p class="lede">Wpisz pokoje i ile w każdym jest świateł, gniazd, rolet i przycisków. Konfigurator sam rozłoży obwody na wyjścia sterowników, podłączy przyciski i przygotuje wszystko dla ESPHome i Home Assistant. Szczegóły zmienisz później na rozdzielnicy.</p>
+  ${quickAiPanel}
   <div class="wz-grid"><div>
     <label class="f"><span>Nazwa domu</span><input type="text" data-wn value="${h(W.name)}"></label>
     ${floors}<div class="row wrap"><button class="btn" data-act="w-add-floor">+ Piętro</button>${haAreasBtn}</div></div>
@@ -156,6 +279,9 @@ export async function discover(ctx) {
   }
   if (D.haAreas === null && server.ha) {
     try { D.haAreas = await api.get('api/ha/areas'); } catch { D.haAreas = []; }
+  }
+  if (D.aiStatus === undefined) {
+    try { D.aiStatus = await api.get('api/ai/status'); } catch { D.aiStatus = null; }
   }
   if (ctx.view() === 'start') ctx.render();
 }
@@ -625,6 +751,42 @@ export function onClick(ctx, b) {
       const dirname = b.dataset.d;
       ctx.ask(`<h2>Przywrócić pliki ESPHome?</h2><p>Pliki z kopii <b>${ctx.h(dirname)}</b> zastąpią obecne. Obecne pliki zostaną najpierw skopiowane.</p>`).then((ok) => {
         if (ok) api.post(`api/backups/esphome/${dirname}/restore`).then((r) => ctx.toast(`Przywrócono: ${r.restored.join(', ')}`)).catch((e) => ctx.toast(`Błąd: ${e.message}`));
+      });
+      return true;
+    }
+    case 'ai-quick-generate': {
+      const prompt = document.getElementById('ai-quick')?.value?.trim();
+      if (!prompt) return ctx.toast('Wpisz opis swojego domu'), true;
+      const btn = b;
+      btn.disabled = true;
+      btn.innerHTML = '<span class="spin"></span> Generuję...';
+      api.post('api/ai/generate', { description: prompt, edit: false }).then((r) => {
+        btn.disabled = false;
+        btn.textContent = 'Wygeneruj projekt z AI';
+        if (r.error) {
+          ctx.toast(`Błąd AI: ${r.error}`);
+          return;
+        }
+        D.aiPreview = JSON.stringify(r.project, null, 2);
+        ctx.render();
+        ctx.ask(`<h2>Podgląd projektu z AI</h2>
+          <p><b>${ctx.h(r.summary)}</b></p>
+          <details><summary>Szczegóły (JSON)</summary><pre class="code" style="max-height:300px;overflow:auto">${ctx.h(JSON.stringify(r.project, null, 2))}</pre></details>
+          <p class="hint">Możesz projekt zatwierdzić lub wrócić i zmodyfikować opis.</p>`).then((ok) => {
+          if (ok && r.project) {
+            ctx.setProject(r.project);
+            D.aiPreview = null;
+            ctx.toast('Projekt utworzony przez AI');
+            location.hash = '#rozdzielnica';
+          } else {
+            D.aiPreview = null;
+            ctx.render();
+          }
+        });
+      }).catch((e) => {
+        btn.disabled = false;
+        btn.textContent = 'Wygeneruj projekt z AI';
+        ctx.toast(`Błąd: ${e.message || e.body}`);
       });
       return true;
     }

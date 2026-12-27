@@ -131,15 +131,26 @@ class HA:
                     if want_area and main.get("area_id") != want_area:
                         await ws.call("config/device_registry/update", device_id=main["id"], area_id=want_area)
                     kids = [d for d in devices if d.get("via_device_id") == main["id"]]
-                    # Group children by name for smarter matching when names repeat
-                    children_by_name: dict[str, list[dict]] = {}
-                    for child in c.get("children", []):
-                        name = child["name"]
-                        children_by_name.setdefault(name, []).append(child)
-                    
-                    # First pass: match children that already have correct area (no change needed)
                     matched_kids: set[str] = set()
+                    
+                    # Matching strategy for identically named circuits:
+                    # 1. If child has ha_device_id, use it directly (stable identifier)
+                    # 2. If child has matching name + exact area, use that device
+                    # 3. If child has matching name + no area yet, pick first unmatched
+                    # 4. For remaining, match by name in order (fallback)
+                    
+                    # Pass 1: Match by stable ha_device_id (if previously synced)
                     for child in c.get("children", []):
+                        if child.get("ha_device_id"):
+                            d = next((x for x in kids if x["id"] == child["ha_device_id"]), None)
+                            if d and d["id"] not in matched_kids:
+                                matched_kids.add(d["id"])
+                                child["_matched_device"] = d
+                    
+                    # Pass 2: Match by name + exact area (already in correct area)
+                    for child in c.get("children", []):
+                        if "_matched_device" in child:
+                            continue
                         area_id = areas.get(child.get("area") or "", {}).get("area_id")
                         for d in kids:
                             if d["id"] in matched_kids:
@@ -149,20 +160,24 @@ class HA:
                                 child["_matched_device"] = d
                                 break
                     
-                    # Second pass: match remaining children to devices without area
+                    # Pass 3: Match by name to devices without area (first sync scenario)
+                    # Group children by name to handle multiple circuits with same name
+                    children_by_name: dict[str, list[dict]] = {}
                     for child in c.get("children", []):
-                        if "_matched_device" in child:
+                        if "_matched_device" not in child:
+                            children_by_name.setdefault(child["name"], []).append(child)
+                    
+                    for d in kids:
+                        if d["id"] in matched_kids:
                             continue
-                        area_id = areas.get(child.get("area") or "", {}).get("area_id")
-                        for d in kids:
-                            if d["id"] in matched_kids:
-                                continue
-                            if d.get("name") == child["name"] and not d.get("area_id"):
+                        if not d.get("area_id"):  # Device has no area yet
+                            waiting = children_by_name.get(d.get("name"), [])
+                            if waiting:
+                                child = waiting.pop(0)  # Take first unmatched child with this name
                                 matched_kids.add(d["id"])
                                 child["_matched_device"] = d
-                                break
                     
-                    # Third pass: match any remaining by name only (fallback)
+                    # Pass 4: Fallback - match remaining by name only
                     for child in c.get("children", []):
                         if "_matched_device" in child:
                             continue
@@ -174,12 +189,15 @@ class HA:
                                 child["_matched_device"] = d
                                 break
                     
-                    # Now process all matched children
+                    # Now process all matched children and update areas
                     for child in c.get("children", []):
                         match = child.pop("_matched_device", None)
                         if not match:
                             continue
-                        # Get the area_id for THIS child (not the one from previous iteration!)
+                        
+                        # Store the HA device_id for future stable matching
+                        child["ha_device_id"] = match["id"]
+                        
                         child_area_id = areas.get(child.get("area") or "", {}).get("area_id")
                         upd: dict[str, Any] = {}
                         if child_area_id and match.get("area_id") != child_area_id:
