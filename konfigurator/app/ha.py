@@ -86,6 +86,16 @@ class HA:
         return None
 
     # ---------- high level ----------
+    async def get_areas(self) -> list[dict]:
+        """Get list of areas from Home Assistant."""
+        async with aiohttp.ClientSession() as s:
+            ws = await self.ws_session(s)
+            try:
+                areas = await ws.call("config/area_registry/list")
+                return [{"area_id": a["area_id"], "name": a["name"], "floor_id": a.get("floor_id")} for a in areas]
+            finally:
+                await ws.close()
+
     async def sync(self, payload: dict) -> list[str]:
         """Bring floors, areas, labels, device areas/labels and generated automations in line with the project."""
         log: list[str] = []
@@ -121,23 +131,95 @@ class HA:
                     if want_area and main.get("area_id") != want_area:
                         await ws.call("config/device_registry/update", device_id=main["id"], area_id=want_area)
                     kids = [d for d in devices if d.get("via_device_id") == main["id"]]
+                    matched_kids: set[str] = set()
+                    
+                    # Matching strategy for identically named circuits:
+                    # 1. If child has ha_device_id, use it directly (stable identifier)
+                    # 2. If child has matching name + exact area, use that device
+                    # 3. If child has matching name + no area yet, pick first unmatched
+                    # 4. For remaining, match by name in order (fallback)
+                    
+                    # Pass 1: Match by stable ha_device_id (if previously synced)
                     for child in c.get("children", []):
+                        if child.get("ha_device_id"):
+                            d = next((x for x in kids if x["id"] == child["ha_device_id"]), None)
+                            if d and d["id"] not in matched_kids:
+                                matched_kids.add(d["id"])
+                                child["_matched_device"] = d
+                    
+                    # Pass 2: Match by name + exact area (already in correct area)
+                    for child in c.get("children", []):
+                        if "_matched_device" in child:
+                            continue
                         area_id = areas.get(child.get("area") or "", {}).get("area_id")
-                        match = next((d for d in kids if (d.get("name") == child["name"]) and d.get("area_id") in (area_id, None)), None) \
-                            or next((d for d in kids if d.get("name") == child["name"]), None)
+                        for d in kids:
+                            if d["id"] in matched_kids:
+                                continue
+                            if d.get("name") == child["name"] and d.get("area_id") == area_id:
+                                matched_kids.add(d["id"])
+                                child["_matched_device"] = d
+                                break
+                    
+                    # Pass 3: Match by name to devices without area (first sync scenario)
+                    # Group children by name to handle multiple circuits with same name
+                    children_by_name: dict[str, list[dict]] = {}
+                    for child in c.get("children", []):
+                        if "_matched_device" not in child:
+                            children_by_name.setdefault(child["name"], []).append(child)
+                    
+                    for d in kids:
+                        if d["id"] in matched_kids:
+                            continue
+                        if not d.get("area_id"):  # Device has no area yet
+                            waiting = children_by_name.get(d.get("name"), [])
+                            if waiting:
+                                child = waiting.pop(0)  # Take first unmatched child with this name
+                                matched_kids.add(d["id"])
+                                child["_matched_device"] = d
+                    
+                    # Pass 4: Fallback - match remaining by name only
+                    for child in c.get("children", []):
+                        if "_matched_device" in child:
+                            continue
+                        for d in kids:
+                            if d["id"] in matched_kids:
+                                continue
+                            if d.get("name") == child["name"]:
+                                matched_kids.add(d["id"])
+                                child["_matched_device"] = d
+                                break
+                    
+                    # Now process all matched children and update areas
+                    # Also build a mapping to persist ha_device_id
+                    device_mappings: list[dict] = []
+                    for child in c.get("children", []):
+                        match = child.pop("_matched_device", None)
                         if not match:
                             continue
-                        kids.remove(match)
+                        
+                        # Record the mapping for persistence
+                        device_mappings.append({
+                            "circuit_id": child.get("circuit_id"),
+                            "input_id": child.get("input_id"),
+                            "ha_device_id": match["id"],
+                            "controller_id": c.get("id"),
+                        })
+                        
+                        child_area_id = areas.get(child.get("area") or "", {}).get("area_id")
                         upd: dict[str, Any] = {}
-                        if area_id and match.get("area_id") != area_id:
-                            upd["area_id"] = area_id
+                        if child_area_id and match.get("area_id") != child_area_id:
+                            upd["area_id"] = child_area_id
                         lab = sorted({labels[n]["label_id"] for n in child.get("labels", []) if n in labels} | set(match.get("labels", [])))
                         if lab != sorted(match.get("labels", [])):
                             upd["labels"] = lab
                         if upd:
                             await ws.call("config/device_registry/update", device_id=match["id"], **upd)
-                            log.append(f"{c['name']} → {child['name']}: zaktualizowano pokój/etykiety")
+                            log.append(f"{c['name']} → {child['name']} ({child.get('area', 'bez pokoju')}): zaktualizowano pokój/etykiety")
                     log.append(f"{c['name']}: urządzenia sprawdzone")
+                    
+                    # Return mappings in log for server to persist
+                    if device_mappings:
+                        log.append(f"__MAPPINGS__:{json.dumps(device_mappings)}")
             finally:
                 await ws.close()
             log += await self.push_automations(s, payload.get("automations", ""))

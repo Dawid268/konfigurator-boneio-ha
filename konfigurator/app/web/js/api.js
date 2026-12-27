@@ -28,9 +28,14 @@ export async function detect() {
 }
 
 // Polls a job until it ends; onLines gets new output lines as they arrive.
-export async function follow(jobId, onLines) {
+// timeoutMs: optional timeout in milliseconds (default: no timeout)
+export async function follow(jobId, onLines, timeoutMs = 0) {
   let since = 0;
+  const startTime = Date.now();
   for (;;) {
+    if (timeoutMs > 0 && Date.now() - startTime > timeoutMs) {
+      return 'timeout';
+    }
     const st = await api.get(`api/jobs/${jobId}?since=${since}`);
     if (st.lines.length) onLines(st.lines);
     since = st.next;
