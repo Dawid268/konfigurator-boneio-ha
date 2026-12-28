@@ -413,6 +413,23 @@ def _input_watch_list(project: dict, devices: list[dict], entities: list[dict],
     return watch, warnings
 
 
+async def _rename_entities_with_own_names(ws: Any, entities: list[dict], device_id: Any, name: str) -> list[str]:
+    """Rename entities of one device that carry their own user name masking the device name.
+
+    Only the entity's name_by_user changes; entity_id (and thus automations)
+    stay untouched. Entities following the device name need no update.
+    Returns the entity_ids that were renamed.
+    """
+    renamed: list[str] = []
+    for e in entities or []:
+        if str(e.get("device_id")) != str(device_id) or e.get("disabled_by"):
+            continue
+        if e.get("name_by_user") and e["name_by_user"] != name and e.get("entity_id"):
+            await ws.call("config/entity_registry/update", entity_id=e["entity_id"], name_by_user=name)
+            renamed.append(str(e["entity_id"]))
+    return renamed
+
+
 def _snapshot_of(watch: list[dict], states_by_id: dict[str, dict]) -> dict[str, list[Any]]:
     out: dict[str, list[Any]] = {}
     for item in watch:
@@ -670,6 +687,65 @@ class HA:
                 "state_before": picked["state"],
                 "message": f"Wykonano {action} na encji {entity_id}"}
 
+    async def sync_circuit_label(self, project: dict, circuit: dict) -> dict:
+        """Push one circuit's label (name, room) to its exact HA device.
+
+        Sets the device's name_by_user and area_id (creating the HA area when
+        missing) and renames entities that carry their own masking name.
+        Device resolution goes through the exact ESPHome identifier matcher —
+        nothing is guessed by name when identifiers exist. Raises HAError /
+        HAResolveError on failure; callers keep the local label regardless.
+        Returns {"ha_device_id", "area_id", "renamed_entities", "room_created"}.
+        """
+        ctrl = next((c for c in project.get("controllers", []) if c.get("id") == circuit.get("ctrl")), None)
+        if ctrl is None:
+            raise HAResolveError(f"Obwód {circuit.get('name')} nie należy do żadnego sterownika w projekcie")
+        room_created = False
+        area_ha_id: str | None = None
+        renamed: list[str] = []
+        async with aiohttp.ClientSession() as s:
+            ws = await self.ws_session(s)
+            try:
+                devices = await ws.call("config/device_registry/list") or []
+                entities = await ws.call("config/entity_registry/list") or []
+                resolved = _resolve_project_devices(project, devices).get(str(ctrl.get("id")), {})
+                dev = resolved.get("circuits", {}).get(str(circuit.get("id")))
+                if dev is None:
+                    raise HAResolveError(
+                        f"Nie udało się dopasować urządzenia obwodu „{circuit.get('name')}” w HA "
+                        "po identyfikatorze ESPHome — najpierw wgraj firmware i dodaj sterownik do HA")
+                area_rec = next((a for a in project.get("areas", []) if a.get("id") == circuit.get("area")), None) \
+                    if circuit.get("area") else None
+                if area_rec is not None:
+                    areas = await ws.call("config/area_registry/list") or []
+                    rec = next((a for a in areas if area_rec.get("ha_id") and a.get("area_id") == area_rec["ha_id"]), None) \
+                        or next((a for a in areas if a.get("name") == area_rec.get("name")), None)
+                    if rec is None:
+                        floor_id = None
+                        floor_rec = next((f for f in project.get("floors", []) if f.get("id") == area_rec.get("floor")), None)
+                        if floor_rec is not None:
+                            floors = await ws.call("config/floor_registry/list") or []
+                            frec = next((f for f in floors if floor_rec.get("ha_id") and f.get("floor_id") == floor_rec["ha_id"]), None) \
+                                or next((f for f in floors if f.get("name") == floor_rec.get("name")), None)
+                            floor_id = frec.get("floor_id") if frec else None
+                        rec = await ws.call("config/area_registry/create", name=area_rec["name"], floor_id=floor_id)
+                        room_created = True
+                    area_ha_id = rec["area_id"]
+                name = str(circuit.get("name") or "")
+                upd: dict[str, Any] = {}
+                if name and dev.get("name_by_user") != name:
+                    upd["name_by_user"] = name
+                if area_ha_id and dev.get("area_id") != area_ha_id:
+                    upd["area_id"] = area_ha_id
+                if upd:
+                    await ws.call("config/device_registry/update", device_id=dev["id"], **upd)
+                if name:
+                    renamed = await _rename_entities_with_own_names(ws, entities, dev["id"], name)
+            finally:
+                await ws.close()
+        return {"ha_device_id": dev["id"], "area_id": area_ha_id,
+                "renamed_entities": renamed, "room_created": room_created}
+
     async def listen_start(self, project: dict, node: str, channels: list[str] | None = None) -> dict:
         async with aiohttp.ClientSession() as s:
             devices, entities = await self._registries(s)
@@ -785,6 +861,7 @@ class HA:
                         labels[name] = await ws.call("config/label_registry/create", name=name)
                         log.append(f"Utworzono etykietę {name}")
                 devices = await ws.call("config/device_registry/list")
+                entities = await ws.call("config/entity_registry/list") or []
                 for c in payload.get("controllers", []):
                     main = _find_main(devices, c)
                     if not main:
@@ -804,14 +881,14 @@ class HA:
                         match = matches.get(idx)
                         if not match:
                             continue
-                        mappings.append({
-                            "circuit_id": child.get("circuit_id"),
-                            "input_id": child.get("input_id"),
-                            "ha_device_id": match["id"],
-                            "controller_id": c.get("id"),
-                        })
+                        # A phone label saved locally but not yet confirmed in HA
+                        # (label_sync saved/error): this full sync must push the
+                        # current name/room instead of leaving the old HA name.
+                        pending_label = child.get("circuit_id") and child.get("label_sync") in ("saved", "error")
                         child_area_id = areas.get(child.get("area") or "", {}).get("area_id")
                         upd: dict[str, Any] = {}
+                        if pending_label and child.get("name") and match.get("name_by_user") != child["name"]:
+                            upd["name_by_user"] = child["name"]
                         if child_area_id and match.get("area_id") != child_area_id:
                             upd["area_id"] = child_area_id
                         lab = sorted({labels[n]["label_id"] for n in child.get("labels", []) if n in labels} | set(match.get("labels", [])))
@@ -820,6 +897,19 @@ class HA:
                         if upd:
                             await ws.call("config/device_registry/update", device_id=match["id"], **upd)
                             log.append(f"{c['name']} → {child['name']} ({child.get('area', 'bez pokoju')}): zaktualizowano pokój/etykiety")
+                        label_synced = False
+                        if pending_label and child.get("name"):
+                            await _rename_entities_with_own_names(ws, entities, match["id"], child["name"])
+                            label_synced = True
+                        mapping: dict[str, Any] = {
+                            "circuit_id": child.get("circuit_id"),
+                            "input_id": child.get("input_id"),
+                            "ha_device_id": match["id"],
+                            "controller_id": c.get("id"),
+                        }
+                        if label_synced:
+                            mapping["label_synced"] = True
+                        mappings.append(mapping)
                     log.append(f"{c['name']}: urządzenia sprawdzone")
             finally:
                 await ws.close()

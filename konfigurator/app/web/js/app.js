@@ -1,7 +1,7 @@
 // UI: cabinet view, circuit and button tables, rooms, block logic, export.
 import { PROFILES, profileOf, outputs, inputs, pairOf, pairMode, circuitById, ctrlById, areaById, circuitLabel, allRules, previewRule,
   genESPHome, genHAAutomations, genHAPlan, genSecrets, genWiring, validate, slug, TYPE, CLICK } from './gen.js';
-import { sampleProject, emptyProject } from './model.js';
+import { sampleProject, emptyProject, mergeProjectVersions } from './model.js';
 import { defineBlocks, TOOLBOX, compileWorkspace, irToState, triggerText } from './blocks.js';
 import { server, detect, api } from './api.js';
 import * as W from './wdrozenie.js';
@@ -13,6 +13,10 @@ const MODE_KEY = 'konfigurator.mode';
 const ui = { pick: null, focus: null, view: 'sterowniki', ctrl: null, sel: null, file: null, fCtrl: '', fArea: '', q: '', unused: false, rule: null, haStatus: null, ovQ: '', ovErr: '', ovByCircuit: {}, ovByInput: {}, ovBusy: {}, notice: null, noticeView: null };
 let ovTimer = null; let ovInFlight = false; let ovGen = 0; let ovPrevInputStates = {}; const ovLastPresses = [];
 let P; let ws = null; let loadingWs = false; let blockProblems = []; const hist = [];
+// Server project versioning: knownVersion/lastSynced describe the last state
+// known to match the server. Every autosave carries P._version as its base;
+// the server rejects stale bases (409) so phone labels survive laptop edits.
+let knownVersion = 0; let lastSynced = null; let saveBusy = false; let saveQueued = false; let conflictRetries = 0;
 const $ = (s) => document.querySelector(s);
 const h = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const TCOL = { light: 'var(--light)', switch: 'var(--switch)', cover: 'var(--cover)', button: 'var(--btn)', contact: 'var(--contact)' };
@@ -25,12 +29,16 @@ const chLabel = (ch) => ch.replace('out_', 'OUT ').replace('in_', 'IN ');
 // ---------- state ----------
 let firstRun = false;
 async function load() {
-  if (server.on) { try { const sp = await api.get('api/project'); if (sp?.controllers) P = sp; } catch { /* fall back to local copy */ } }
+  let fromServer = false;
+  if (server.on) { try { const sp = await api.get('api/project'); if (sp?.controllers) { P = sp; fromServer = true; } } catch { /* fall back to local copy */ } }
   if (!P) try { const s = localStorage.getItem(KEY); if (s) P = JSON.parse(s); } catch { /* no storage */ }
   // First run: an empty project and the Start screen (auto / manual / import /
   // view example), never the sample house saved as a real project. Existing
   // saved projects (server or localStorage) are loaded unchanged above.
-  if (!P || !P.controllers) { P = emptyProject(); firstRun = true; }
+  if (!P || !P.controllers) { P = emptyProject(); firstRun = true; fromServer = false; }
+  knownVersion = P._version || 0;
+  lastSynced = fromServer ? JSON.parse(JSON.stringify(P)) : null;
+  if (fromServer) { try { localStorage.setItem(KEY, JSON.stringify(P)); } catch { /* ignore */ } }
   normalise();
 }
 function normalise() {
@@ -43,8 +51,71 @@ function save() {
   clearTimeout(saveT);
   saveT = setTimeout(() => {
     try { localStorage.setItem(KEY, JSON.stringify(P)); } catch { /* ignore */ }
-    if (server.on) api.put('api/project', P).catch(() => toast('Nie udało się zapisać projektu na serwerze'));
+    if (server.on) pushProject();
   }, 400);
+}
+async function pushProject() {
+  if (saveBusy) { saveQueued = true; return; }
+  saveBusy = true;
+  try {
+    const resp = await api.put('api/project', P);
+    conflictRetries = 0;
+    if (resp?.version != null) { P._version = resp.version; knownVersion = resp.version; }
+    lastSynced = JSON.parse(JSON.stringify(P));
+  } catch (e) {
+    if (e.status === 409 && conflictRetries < 2) {
+      conflictRetries++;
+      await refreshFromServer({ fromConflict: true });
+    } else if (e.status === 409) {
+      toast('Serwer ma nowszy projekt, niż ten w przeglądarce — odśwież stronę, aby zobaczyć aktualne dane (Twoje zmiany są tylko lokalnie)');
+    } else {
+      toast('Nie udało się zapisać projektu na serwerze');
+    }
+  } finally {
+    saveBusy = false;
+    if (saveQueued) { saveQueued = false; save(); }
+  }
+}
+function stripVersion(p) { const c = JSON.parse(JSON.stringify(p || {})); delete c._version; return c; }
+// Pull the current server project. Clean local state adopts it outright;
+// unsaved local edits are merged three-way (server labels win on conflicts).
+// Either way the pre-refresh state goes onto the undo stack. Returns success.
+async function refreshFromServer({ fromConflict = false } = {}) {
+  if (!server.on) return false;
+  let remote;
+  try { remote = await api.get('api/project'); } catch { return false; }
+  if (!remote?.controllers) return true;
+  const remoteVersion = remote._version || 0;
+  if (!fromConflict && remoteVersion === knownVersion) return true;
+  const localDirty = lastSynced ? stableStringify(stripVersion(P)) !== stableStringify(stripVersion(lastSynced)) : true;
+  hist.push(JSON.stringify(P)); if (hist.length > 50) hist.shift();
+  let msg = '';
+  if (!localDirty && !fromConflict) {
+    P = remote;
+    msg = 'Pobrano aktualny projekt z serwera';
+  } else {
+    const m = mergeProjectVersions(lastSynced, P, remote);
+    P = m.project;
+    msg = m.tookLabels.length
+      ? `Serwer miał nowsze dane (np. etykiety z telefonu: ${m.tookLabels.join(', ')}). Połączono je z Twoimi zmianami — „Cofnij” przywróci stan sprzed połączenia`
+      : 'Serwer miał nowsze dane projektu. Połączono je z Twoimi zmianami — „Cofnij” przywróci stan sprzed połączenia';
+    if (m.conflicts.length) msg += `. Uwaga: ${m.conflicts.join('; ')}`;
+  }
+  knownVersion = remoteVersion; P._version = remoteVersion;
+  lastSynced = JSON.parse(JSON.stringify(remote));
+  try { localStorage.setItem(KEY, JSON.stringify(P)); } catch { /* ignore */ }
+  normalise(); stats();
+  if (ws) loadWorkspace();
+  render();
+  toast(msg);
+  if (fromConflict && stableStringify(stripVersion(P)) !== stableStringify(stripVersion(remote))) save();
+  return true;
+}
+function pollServerProject() {
+  if (!server.on || document.hidden || saveBusy) return;
+  const ae = document.activeElement;
+  if (ae && /INPUT|TEXTAREA|SELECT/.test(ae.tagName)) return;
+  refreshFromServer().catch(() => { /* next tick retries */ });
 }
 function mutate(fn, { render: r = true } = {}) {
   hist.push(JSON.stringify(P)); if (hist.length > 50) hist.shift();
@@ -53,7 +124,9 @@ function mutate(fn, { render: r = true } = {}) {
 }
 function undo() {
   if (!hist.length) return toast('Nie ma czego cofnąć');
-  P = JSON.parse(hist.pop()); normalise(); save(); stats();
+  P = JSON.parse(hist.pop());
+  P._version = knownVersion; // undo is a new write on top of the current server version
+  normalise(); save(); stats();
   if (ws) loadWorkspace(); render(); toast('Cofnięto ostatnią zmianę');
 }
 const keyFor = (node) => (P.keys[node] ||= btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(32)))));
@@ -88,6 +161,8 @@ function setProject(np) {
   if (ws) loadWorkspace();
 }
 const ctx = { P: () => P, h, mutate, render: () => render(), toast: (m) => toast(m), keyFor: (n) => keyFor(n), ask, setProject, view: () => ui.view, firstRun: () => firstRun,
+  refreshProject: () => refreshFromServer(),
+  noteServerVersion: (v) => { if (v != null) { knownVersion = v; if (P) P._version = v; } },
   setNotice: (html, view = 'sterowniki') => { ui.notice = html; ui.noticeView = view; } };
 function setMode(adv) {
   document.body.classList.toggle('simple', !adv);
@@ -1011,6 +1086,11 @@ function onSubmit(e) {
     if (e.target.classList?.contains('term') && e.key.startsWith('Arrow')) { e.preventDefault(); moveFocus(e.target, e.key); }
   });
   window.addEventListener('hashchange', route);
+  // Pick up labels/changes saved meanwhile on the server (phone) when the
+  // user comes back to this tab, and periodically even while it stays open.
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) pollServerProject(); });
+  window.addEventListener('focus', pollServerProject);
+  setInterval(pollServerProject, 30000);
   document.addEventListener('pointerover', (e) => { const t = e.target.closest('.term'); if (t) peers(t, true); });
   document.addEventListener('pointerout', (e) => { const t = e.target.closest('.term'); if (t && !t.contains(e.relatedTarget)) peers(t, false); });
   document.addEventListener('focusin', (e) => { if (e.target.classList?.contains('term')) peers(e.target, true); });

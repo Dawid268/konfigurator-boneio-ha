@@ -2,8 +2,8 @@
 // Automatic-setup / import tests live in test-auto.mjs and run here too (CI runs this file).
 import './test-auto.mjs';
 import assert from 'node:assert/strict';
-import { sampleProject, buildFromWizard, emptyProject } from '../konfigurator/app/web/js/model.js';
-import { parseCircuitsCSV, profileFromDevice, genHASync, genESPHome, applyHASyncMappings, genFiles, secretsMap, validate, slug } from '../konfigurator/app/web/js/gen.js';
+import { sampleProject, buildFromWizard, emptyProject, mergeProjectVersions } from '../konfigurator/app/web/js/model.js';
+import { parseCircuitsCSV, profileFromDevice, genHASync, genESPHome, applyHASyncMappings, genFiles, secretsMap, validate, slug, applyInitialFirmware, pairOf, pairMode } from '../konfigurator/app/web/js/gen.js';
 import { generateAutoProposal } from '../konfigurator/app/web/js/auto.js';
 import { buildAiSelection, applyButtonTemplate, FIRST_ROOMS, applyFirstRoomChoice } from '../konfigurator/app/web/js/wdrozenie.js';
 import { describeInputState } from '../konfigurator/app/web/js/io.js';
@@ -191,5 +191,80 @@ t('pierwszy start: gotowe pokoje zaznaczają się jednym kliknięciem, odznaczen
   assert.equal(floors[0].rooms[0].lights, 5);
   applyFirstRoomChoice(floors, 'Salon', false);
   assert.equal(floors[0].rooms.length, 0);
+});
+t('firmware początkowy boneIO: wolne wyjścia jako światła Wyjście NN, bez przycisków, idempotentne', () => {
+  const P = sampleProject();
+  const beforeCircuits = structuredClone(P.circuits);
+  const beforeInputs = structuredClone(P.inputs);
+  const beforePairs = structuredClone(P.controllers[0].pairs);
+  const beforeKeys = structuredClone(P.keys);
+  const added = applyInitialFirmware(P, 'r1');
+  assert.equal(added.length, 13); // out_12..out_24; 01-11 zajęte, pary 13-16 to rolety
+  assert.equal(P.inputs.length, beforeInputs.length); // żadnych przycisków
+  assert.deepEqual(P.circuits.slice(0, beforeCircuits.length), beforeCircuits); // istniejące bez zmian
+  assert.deepEqual(P.controllers[0].pairs, beforePairs); // pary rolet bez zmian
+  assert.deepEqual(P.keys, beforeKeys);
+  for (const c of added) {
+    assert.match(c.name, /^Wyjście \d{2}$/);
+    assert.equal(c.type, 'light');
+    assert.equal(c.restore, 'ALWAYS_OFF'); // po uruchomieniu sterownika wyłączone
+    assert.equal(c.unassigned, true);
+    assert.equal(c.area, '');
+    assert.equal(pairMode(P.controllers[0], pairOf(c.out)), 'output');
+  }
+  assert.equal(added.some((c) => ['out_25', 'out_26', 'out_31', 'out_32'].includes(c.out)), false);
+  // Firmware: nazwy urządzeń, ALWAYS_OFF i oznaczenie w metadanych.
+  const yaml = genESPHome(P, P.controllers[0]);
+  assert.match(yaml, /name: "Wyjście 12"/);
+  assert.match(yaml, /restore_mode: ALWAYS_OFF/);
+  assert.match(yaml, /"unassigned":true/);
+  // Idempotentnie: drugie wywołanie nic nie dodaje.
+  assert.deepEqual(applyInitialFirmware(P, 'r1'), []);
+  assert.equal(P.circuits.length, beforeCircuits.length + 13);
+});
+t('firmware początkowy: wykluczenie pojedynczych wyjść i całych par', () => {
+  const P = sampleProject();
+  const added = applyInitialFirmware(P, 'r1', { excludeOutputs: ['out_12', 13], excludePairs: [8] });
+  const outs = added.map((c) => c.out);
+  assert.equal(outs.includes('out_12'), false);
+  assert.equal(outs.includes('out_13'), false);
+  assert.equal(outs.includes('out_15'), false); // para 8 (15+16) wykluczona w całości
+  assert.equal(outs.includes('out_16'), false);
+  assert.ok(outs.includes('out_14') && outs.includes('out_17'));
+});
+t('firmware początkowy generycznego ESP32', () => {
+  const P = emptyProject();
+  P.controllers.push({ id: 'g1', node: 'esp-test', name: 'Test', profile: 'generic-esp32', gpioOut: ['GPIO16', 'GPIO17', 'GPIO18'], gpioIn: ['GPIO25'] });
+  const added = applyInitialFirmware(P, 'g1');
+  assert.deepEqual(added.map((c) => c.name), ['Wyjście 01', 'Wyjście 02', 'Wyjście 03']);
+  assert.deepEqual(added.map((c) => c.out), ['out_01', 'out_02', 'out_03']);
+  assert.ok(added.every((c) => c.restore === 'ALWAYS_OFF' && c.unassigned === true));
+  const yaml = genESPHome(P, P.controllers[0]);
+  assert.match(yaml, /pin: GPIO16/);
+  assert.match(yaml, /restore_mode: ALWAYS_OFF/);
+  assert.deepEqual(applyInitialFirmware(P, 'g1'), []);
+});
+t('scalanie wersji projektu: etykieta z serwera wygrywa, niezapisane zmiany zostają', () => {
+  const base = sampleProject();
+  const remote = structuredClone(base);
+  remote.circuits[0].name = 'Etykieta z telefonu';
+  remote.areas.push({ id: 'nowy_pokoj', name: 'Nowy pokój', floor: 'parter' });
+  remote._version = 7;
+  const local = structuredClone(base);
+  local.circuits[0].fuse = 'F99'; // lokalna zmiana innego pola
+  local.circuits[1].name = 'Moja lokalna nazwa'; // lokalna zmiana innego obwodu
+  const m = mergeProjectVersions(base, local, remote);
+  assert.equal(m.project.circuits[0].name, 'Etykieta z telefonu');
+  assert.equal(m.project.circuits[0].fuse, 'F99');
+  assert.equal(m.project.circuits[1].name, 'Moja lokalna nazwa');
+  assert.ok(m.project.areas.some((a) => a.id === 'nowy_pokoj'));
+  assert.equal(m.project._version, 7);
+  assert.ok(m.tookLabels.includes('Etykieta z telefonu'));
+  // Ten sam obwód edytowany tu i na serwerze: wygrywa zapisana etykieta, jest konflikt.
+  const local2 = structuredClone(base);
+  local2.circuits[0].name = 'Lokalna nazwa';
+  const m2 = mergeProjectVersions(base, local2, remote);
+  assert.equal(m2.project.circuits[0].name, 'Etykieta z telefonu');
+  assert.ok(m2.conflicts.length >= 1);
 });
 console.log(`${n} testów OK`);

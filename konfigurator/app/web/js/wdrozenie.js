@@ -854,8 +854,23 @@ async function step(ctx, label, fn) {
 
 async function plan(ctx) { D.plan = await api.post('api/plan', payload(ctx)); return D.plan; }
 
+async function refreshAfterConflict(ctx, e) {
+  if (e?.status === 409 && String(e.body || '').includes('project_conflict')) {
+    await ctx.refreshProject?.();
+    say('Serwer miał nowsze dane projektu (np. etykiety z telefonu) — połączono je powyżej. Ponów wdrożenie, aby zapisać pliki z aktualnymi nazwami');
+    return true;
+  }
+  return false;
+}
+
 async function apply(ctx, force = []) {
-  const r = await api.post('api/apply', { ...payload(ctx), force });
+  let r;
+  try {
+    r = await api.post('api/apply', { ...payload(ctx), force });
+  } catch (e) {
+    await refreshAfterConflict(ctx, e);
+    throw e;
+  }
   say(r.written.length ? `Zapisano: ${r.written.join(', ')}${r.backup ? ` (kopia: ${r.backup})` : ''}` : 'Pliki były już aktualne');
   D.plan = null; return r;
 }
@@ -884,6 +899,7 @@ async function backupBeforeReplace(ctx) {
     await api.post('api/backups/projects/before-replace', ctx.P());
     return true;
   } catch (e) {
+    if (await refreshAfterConflict(ctx, e)) return false;
     ctx.toast(`Nie udało się utworzyć kopii projektu przed zastąpieniem — przerwano (${e.body || e.message})`);
     say(`Nie udało się utworzyć kopii przed zastąpieniem projektu — nic nie zastąpiono`);
     return false;
@@ -1077,6 +1093,7 @@ function staleKsAutomations(ctx, existing) {
 async function sync(ctx, opts = {}) {
   const r = await api.post('api/ha/sync', { ...genHASync(ctx.P()), confirm_delete_stale: !!opts.confirmDeleteStale });
   const resp = (r && typeof r === 'object' && !Array.isArray(r)) ? r : { log: Array.isArray(r) ? r : [] };
+  if (resp.version != null) ctx.noteServerVersion?.(resp.version);
   const log = resp.log || [];
   logLines(log.map((x) => `  ${x}`));
   for (const w of resp.warnings || []) say(`⚠ ${w.message || w.code || 'ostrzeżenie synchronizacji'}`);

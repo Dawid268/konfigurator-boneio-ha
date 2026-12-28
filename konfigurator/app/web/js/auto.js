@@ -648,7 +648,7 @@ export function parseEsphomeYaml(text, extraPackageText = null, extraPackagePath
           }
           if (mc.restore && circ.restore && mc.restore !== circ.restore) mismatch++;
           if (mc.id) circ.circuitId = mc.id;
-          for (const k of ['labels', 'fuse', 'restore', 'deviceClass']) {
+          for (const k of ['labels', 'fuse', 'restore', 'deviceClass', 'unassigned']) {
             if (!(k in mc) || mc[k] === undefined || mc[k] === null) continue;
             if ((k === 'restore' || k === 'deviceClass') && circ[k] && mc[k] !== circ[k]) continue;
             circ[k] = clone(mc[k]);
@@ -1429,6 +1429,7 @@ export function generateAutoProposal(opts = {}) {
         }
         if (isEmpty(existing.deviceClass) && out.deviceClass && out.deviceClass !== 'shutter') existing.deviceClass = out.deviceClass;
         if (isEmpty(existing.restore) && out.restore && out.restore !== 'RESTORE_DEFAULT_OFF') existing.restore = out.restore;
+        if (out.unassigned && !existing.unassigned) existing.unassigned = true;
         if (isEmpty(existing.fuse) && out.fuse) existing.fuse = out.fuse;
         if (out.circuitId) circuitMap[out.circuitId] = existing.id;
         if (out.espId) circuitMap[out.espId] = existing.id;
@@ -1459,6 +1460,7 @@ export function generateAutoProposal(opts = {}) {
       }
       if (out.deviceClass) nc.deviceClass = out.deviceClass;
       if (out.restore) nc.restore = out.restore;
+      if (out.unassigned) nc.unassigned = true;
       if (out.fuse) nc.fuse = out.fuse;
       P.circuits.push(nc);
       if (out.circuitId) circuitMap[out.circuitId] = nc.id;

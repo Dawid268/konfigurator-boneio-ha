@@ -53,7 +53,7 @@ MAX_ESPHOME_BACKUPS = 20
 BACKUP_RETENTION_DAYS = 30
 # Reasons that always create a fresh, restorable copy (no deduplication):
 # a copy of the state before a deploy / restore / replacement, and explicit manual copies.
-FORCE_BACKUP_REASONS = {"before-deploy", "before-restore", "before-replace", "manual"}
+FORCE_BACKUP_REASONS = {"before-deploy", "before-restore", "before-replace", "manual", "mobile-session"}
 # Project backup filenames: <date>-<time>-<reason>-[<hash>-]<suffix>.json. The reason may
 # contain hyphens/underscores (before-save, before-deploy, before-restore, before-replace).
 PROJECT_BACKUP_RE = re.compile(r"^\d{8}-\d{6}-[A-Za-z0-9][A-Za-z0-9_-]*\.json$")
@@ -188,7 +188,28 @@ def _valid_project_backup_name(filename: str) -> bool:
 
 
 def _plain_project(data: dict) -> dict:
-    return {k: v for k, v in data.items() if k not in ("_backup_time", "_backup_reason")}
+    # Content view of a project: backup metadata and the server _version
+    # counter are not part of the project content (hashes, backups).
+    return {k: v for k, v in data.items() if k not in ("_backup_time", "_backup_reason", "_version")}
+
+
+def _project_version(data: Any) -> int:
+    """Server version of a stored project (old files without _version count as 0)."""
+    v = data.get("_version") if isinstance(data, dict) else None
+    return v if isinstance(v, int) and not isinstance(v, bool) and v >= 0 else 0
+
+
+_PL_TRANSLATE = str.maketrans("ąćęłńóśźżĄĆĘŁŃÓŚŹŻ", "acelnoszzACELNOSZZ")
+
+
+def _new_area_id(project: dict, name: str) -> str:
+    slug = re.sub(r"[^a-z0-9]+", "_", name.translate(_PL_TRANSLATE).lower()).strip("_") or "pokoj"
+    existing = {str(a.get("id")) for a in project.get("areas", []) if isinstance(a, dict)}
+    candidate, n = slug, 2
+    while candidate in existing:
+        candidate = f"{slug}_{n}"
+        n += 1
+    return candidate
 
 
 def create_project_backup(s: Settings, project: dict, reason: str = "auto", protect: Any = ()) -> str | None:
@@ -791,6 +812,11 @@ def _apply_sync_mappings(project: dict, mappings: list[dict],
                 if c.get("id") == mapping["circuit_id"] and c.get("ha_device_id") != mapping["ha_device_id"]:
                     c["ha_device_id"] = mapping["ha_device_id"]
                     changed = True
+                if c.get("id") == mapping["circuit_id"] and mapping.get("label_synced"):
+                    ls = c.get("labelSync") if isinstance(c.get("labelSync"), dict) else {}
+                    if ls.get("status") != "synced":
+                        c["labelSync"] = {k: v for k, v in ls.items() if k != "error"} | {"status": "synced"}
+                        changed = True
         if mapping.get("input_id"):
             raw = str(mapping["input_id"])
             if ":" in raw:
@@ -866,6 +892,59 @@ def create_app(s: Settings, ingress_only: bool = False) -> web.Application:
         s.data_dir.mkdir(parents=True, exist_ok=True)
         _atomic_write_text(project_file, json.dumps(data, ensure_ascii=False, indent=1), 0o600)
 
+    def load_server_project() -> dict:
+        if not project_file.exists():
+            raise web.HTTPNotFound(text="Brak projektu na serwerze — najpierw zapisz projekt")
+        try:
+            data = json.loads(project_file.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as e:
+            raise web.HTTPInternalServerError(text=f"Nie udało się odczytać projektu ({e})") from e
+        if not isinstance(data, dict):
+            raise web.HTTPInternalServerError(text="Uszkodzony plik projektu")
+        return data
+
+    def save_server_project(project: dict) -> int:
+        """Write the project file with the next _version; returns the new version."""
+        project["_version"] = _project_version(project) + 1
+        try:
+            write_project_file(project)
+        except OSError as e:
+            raise web.HTTPInternalServerError(text=f"Nie udało się zapisać projektu ({e})") from e
+        return project["_version"]
+
+    def check_project_version(browser_project: Any) -> None:
+        """Reject whole-project writes/deploys carrying a stale _version.
+
+        Legacy clients without _version are accepted (old projects stay
+        compatible); identical content is always accepted so retries and
+        sync-mapping applies do not loop on version alone.
+        """
+        if not isinstance(browser_project, dict):
+            return
+        client_version = browser_project.get("_version")
+        if not isinstance(client_version, int) or isinstance(client_version, bool):
+            return
+        if not project_file.exists():
+            return
+        try:
+            current = json.loads(project_file.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return
+        if not isinstance(current, dict):
+            return
+        if client_version == _project_version(current):
+            return
+        if _project_content_hash(_plain_project(current)) == _project_content_hash(_plain_project(browser_project)):
+            return
+        raise web.HTTPConflict(
+            text=json.dumps({
+                "error": "Projekt na serwerze został zmieniony w międzyczasie (np. etykieta zapisana "
+                         "z telefonu). Pobierz aktualne dane — zmiany zostaną połączone.",
+                "code": "project_conflict",
+                "version": _project_version(current),
+            }, ensure_ascii=False),
+            content_type="application/json")
+
     @routes.get("/api/status")
     async def status(_: web.Request) -> web.Response:
         return web.json_response({
@@ -879,7 +958,17 @@ def create_app(s: Settings, ingress_only: bool = False) -> web.Application:
     async def get_project(_: web.Request) -> web.Response:
         if not project_file.exists():
             return web.json_response(None)
-        return web.Response(text=project_file.read_text(encoding="utf-8"), content_type="application/json")
+        text = project_file.read_text(encoding="utf-8")
+        # Old project files carry no _version: present them as version 0 so
+        # clients can always compare versions after loading.
+        try:
+            data = json.loads(text)
+            if isinstance(data, dict) and data.get("_version") is None:
+                data["_version"] = 0
+                text = json.dumps(data, ensure_ascii=False, indent=1)
+        except ValueError:
+            pass
+        return web.Response(text=text, content_type="application/json")
 
     @routes.put("/api/project")
     async def put_project(request: web.Request) -> web.Response:
@@ -888,6 +977,7 @@ def create_app(s: Settings, ingress_only: bool = False) -> web.Application:
 
         s.data_dir.mkdir(parents=True, exist_ok=True)
 
+        old_version = 0
         if project_file.exists():
             # Unchanged content needs no new copy and must never block the save.
             try:
@@ -895,16 +985,27 @@ def create_app(s: Settings, ingress_only: bool = False) -> web.Application:
             except (OSError, ValueError) as e:
                 raise web.HTTPInternalServerError(
                     text=f"Nie udało się odczytać obecnego projektu przed zapisem — zapis przerwany, dane bez zmian ({e})") from e
-            unchanged = isinstance(old_data, dict) and _project_content_hash(_plain_project(old_data)) == _project_content_hash(data)
-            if not unchanged:
-                # A failed required backup aborts the save; the project stays untouched.
-                require_project_backup("before-save", when="zapisem projektu")
+            if isinstance(old_data, dict):
+                old_version = _project_version(old_data)
+                unchanged = _project_content_hash(_plain_project(old_data)) == _project_content_hash(_plain_project(data))
+            else:
+                unchanged = False
+            if unchanged:
+                return web.json_response({"ok": True, "saved": time.time(), "version": old_version})
+            # Version-aware clients (the web UI) must base their save on the
+            # current server version, so a stale autosave can never overwrite
+            # labels saved meanwhile from a phone. Legacy bodies without
+            # _version keep working unchanged.
+            check_project_version(data)
+            # A failed required backup aborts the save; the project stays untouched.
+            require_project_backup("before-save", when="zapisem projektu")
 
+        to_write = {**_plain_project(data), "_version": old_version + 1}
         try:
-            write_project_file(data)
+            write_project_file(to_write)
         except OSError as e:
             raise web.HTTPInternalServerError(text=f"Nie udało się zapisać projektu ({e})") from e
-        return web.json_response({"ok": True, "saved": time.time()})
+        return web.json_response({"ok": True, "saved": time.time(), "version": old_version + 1})
 
     # ---- Backup endpoints
     @routes.get("/api/backups/projects")
@@ -926,6 +1027,16 @@ def create_app(s: Settings, ingress_only: bool = False) -> web.Application:
         filename = require_project_backup("manual", when="utworzeniem kopii ręcznej")
         return web.json_response({"created": filename})
 
+    @routes.post("/api/backups/projects/mobile-session")
+    async def backup_mobile_session(_: web.Request) -> web.Response:
+        """Restorable copy taken when a phone recognition/label session starts.
+
+        Label saves afterwards create no backups of their own, so this copy
+        (subject only to the usual 50-copy retention) survives the session.
+        """
+        filename = require_project_backup("mobile-session", when="rozpoczęciem sesji rozpoznawania")
+        return web.json_response({"created": filename, "exists": project_file.exists()})
+
     @routes.post("/api/backups/projects/before-replace")
     async def backup_before_replace(request: web.Request) -> web.Response:
         """Copy the current project before the UI replaces it (auto setup / AI / wizard).
@@ -940,6 +1051,7 @@ def create_app(s: Settings, ingress_only: bool = False) -> web.Application:
                 data = {}
         if isinstance(data, dict) and isinstance(data.get("controllers"), list):
             validate_project(data)
+            check_project_version(data)
             try:
                 filename = create_project_backup(s, data, "before-replace")
             except (OSError, ValueError) as e:
@@ -961,11 +1073,18 @@ def create_app(s: Settings, ingress_only: bool = False) -> web.Application:
         # if that fails, abort without touching the project.
         require_project_backup("before-restore", protect={filename}, when="przywróceniem kopii")
 
+        current_version = 0
+        if project_file.exists():
+            try:
+                current_version = _project_version(json.loads(project_file.read_text(encoding="utf-8")))
+            except (OSError, ValueError):
+                current_version = 0
+        backup = {**_plain_project(backup), "_version": current_version + 1}
         try:
             write_project_file(backup)
         except OSError as e:
             raise web.HTTPInternalServerError(text=f"Nie udało się przywrócić kopii projektu ({e})") from e
-        return web.json_response({"restored": filename})
+        return web.json_response({"restored": filename, "version": current_version + 1})
 
     @routes.delete("/api/backups/projects/{filename}")
     async def delete_backup(request: web.Request) -> web.Response:
@@ -1011,6 +1130,9 @@ def create_app(s: Settings, ingress_only: bool = False) -> web.Application:
         browser_project = d.get("project")
         if isinstance(browser_project, dict) and isinstance(browser_project.get("controllers"), list):
             validate_project(browser_project)
+            # Deploying a stale browser copy must not bake pre-label names into
+            # firmware or a backup: the client merges with the server first.
+            check_project_version(browser_project)
             try:
                 project_backup = create_project_backup(s, browser_project, "before-deploy")
             except (OSError, ValueError) as e:
@@ -1186,16 +1308,183 @@ def create_app(s: Settings, ingress_only: bool = False) -> web.Application:
                     log.append(line)
         # Persist into the server project file as well; the browser applies the
         # same mappings to its current project so autosave cannot overwrite them.
+        # This is a project write like any other: it takes the next _version.
+        server_version: int | None = None
         try:
-            if (mappings or floor_mappings or area_mappings) and project_file.exists():
+            if project_file.exists():
                 project = json.loads(project_file.read_text(encoding="utf-8"))
-                if isinstance(project, dict) and _apply_sync_mappings(project, mappings, floor_mappings, area_mappings):
-                    _atomic_write_text(project_file, json.dumps(project, ensure_ascii=False, indent=1), 0o600)
-                    _LOG.info("Persisted %d HA mappings to project", len(mappings) + len(floor_mappings) + len(area_mappings))
-        except (OSError, ValueError) as e:
+                if isinstance(project, dict):
+                    server_version = _project_version(project)
+                    if (mappings or floor_mappings or area_mappings) and _apply_sync_mappings(
+                            project, mappings, floor_mappings, area_mappings):
+                        server_version = save_server_project(project)
+                        _LOG.info("Persisted %d HA mappings to project", len(mappings) + len(floor_mappings) + len(area_mappings))
+        except (OSError, ValueError, web.HTTPException) as e:
             _LOG.warning("Could not persist HA mappings to the project file (browser still receives them): %s", e)
         return web.json_response({"log": log, "mappings": mappings, "warnings": warnings,
-                                  "floor_mappings": floor_mappings, "area_mappings": area_mappings})
+                                  "floor_mappings": floor_mappings, "area_mappings": area_mappings,
+                                  "version": server_version})
+
+    # ---- Circuit labels (phone recognition): local save first, HA sync second
+    def _find_project_circuit(project: dict, circuit_id: str) -> dict:
+        circuit = next((c for c in project.get("circuits", [])
+                        if isinstance(c, dict) and c.get("id") == circuit_id), None)
+        if circuit is None:
+            raise web.HTTPNotFound(text=f"Brak obwodu {circuit_id} w projekcie")
+        return circuit
+
+    def _resolve_label_area(project: dict, payload: dict) -> tuple[str, bool]:
+        """Room for a label: existing project area (by id or name) or a new one."""
+        areas = project.get("areas")
+        if not isinstance(areas, list):
+            areas = project["areas"] = []
+        area_id = payload.get("area_id")
+        if area_id:
+            if not any(isinstance(a, dict) and a.get("id") == area_id for a in areas):
+                raise web.HTTPBadRequest(text=f"Nieznany pokój: {area_id!r}")
+            return str(area_id), False
+        name = str(payload.get("area") or "").strip()
+        if not name:
+            return "", False
+        if len(name) > 100:
+            raise web.HTTPBadRequest(text="Nazwa pokoju jest zbyt długa")
+        hit = next((a for a in areas if isinstance(a, dict) and str(a.get("name") or "") == name), None) \
+            or next((a for a in areas if isinstance(a, dict) and str(a.get("name") or "").lower() == name.lower()), None)
+        if hit is not None:
+            return str(hit["id"]), False
+        floors = project.get("floors") if isinstance(project.get("floors"), list) else []
+        floor_ref = payload.get("floor_id") or payload.get("floor")
+        floor_id = ""
+        if floor_ref:
+            frec = next((f for f in floors if isinstance(f, dict)
+                         and (f.get("id") == floor_ref or str(f.get("name") or "") == str(floor_ref))), None)
+            if frec is not None:
+                floor_id = str(frec.get("id") or "")
+        if not floor_id and floors:
+            floor_id = str(floors[0].get("id") or "")
+        if not floor_id:
+            floor_id = "parter"
+            if not any(isinstance(f, dict) and f.get("id") == floor_id for f in floors):
+                project.setdefault("floors", []).append({"id": floor_id, "name": "Parter", "level": 0})
+        new_id = _new_area_id(project, name)
+        areas.append({"id": new_id, "name": name, "floor": floor_id})
+        return new_id, True
+
+    def _label_response(project: dict, circuit: dict, sync_status: str, error: str | None,
+                        version: int, room_created: bool = False, **extra: Any) -> web.Response:
+        area_name = ""
+        for a in project.get("areas", []) or []:
+            if isinstance(a, dict) and a.get("id") == circuit.get("area"):
+                area_name = str(a.get("name") or "")
+                break
+        out: dict[str, Any] = {
+            "ok": True, "circuit_id": circuit.get("id"), "name": circuit.get("name"),
+            "area": circuit.get("area") or "", "area_name": area_name,
+            "room_created": room_created, "sync": sync_status, "error": error,
+            "version": version, "labelSync": circuit.get("labelSync"),
+        }
+        out.update(extra)
+        return web.json_response(out)
+
+    async def _try_sync_label(project: dict, circuit: dict) -> tuple[str, str | None, dict]:
+        """Push the circuit's current label to HA; update labelSync in-memory.
+
+        Returns (status, error, ha_result). Status stays "saved" when HA is not
+        configured; becomes "error" (with message) when the HA update fails.
+        The caller persists the project — the local label is never rolled back.
+        """
+        ls = dict(circuit.get("labelSync")) if isinstance(circuit.get("labelSync"), dict) else {}
+        if not ha.available:
+            return "saved", "Home Assistant jest niedostępny — etykieta zapisana lokalnie", {}
+        try:
+            result = await ha.sync_circuit_label(project, circuit)
+        except (HAError, HAResolveError) as e:
+            ls["status"] = "error"
+            ls["error"] = str(e)
+            circuit["labelSync"] = ls
+            _LOG.warning("HA label sync failed for circuit %s: %s", circuit.get("id"), e)
+            return "error", str(e), {}
+        if result.get("ha_device_id"):
+            circuit["ha_device_id"] = result["ha_device_id"]
+        if result.get("area_id") and circuit.get("area"):
+            for a in project.get("areas", []) or []:
+                if isinstance(a, dict) and a.get("id") == circuit.get("area"):
+                    a["ha_id"] = result["area_id"]
+        ls.pop("error", None)
+        ls["status"] = "synced"
+        circuit["labelSync"] = ls
+        return "synced", None, result
+
+    def _apply_label(project: dict, circuit: dict, name: str, area_id: str) -> None:
+        prev = {"name": circuit.get("name") or "", "area": circuit.get("area") or ""}
+        circuit["name"] = name
+        circuit["area"] = area_id
+        circuit.pop("unassigned", None)
+        circuit["labelSync"] = {"status": "saved", "at": int(time.time()), "prev": prev}
+
+    @routes.post("/api/circuits/{circuit_id}/label")
+    async def circuit_label(request: web.Request) -> web.Response:
+        """Save a circuit's name+room on the server first, then update HA exactly.
+
+        The label stays saved even when HA fails; the response (and the stored
+        labelSync) reports sync = saved | synced | error for a later retry.
+        """
+        d = await body(request)
+        name = str(d.get("name") or "").strip()
+        if not name:
+            raise web.HTTPBadRequest(text="Brak nazwy obwodu")
+        if len(name) > 100:
+            raise web.HTTPBadRequest(text="Nazwa obwodu jest zbyt długa")
+        project = load_server_project()
+        circuit = _find_project_circuit(project, request.match_info["circuit_id"])
+        area_id, room_created = _resolve_label_area(project, d)
+        _apply_label(project, circuit, name, area_id)
+        version = save_server_project(project)
+        sync_status, error, result = await _try_sync_label(project, circuit)
+        if sync_status != "saved":
+            version = save_server_project(project)
+        return _label_response(project, circuit, sync_status, error, version,
+                               room_created=room_created or bool(result.get("room_created")))
+
+    @routes.post("/api/circuits/{circuit_id}/label/retry")
+    async def circuit_label_retry(request: web.Request) -> web.Response:
+        """Retry the HA sync of one circuit's already-saved label."""
+        project = load_server_project()
+        circuit = _find_project_circuit(project, request.match_info["circuit_id"])
+        ls = circuit.get("labelSync") if isinstance(circuit.get("labelSync"), dict) else {}
+        if ls.get("status") == "synced":
+            return _label_response(project, circuit, "synced", None,
+                                   _project_version(project), already=True)
+        if not isinstance(circuit.get("labelSync"), dict):
+            circuit["labelSync"] = {"status": "saved", "at": int(time.time())}
+        sync_status, error, result = await _try_sync_label(project, circuit)
+        version = _project_version(project)
+        if sync_status != "saved":
+            version = save_server_project(project)
+        return _label_response(project, circuit, sync_status, error, version,
+                               room_created=bool(result.get("room_created")))
+
+    @routes.post("/api/circuits/{circuit_id}/label/undo")
+    async def circuit_label_undo(request: web.Request) -> web.Response:
+        """Undo the last label change of one circuit (name/room), then re-sync HA.
+
+        The undone label becomes the new "prev", so undoing again redoes it.
+        """
+        project = load_server_project()
+        circuit = _find_project_circuit(project, request.match_info["circuit_id"])
+        ls = circuit.get("labelSync") if isinstance(circuit.get("labelSync"), dict) else {}
+        prev = ls.get("prev") if isinstance(ls.get("prev"), dict) else None
+        if not prev or not str(prev.get("name") or "").strip():
+            raise web.HTTPConflict(text="Brak poprzedniej etykiety do cofnięcia")
+        area_ids = {str(a.get("id")) for a in project.get("areas", []) or [] if isinstance(a, dict)}
+        area_id = str(prev.get("area") or "") if str(prev.get("area") or "") in area_ids else ""
+        _apply_label(project, circuit, str(prev["name"]).strip(), area_id)
+        version = save_server_project(project)
+        sync_status, error, result = await _try_sync_label(project, circuit)
+        if sync_status != "saved":
+            version = save_server_project(project)
+        return _label_response(project, circuit, sync_status, error, version,
+                               room_created=bool(result.get("room_created")), undone=True)
 
     @routes.get("/api/ha/automations")
     async def ha_automations(_: web.Request) -> web.Response:

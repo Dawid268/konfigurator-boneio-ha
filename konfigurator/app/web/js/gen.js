@@ -40,6 +40,48 @@ const areaEsp = (aid) => `a_${aid}`;
 const haService = (ctrl, action) => `esphome.${ctrl.node.replace(/-/g, '_')}_${action}`;
 export const circuitLabel = (P, c) => `${areaById(P, c.area)?.name || '—'} · ${c.name}`;
 
+// Initial firmware (mobile recognition stage 1): expose every still-free output
+// of one controller as a light named „Wyjście NN”, so each room's light can be
+// switched from Home Assistant while the user walks the house with a phone.
+// Existing circuits (ids, keys, settings, cover pairs) are never touched, no
+// buttons are created, and new outputs always start off (ALWAYS_OFF). Outputs
+// or whole pairs can be excluded (e.g. sockets/shutters already wired).
+// New circuits carry `unassigned: true` until a label (name + room) is saved.
+// Idempotent: a second run adds nothing. Returns the newly created circuits.
+export function applyInitialFirmware(P, ctrlId, opts = {}) {
+  const ctrl = ctrlById(P, ctrlId);
+  if (!ctrl) return [];
+  const prof = profileOf(ctrl);
+  const used = new Set(P.circuits.filter((c) => c.ctrl === ctrl.id)
+    .flatMap((c) => [c.out, c.out2].filter(Boolean)));
+  const outNum = (v) => { const m = String(v ?? '').match(/\d+/); return m ? Number(m[0]) : NaN; };
+  const exclOut = new Set((opts.excludeOutputs || []).map(outNum).filter((n) => !Number.isNaN(n)));
+  const exclPair = new Set((opts.excludePairs || []).map(outNum).filter((n) => !Number.isNaN(n)));
+  const added = [];
+  for (const o of outputs(ctrl)) {
+    if (used.has(o.id)) continue;
+    const num = Number(o.id.split('_')[1]);
+    if (exclOut.has(num)) continue;
+    const pair = pairOf(o.id);
+    if (exclPair.has(pair)) continue;
+    // A pair switched to cover mode belongs to shutters: never put lights there
+    // and never change the existing pair modes.
+    if (prof.pairs && pairMode(ctrl, pair) === 'cover') continue;
+    let id = `${ctrl.id}_o${pad2(num)}`;
+    if (P.circuits.some((c) => c.id === id)) {
+      let k = 2;
+      while (P.circuits.some((c) => c.id === `${id}_${k}`)) k++;
+      id = `${id}_${k}`;
+    }
+    const c = { id, ctrl: ctrl.id, type: 'light', out: o.id, name: `Wyjście ${pad2(num)}`, area: '',
+      labels: ['oświetlenie'], restore: 'ALWAYS_OFF', unassigned: true };
+    P.circuits.push(c);
+    used.add(o.id);
+    added.push(c);
+  }
+  return added;
+}
+
 // Scope = { kind: 'all'|'floor'|'area', id }
 export function circuitsInScope(P, scope, domain) {
   return P.circuits.filter((c) => {
@@ -202,7 +244,7 @@ export function genMetadata(P, ctrl) {
     areas: JSON.parse(JSON.stringify(P.areas || [])),
     ctrl: metaCtrl,
     circuits: P.circuits.filter((c) => c.ctrl === ctrl.id)
-      .map((c) => metaPick(c, ['id', 'type', 'out', 'out2', 'name', 'area', 'labels', 'fuse', 'open_s', 'close_s', 'deviceClass', 'restore'])),
+      .map((c) => metaPick(c, ['id', 'type', 'out', 'out2', 'name', 'area', 'labels', 'fuse', 'open_s', 'close_s', 'deviceClass', 'restore', 'unassigned'])),
     inputs: P.inputs.filter((i) => i.ctrl === ctrl.id && (i.kind === 'button' || i.kind === 'contact'))
       .map((i) => metaPick(i, ['ch', 'kind', 'name', 'area', 'mode', 'toHA', 'single', 'double', 'hold', 'deviceClass'])),
     ruleIR: JSON.parse(JSON.stringify(P.ruleIR || [])),
@@ -569,6 +611,9 @@ export function genHASync(P) {
         ...P.circuits.filter((x) => x.ctrl === c.id).map((x) => ({
           name: x.name, area: areaName(x.area), labels: x.labels || [],
           circuit_id: x.id, ha_device_id: x.ha_device_id || null, esphome_device_id: devId(x.id),
+          // Pending phone label (saved locally, not yet confirmed in HA): a full
+          // sync must push this name/area to HA instead of leaving the old one.
+          label_sync: x.labelSync?.status && x.labelSync.status !== 'synced' ? x.labelSync.status : null,
         })),
         ...P.inputs.filter((i) => i.ctrl === c.id && (i.kind === 'button' || i.kind === 'contact')).map((i) => ({
           name: i.name, area: areaName(i.area), labels: [],
@@ -588,6 +633,9 @@ export function applyHASyncMappings(P, resp) {
     if (!m?.ha_device_id) continue;
     if (m.circuit_id) for (const c of P.circuits || []) {
       if (c.id === m.circuit_id && c.ha_device_id !== m.ha_device_id) { c.ha_device_id = m.ha_device_id; changed++; }
+      if (c.id === m.circuit_id && m.label_synced && c.labelSync?.status !== 'synced') {
+        c.labelSync = { ...c.labelSync, status: 'synced' }; changed++;
+      }
     }
     if (m.input_id) for (const i of P.inputs || []) {
       const [ctrl, ch] = String(m.input_id).split(':');

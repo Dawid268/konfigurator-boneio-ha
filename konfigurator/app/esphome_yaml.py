@@ -417,7 +417,7 @@ class _Parser:
                 mismatch += 1
             if mc.get("id"):
                 circ["circuitId"] = mc["id"]
-            for k in ("labels", "fuse", "restore", "deviceClass"):
+            for k in ("labels", "fuse", "restore", "deviceClass", "unassigned"):
                 if k in mc and mc[k] is not None:
                     if k == "restore" and circ.get("restore") and mc[k] != circ["restore"]:
                         continue  # YAML wins on conflict
