@@ -33,7 +33,7 @@ Narzędzie samo decyduje, gdzie uruchomić regułę. Jeśli wszystko, czego doty
 - **Reguły między sterownikami nie zgadują `entity_id`.** Sterownik wysyła zdarzenie `esphome.ks_button` (HA przyjmuje je bez dodatkowych uprawnień). Automatyzacja HA wywołuje akcję API sterownika docelowego, np. `esphome.boneio_r2_ks_r2_o07_toggle`. Nazwy są deterministyczne.
 - **Klucz API** jest losowany raz i trwale zapisywany w projekcie. OTA używa tego samego klucza (`encryption: {}`), bez osobnego hasła.
 
-## Dodatek do Home Assistant (wersja 0.2.0)
+## Dodatek do Home Assistant (wersja 0.3.0)
 
 ```
 Home Assistant

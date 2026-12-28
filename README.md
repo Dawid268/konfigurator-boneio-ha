@@ -67,7 +67,7 @@ W tym samym miejscu (**⋮ → Repozytoria**) dodaj adres:
 
 `https://github.com/Dawid268/konfigurator-boneio-ha#ember/boneio-guided-fixes`
 
-> Stan: wersja 0.2.0, **eksperymentalna**. Obrazu dodatku nie budowano jeszcze na prawdziwym Home Assistant OS
+> Stan: wersja 0.3.0, **eksperymentalna**. Obrazu dodatku nie budowano jeszcze na prawdziwym Home Assistant OS
 > i nie wgrywano firmware na sprzęt — szczegóły w sekcji *Co jest sprawdzone*.
 
 ## Krok po kroku (tryb prosty)

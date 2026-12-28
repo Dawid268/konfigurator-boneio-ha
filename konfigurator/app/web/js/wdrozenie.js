@@ -850,8 +850,7 @@ export function vDeploy(ctx) {
 
 const findHa = (devs, c) => devs.find((d) => (d.name || '').toLowerCase() === c.name.toLowerCase() || (d.host || '').replace(/\.local$/, '') === c.node || (c.address && d.host === c.address));
 
-function payload(ctx) {
-  const p = ctx.P();
+function payload(ctx, p = ctx.P()) {
   return { files: genFiles(p).map(({ path, content }) => ({ path, content })), secrets: secretsMap(p, ctx.keyFor), project: p };
 }
 
@@ -860,7 +859,7 @@ async function step(ctx, label, fn) {
   try { return await fn(); } finally { D.busy = ''; ctx.render(); }
 }
 
-async function plan(ctx) { D.plan = await api.post('api/plan', payload(ctx)); return D.plan; }
+async function plan(ctx, p) { D.plan = await api.post('api/plan', payload(ctx, p)); return D.plan; }
 
 async function refreshAfterConflict(ctx, e) {
   if (e?.status === 409 && String(e.body || '').includes('project_conflict')) {
@@ -1101,7 +1100,6 @@ function staleKsAutomations(ctx, existing) {
 async function sync(ctx, opts = {}) {
   const r = await api.post('api/ha/sync', { ...genHASync(ctx.P()), confirm_delete_stale: !!opts.confirmDeleteStale });
   const resp = (r && typeof r === 'object' && !Array.isArray(r)) ? r : { log: Array.isArray(r) ? r : [] };
-  if (resp.version != null) ctx.noteServerVersion?.(resp.version);
   const log = resp.log || [];
   logLines(log.map((x) => `  ${x}`));
   for (const w of resp.warnings || []) say(`⚠ ${w.message || w.code || 'ostrzeżenie synchronizacji'}`);
@@ -1109,6 +1107,9 @@ async function sync(ctx, opts = {}) {
   if ((resp.mappings || []).length || (resp.floor_mappings || []).length || (resp.area_mappings || []).length) {
     ctx.mutate(() => applyHASyncMappings(ctx.P(), resp));
   }
+  // The server may have bumped its version while persisting mappings; never
+  // adopt that version without the matching data — fetch and merge instead.
+  if (resp.version != null) { try { await ctx.refreshProject?.({ quiet: true }); } catch { /* next autosave resolves any conflict */ } }
   const missing = log.filter((x) => x.includes('nie ma jeszcze w HA'));
   if ((resp.warnings || []).length) ctx.toast(`Synchronizacja z ${resp.warnings.length} ostrzeżeniami — szczegóły w dzienniku`);
   else if (missing.length) say(`Home Assistant zsynchronizowany częściowo — brakuje sterownika w HA: ${missing.join('; ')}`);
@@ -1221,7 +1222,6 @@ async function doAll(ctx) {
 // (typed or dictated) and the label endpoint saves it without new firmware.
 const MOB_ROOM_KEY = 'konfigurator.mobile.room';
 const MOB_TYPES = { light: 'Światło', switch: 'Gniazdo', cover: 'Roleta' };
-const MOB_STATE_PL = { on: 'włączone', off: 'wyłączone', open: 'otwarte', closed: 'zamknięte', opening: 'otwiera się', closing: 'zamyka się', unavailable: 'niedostępne', unknown: 'nieznane' };
 const M = {
   phase: 'prepare', ctrlId: '', excludeOutputs: new Set(), excludePairs: new Set(),
   skipFlash: false, prepSteps: [], prepError: '', prepBusy: false,
@@ -1268,24 +1268,39 @@ function mobDraft(ctx, c) {
 function mobResolveCurrent(ctx) {
   const ctrl = mobCtrl(ctx);
   if (!ctrl) return { ctrl: null, list: [], cur: null, idx: -1 };
-  const list = sessionCircuits(ctx.P(), ctrl.id, { onlyUnassigned: M.onlyUnassigned });
+  let list = sessionCircuits(ctx.P(), ctrl.id, { onlyUnassigned: M.onlyUnassigned });
+  // Keep the circuit being walked even when it leaves the filtered list
+  // (e.g. it was just labelled while "Tylko nieprzypisane" is on): the user
+  // stays on it until they explicitly move on, so its light is never left on
+  // by a silent jump to another output.
+  const pinned = M.currentId ? ctx.P().circuits.find((c) => c.id === M.currentId && c.ctrl === ctrl.id) : null;
+  if (pinned && !list.some((c) => c.id === pinned.id)
+    && sessionCircuits(ctx.P(), ctrl.id).some((c) => c.id === pinned.id)) {
+    const num = (c) => Number(String(c.out || '').match(/\d+/)?.[0] || 0);
+    list = [...list, pinned].sort((a, b) => num(a) - num(b) || String(a.id).localeCompare(String(b.id)));
+  }
   const cur = list.find((c) => c.id === M.currentId) || list.find((c) => isUnassigned(c)) || list[0] || null;
   if (cur) M.currentId = cur.id;
   return { ctrl, list, cur, idx: cur ? list.indexOf(cur) : -1 };
 }
-function mobStateText(b) {
-  if (!b) return 'brak danych z HA';
-  if (!b.entity_id) return 'brak encji w HA';
-  if (!b.available || b.state === 'unavailable') return 'niedostępna';
-  return MOB_STATE_PL[b.state] || String(b.state ?? 'nieznane');
+// Labels saved locally whose HA sync failed; derived from the project so the
+// list survives navigation between outputs and shows on the summary screen.
+function mobUnsynced(ctx) {
+  const ctrl = mobCtrl(ctx);
+  if (!ctrl) return [];
+  return ctx.P().circuits
+    .filter((c) => c.ctrl === ctrl.id && c.labelSync?.status === 'error')
+    .map((c) => ({ id: c.id, name: c.name || c.id, out: c.out, area: mobAreaName(ctx, c.area), error: c.labelSync.error || '' }));
 }
-// Badge follows our own successful switch even before HA state catches up.
-function mobBadgeText(circuitId) {
-  if (M.physOn.has(circuitId)) return 'włączone';
-  return mobStateText(M.states[circuitId]);
+function mobUnsyncedHtml(ctx) {
+  const items = mobUnsynced(ctx);
+  if (!items.length) return '';
+  return `<div class="mob-unsynced" role="status"><b>Niezsynchronizowane z Home Assistant:</b>
+    <ul>${items.map((x) => `<li>${ctx.h(String(x.out || '').toUpperCase().replace('_', ' '))} — ${ctx.h(x.name)}${x.area ? ` (${ctx.h(x.area)})` : ''}${x.error ? `: ${ctx.h(x.error)}` : ''}</li>`).join('')}</ul>
+    <button class="btn small" data-act="mob-retry-all" ${M.saving ? 'disabled' : ''}>Ponów wszystkie</button></div>`;
 }
 function mobDictPreview(res) {
-  if (!res) return 'Powiedz albo wpisz nazwę, a pokój i nazwa pokażą się tutaj do poprawienia.';
+  if (!res) return 'Pokój i nazwę zobaczysz tu po dyktowaniu.';
   return `Pokój: ${res.roomName || '—'} · Nazwa: ${res.name || '—'}`;
 }
 function mobDetectedDevices(ctx) {
@@ -1343,11 +1358,11 @@ function mobPrepareHtml(ctx) {
       freeHtml = pairs.map((pair) => {
         const outs = freeOuts.filter((o) => pairOf(o.id) === pair);
         const excludedPair = M.excludePairs.has(pair);
-        return `<div class="mob-pair"><label class="check mob-pair-excl"><input type="checkbox" data-mob="excl-pair" data-n="${pair}"${excludedPair ? ' checked' : ''} aria-label="Wyklucz parę ${2 * pair - 1} i ${2 * pair}"> Wyklucz parę OUT ${String(2 * pair - 1).padStart(2, '0')}+${String(2 * pair).padStart(2, '0')}</label>
-          ${outs.map((o) => { const num = Number(o.id.split('_')[1]); return `<label class="check"><input type="checkbox" data-mob="excl-out" data-n="${num}"${M.excludeOutputs.has(num) || excludedPair ? ' checked' : ''}${excludedPair ? ' disabled' : ''}> ${h(o.label)} — nowe światło „Wyjście ${String(num).padStart(2, '0')}”</label>`; }).join('')}</div>`;
+        return `<div class="mob-pair"><label class="check mob-pair-head"><input type="checkbox" data-mob="incl-pair" data-n="${pair}"${excludedPair ? '' : ' checked'} aria-label="Wystaw parę OUT ${2 * pair - 1} i ${2 * pair} jako światła"> Para OUT ${String(2 * pair - 1).padStart(2, '0')}+${String(2 * pair).padStart(2, '0')} — wystaw jako światła</label>
+          ${outs.map((o) => { const num = Number(o.id.split('_')[1]); return `<label class="check"><input type="checkbox" data-mob="incl-out" data-n="${num}"${!M.excludeOutputs.has(num) && !excludedPair ? ' checked' : ''}${excludedPair ? ' disabled' : ''}> ${h(o.label)} — światło „Wyjście ${String(num).padStart(2, '0')}”</label>`; }).join('')}</div>`;
       }).join('');
     } else {
-      freeHtml = `<div class="mob-out-grid">${freeOuts.map((o) => { const num = Number(o.id.split('_')[1]); return `<label class="check"><input type="checkbox" data-mob="excl-out" data-n="${num}"${M.excludeOutputs.has(num) ? ' checked' : ''}> ${h(o.label)} — „Wyjście ${String(num).padStart(2, '0')}”</label>`; }).join('')}</div>`;
+      freeHtml = `<div class="mob-out-grid">${freeOuts.map((o) => { const num = Number(o.id.split('_')[1]); return `<label class="check"><input type="checkbox" data-mob="incl-out" data-n="${num}"${M.excludeOutputs.has(num) ? '' : ' checked'}> ${h(o.label)} — światło „Wyjście ${String(num).padStart(2, '0')}”</label>`; }).join('')}</div>`;
     }
   } else if (ctrl) {
     freeHtml = '<p class="hint">Ten sterownik nie ma wolnych wyjść poza parami rolet — wszystkie są już w projekcie.</p>';
@@ -1357,14 +1372,14 @@ function mobPrepareHtml(ctx) {
     : '';
   const stepsHtml = M.prepSteps.length ? `<ol class="mob-steps">${M.prepSteps.map((s) => `<li class="mob-step st-${s.status}"><span>${s.status === 'ok' ? 'OK' : s.status === 'err' ? 'Błąd' : s.status === 'skip' ? 'Pominięto' : '…'}</span><b>${h(s.label)}</b>${s.detail ? `<small>${h(s.detail)}</small>` : ''}</li>`).join('')}</ol>` : '';
   return `<h1>Rozpoznaj światła telefonem</h1>
-  <p class="lede">Chodzisz po domu z telefonem. Najpierw sterownik dostanie początkowe firmware udostępniające wolne wyjścia jako światła — potem po kolei je włączasz, patrzysz, które świeci, i nazywasz.</p>
+  <p class="lede">Po kolei włączasz wolne wyjścia, patrzysz, które świeci, i nazywasz. Najpierw początkowe firmware wystawi je jako światła.</p>
   ${errs.length ? `<div class="problems">${errs.map((x) => `<div class="problem" style="--c:var(--err)">${h(x.msg)}</div>`).join('')}</div>` : ''}
-  <div class="card mob-card">
-    <h2>Jak otworzyć tę stronę na telefonie</h2>
+  <details class="card mob-card mob-howto">
+    <summary>Jak otworzyć tę stronę na telefonie</summary>
     <ol class="steps"><li>Telefon w tej samej sieci Wi-Fi co laptop i Home Assistant.</li>
     <li>W Home Assistant (na telefonie) otwórz panel <b>boneIO</b> na pasku bocznym.</li>
     <li>Wybierz poniżej sterownik i dotknij wielkiego przycisku na dole.</li></ol>
-  </div>
+  </details>
   <div class="card mob-card">
     <h2>1. Sterownik</h2>
     ${p.controllers.length ? `<label class="f"><span>Sterownik z projektu</span><select id="mob-ctrl" data-mob="ctrl" aria-label="Sterownik">${ctrlOpts}</select></label>` : '<p class="hint">Nie ma jeszcze sterowników w projekcie — dodaj wykryty albo nowy poniżej.</p>'}
@@ -1378,11 +1393,11 @@ function mobPrepareHtml(ctx) {
   </div>
   <div class="card mob-card">
     <h2>2. Podgląd początkowego firmware</h2>
-    <p class="hint">Wolne wyjścia pojawią się w Home Assistant jako światła „Wyjście NN”. Odznacz te, których nie chcesz wystawiać (np. przeznaczone na gniazda). Pary rolet i istniejące gniazda/rolety zostają bez zmian; gniazda i rolety przetestujesz tylko po osobnym potwierdzeniu.</p>
+    <p class="hint">Zaznaczone wyjścia zostaną wystawione jako światła „Wyjście NN”. Odznacz te, których nie chcesz wystawiać (np. gniazda). Pary rolet zostają bez zmian.</p>
     ${freeHtml}
     ${preview?.coverPairs.length ? `<p class="hint">Pary rolet bez zmian: ${preview.coverPairs.map((pair) => `OUT ${String(2 * pair - 1).padStart(2, '0')}+${String(2 * pair).padStart(2, '0')}`).join(', ')}.</p>` : ''}
     ${existingHtml}
-    <p class="hint">Przyciski ścienne rozpoznasz później — to funkcja drugorzędna: <a href="#wdrozenie">Wdrożenie → Test wejść/wyjść</a>.</p>
+    <p class="hint">Przyciski ścienne: <a href="#wdrozenie">Wdrożenie → Test wejść/wyjść</a>.</p>
     <label class="check"><input type="checkbox" data-mob="skip-flash"${M.skipFlash ? ' checked' : ''}> Pomiń wgrywanie — firmware z tymi wyjściami już jest na sterowniku</label>
     <div class="row wrap" style="margin-top:10px">
       <button class="btn primary big" data-act="mob-prepare"${ctrl && !errs.length && !M.prepBusy ? '' : ' disabled'}>${M.prepBusy ? 'Przygotowuję…' : 'Przygotuj sterownik i rozpocznij'}</button>
@@ -1443,18 +1458,21 @@ function mobRunHtml(ctx) {
   ${M.stateErr ? `<div class="problem" style="--c:var(--warn)" role="status">Brak świeżego stanu z Home Assistant: ${h(M.stateErr)}</div>` : ''}
   ${pendingOffHtml}
   ${M.toggleError ? `<div class="problem mob-error" style="--c:var(--err)" role="alert">${h(M.toggleError)}</div>` : ''}
+  ${mobUnsyncedHtml(ctx)}
   <div class="card mob-card mob-test">
-    <p class="hint" style="margin-top:0">Włącz wyjście i spójrz, które fizyczne światło się zaświeciło. Bez kolejnych potwierdzeń. Świateł włączonych przed testem nie wyłączamy automatycznie.</p>
-    <p class="mob-cur-name"><b>${h(cur.name)}</b> <span class="tag">${h(typeName)}</span> <span class="ov-state" data-mob-state="${h(cur.id)}" role="status">${h(mobBadgeText(cur.id))}</span></p>
+    <p class="hint" style="margin-top:0">Włącz wyjście i sprawdź, które światło świeci.</p>
+    <p class="mob-cur-name"><b>${h(cur.name)}</b> <span class="tag">${h(typeName)}</span></p>
     ${confirmHtml}
     <button class="mob-switch${isOn ? ' on' : ''}" data-act="mob-toggle" role="switch" aria-checked="${isOn}" ${M.busyOp ? 'disabled' : ''} aria-label="${h(isOn ? verbOff : verbOn)}: ${h(cur.name)}">
-      <span class="mob-switch-state">${isOn ? 'WŁĄCZONE' : 'WYŁĄCZONE'}</span>
       <span class="mob-switch-label">${M.busyOp ? h(M.busyOp) : (isOn ? verbOff : verbOn)}</span>
     </button>
     ${M.lastAction ? `<p class="hint mob-last" role="status">${h(M.lastAction)}</p>` : ''}
-    <div class="f"><span>Rodzaj wyjścia</span><div class="seg" role="group" aria-label="Rodzaj wyjścia">
+    <details class="mob-type-box">
+      <summary>Rodzaj wyjścia: ${h(MOB_TYPES[pendingType || cur.type] || cur.type)}</summary>
+      <div class="f"><span>Rodzaj wyjścia</span><div class="seg" role="group" aria-label="Rodzaj wyjścia">
       ${Object.keys(MOB_TYPES).map((t) => `<button data-act="mob-type" data-t="${t}" aria-pressed="${(pendingType || cur.type) === t}">${MOB_TYPES[t]}</button>`).join('')}</div></div>
-    ${pendingType ? `<div class="problem" style="--c:var(--warn)" role="status">Zmiana typu na „${h(MOB_TYPES[pendingType])}” może wymagać nowego firmware i ponownego wgrania. Etykieta zapisze nazwę i pokój teraz; typ światła zmienimy w projekcie — wgraj firmware, zanim przetestujesz nowy typ.${pendingType === 'cover' ? ' Roleta używa pary wyjść — ustaw ją na Rozdzielnicy.' : ''}</div>` : ''}
+      ${pendingType ? `<div class="problem" style="--c:var(--warn)" role="status">Typ „${h(MOB_TYPES[pendingType])}” zapisze etykietę teraz, ale może wymagać nowego firmware — wgraj je, zanim przetestujesz nowy typ.${pendingType === 'cover' ? ' Roleta używa pary wyjść — ustaw ją na Rozdzielnicy.' : ''}</div>` : ''}
+    </details>
   </div>
   <div class="card mob-card">
     <h2>Nazwa i pokój</h2>
@@ -1469,29 +1487,27 @@ function mobRunHtml(ctx) {
     ${M.recError ? `<div class="problem" style="--c:var(--warn)" role="alert">${h(M.recError)}</div>` : ''}
     <p class="mob-dict-preview" id="mob-dict-preview" role="status">${h(mobDictPreview(M.dictationResult))}</p>
     ${framedNote}
-    <p class="hint">Rozpoznany tekst nigdy nie zapisuje się sam — popraw pokój i nazwę, potem zapisz.</p>
     <label class="f"><span>Pokój${M.roomName ? ` (zapamiętany: ${h(M.roomName)})` : ''}</span>
       <select id="mob-area" data-mob="area" aria-label="Pokój">${areaOpts}</select></label>
-    ${draft.roomId === '__new__' ? `<label class="f"><span>Nazwa nowego pokoju</span><input type="text" id="mob-area-new" data-mob="area-new" value="${h(draft.roomNew)}" placeholder="np. Warsztat" aria-label="Nazwa nowego pokoju"></label>` : ''}
+    <label class="f mob-area-new" id="mob-area-new-wrap"${draft.roomId === '__new__' ? '' : ' hidden'}><span>Nazwa nowego pokoju</span><input type="text" id="mob-area-new" data-mob="area-new" value="${h(draft.roomNew)}" placeholder="np. Warsztat" aria-label="Nazwa nowego pokoju"></label>
     <label class="f"><span>Nazwa światła</span><input type="text" id="mob-name" data-mob="name" value="${h(draft.name)}" placeholder="np. Światło główne" aria-label="Nazwa światła"></label>
     ${saveBanner}
     <div class="row wrap">
       <button class="btn primary big" data-act="mob-save" ${M.saving ? 'disabled' : ''}>${M.saving ? 'Zapisuję…' : 'Zapisz etykietę'}</button>
       ${undoBtn}
     </div>
-    <p class="hint">Zapis trafia od razu do konfiguratora i Home Assistant — bez wgrywania firmware.</p>
   </div>
   <div class="card mob-card">
     <div class="row wrap mob-nav">
       <button class="btn big" data-act="mob-prev"${idx > 0 && !M.busyOp ? '' : ' disabled'}>Poprzednie</button>
       <button class="btn big" data-act="mob-skip"${!M.busyOp ? '' : ' disabled'}>Pomiń</button>
-      <button class="btn big" data-act="mob-next"${idx + 1 < list.length && !M.busyOp ? '' : ' disabled'}>Następne</button>
+      <button class="btn big" data-act="mob-next"${!M.busyOp ? '' : ' disabled'}>Następne</button>
       <button class="btn" data-act="mob-toggle-list" aria-expanded="${M.showList}">Lista wyjść</button>
     </div>
     <label class="check"><input type="checkbox" data-mob="only-unassigned"${M.onlyUnassigned ? ' checked' : ''}> Tylko nieprzypisane</label>
     ${listHtml}
     <div class="row wrap" style="margin-top:10px"><button class="btn danger" data-act="mob-end"${M.busyOp ? ' disabled' : ''}>Zakończ rozpoznawanie</button>
-    <span class="hint" style="margin:0">Przyciski ścienne: <a href="#wdrozenie">Wdrożenie → Test wejść/wyjść</a> (drugorzędnie).</span></div>
+    <span class="hint" style="margin:0"><a href="#wdrozenie">Test wejść/wyjść</a></span></div>
   </div>
   </div>`;
 }
@@ -1500,9 +1516,14 @@ function mobDoneHtml(ctx) {
   const { h } = ctx; const { ctrl, list } = mobResolveCurrent(ctx);
   const all = ctrl ? sessionCircuits(ctx.P(), ctrl.id) : [];
   const labelled = all.filter((c) => !isUnassigned(c)).length;
+  const unsynced = mobUnsynced(ctx);
+  const syncLine = unsynced.length
+    ? 'Etykiety są zapisane w konfiguratorze, ale synchronizacja z Home Assistant nie powiodła się dla części z nich — szczegóły poniżej, ponów próbę przyciskiem.'
+    : `Etykiety są zapisane w konfiguratorze${server.ha ? ' i Home Assistant' : ''}.`;
   return `<h1>Rozpoznawanie zakończone</h1>
   <div class="card mob-card"><p class="mob-done-line"><b>${h(ctrl?.name || '')}</b>: przypisanych ${labelled} z ${all.length} wyjść${M.skipped.size ? `, pominiętych w tej sesji: ${M.skipped.size}` : ''}.</p>
-  <p class="hint">Światła włączone w tym trybie zostały wyłączone. Etykiety są zapisane w konfiguratorze${server.ha ? ' i Home Assistant' : ''}.</p>
+  <p class="hint" role="status">Światła włączone w tym trybie zostały wyłączone. ${syncLine}</p>
+  ${mobUnsyncedHtml(ctx)}
   <div class="row wrap"><button class="btn primary big" data-act="mob-again">Jeszcze raz od początku</button><a class="btn big" href="#wdrozenie">Wdrożenie</a><a class="btn" href="#przeglad">Mój dom</a></div></div>`;
 }
 
@@ -1541,13 +1562,36 @@ async function mobFetchBindings(ctx, { snapshot = false } = {}) {
 }
 function mobPollTick(ctx) {
   if (M.phase !== 'run') return;
-  mobFetchBindings(ctx).then(() => {
-    for (const el of document.querySelectorAll('[data-mob-state]')) {
-      el.textContent = mobBadgeText(el.dataset.mobState);
+  mobFetchBindings(ctx);
+}
+// Best effort: when the page itself closes mid-session, ask the server to
+// switch off the outputs turned on here. keepalive lets the requests outlive
+// the page; the minimal body is fine because the server falls back to its
+// stored project. Not guaranteed (browser/server may drop them).
+let mobCloseWired = false;
+function mobWireCloseOff(ctx) {
+  if (mobCloseWired || typeof window === 'undefined') return;
+  mobCloseWired = true;
+  const offAll = () => {
+    if (M.phase !== 'run') return;
+    for (const id of [...M.turnedOn.keys()]) {
+      const c = ctx.P().circuits.find((x) => x.id === id);
+      const ctrl = c && ctx.P().controllers.find((x) => x.id === c.ctrl);
+      if (!c || !ctrl) continue;
+      try {
+        fetch(`api/esphome/test/${ctrl.node}/output/${c.out}`, {
+          method: 'POST', keepalive: true,
+          headers: { 'X-Konfigurator-Browser': '1', 'Content-Type': 'application/json' },
+          body: JSON.stringify({ circuit_id: c.id, action: 'off' }),
+        }).catch(() => { /* best effort */ });
+      } catch { /* best effort */ }
     }
-  }).catch(() => { /* next tick retries */ });
+  };
+  window.addEventListener('pagehide', offAll);
+  window.addEventListener('beforeunload', offAll);
 }
 async function mobStartSession(ctx) {
+  mobWireCloseOff(ctx);
   const ctrl = mobCtrl(ctx);
   M.phase = 'run'; M.ctrlId = ctrl?.id || '';
   M.turnedOn.clear(); M.preOn.clear(); M.physOn.clear(); M.userTurnedOff.clear();
@@ -1610,16 +1654,24 @@ async function mobToggleInner(ctx) {
 
 async function mobGoTo(ctx, targetId, { skip = false } = {}) {
   await M.queue(async () => {
-    const { list, cur, idx } = mobResolveCurrent(ctx);
-    if (!cur || !list.length) return;
+    const { ctrl, list, cur, idx } = mobResolveCurrent(ctx);
+    if (!cur) { ctx.render(); return; }
     if (skip) M.skipped.add(cur.id);
-    const target = targetId ? list.find((c) => c.id === targetId) : null;
-    const dest = target || list[idx + (skip ? 1 : 1)];
-    if (!dest || dest.id === cur.id) { ctx.render(); return; }
+    // A list click may point at a circuit outside the filtered list (e.g. an
+    // already labelled one while "Tylko nieprzypisane" is on) — take it from
+    // the full session list so the click lands where it says.
+    const target = targetId
+      ? (list.find((c) => c.id === targetId) || sessionCircuits(ctx.P(), ctrl.id).find((c) => c.id === targetId) || null)
+      : null;
+    const dest = target || list[idx + 1] || null;
     mobStopRecognition();
+    // Always switch off the output being left — also at the end of the list,
+    // where there is nowhere to go but the light must still go off.
     await mobOffOne(ctx, cur.id);
-    M.currentId = dest.id; M.armedConfirm = null; M.pendingType = null; M.toggleError = '';
-    if (M.saveStatus && M.saveStatus.circuitId !== dest.id) M.saveStatus = null;
+    if (dest && dest.id !== cur.id) {
+      M.currentId = dest.id; M.armedConfirm = null; M.pendingType = null; M.toggleError = '';
+      if (M.saveStatus && M.saveStatus.circuitId !== dest.id) M.saveStatus = null;
+    }
     ctx.render();
   });
 }
@@ -1640,20 +1692,21 @@ function mobApplyLabelResponse(ctx, c, r) {
   if (r.labelSync) fresh.labelSync = r.labelSync;
   if (r.unassigned) fresh.unassigned = true; else delete fresh.unassigned;
   if (r.ha_device_id) fresh.ha_device_id = r.ha_device_id;
-  if (r.version != null) ctx.noteServerVersion?.(r.version);
   const d = M.drafts[fresh.id];
   if (d) { d.name = fresh.name; d.roomId = fresh.area || ''; d.roomNew = ''; }
   if (fresh.area) mobRememberRoom(ctx, fresh.area, r.area_name || mobAreaName(ctx, fresh.area));
 }
 
-async function mobMergeServerAreas(ctx, r) {
-  if (!r.room_created || !server.on) return;
-  try {
-    const remote = await api.get('api/project');
-    const missing = (remote?.areas || []).filter((a) => a?.id && !ctx.P().areas.some((x) => x.id === a.id));
-    if (missing.length) ctx.mutate(() => { ctx.P().areas.push(...missing.map((a) => ({ ...a }))); }, { render: false });
-    if (remote?._version != null) ctx.noteServerVersion?.(remote._version);
-  } catch { /* label itself is saved; areas refresh on next project load */ }
+// After a label save/retry/undo the server version moved, but our local
+// project may lag behind (e.g. a laptop renamed another circuit meanwhile).
+// Fetch the current server project and merge it with the local one — server
+// labels win, unsaved local edits survive — instead of adopting the new
+// version number over stale data (which a later autosave would then write
+// back, clobbering the other device's changes).
+async function mobRefreshAfterLabel(ctx) {
+  if (!server.on) return;
+  try { await ctx.refreshProject?.({ quiet: true }); }
+  catch { /* keep the old version; the next autosave will 409 and merge then */ }
 }
 
 async function mobSaveLabel(ctx) {
@@ -1676,7 +1729,7 @@ async function mobSaveLabel(ctx) {
     const payload = areaSel === '__new__' ? { name, area: areaNew } : (areaSel ? { name, area_id: areaSel } : { name, area: '' });
     const r = await api.post(`api/circuits/${cur.id}/label`, payload);
     mobApplyLabelResponse(ctx, cur, r);
-    await mobMergeServerAreas(ctx, r);
+    await mobRefreshAfterLabel(ctx);
     M.pendingType = null;
     const room = r.area_name || (areaSel === '__new__' ? areaNew : (areaSel ? mobAreaName(ctx, areaSel) : ''));
     M.saveStatus = {
@@ -1699,6 +1752,7 @@ async function mobRetryLabel(ctx) {
   try {
     const r = await api.post(`api/circuits/${cur.id}/label/retry`, {});
     mobApplyLabelResponse(ctx, cur, r);
+    await mobRefreshAfterLabel(ctx);
     M.saveStatus = {
       circuitId: cur.id, kind: r.sync === 'error' ? 'error' : r.sync,
       text: r.sync === 'synced' ? 'Zsynchronizowano z Home Assistant.'
@@ -1717,12 +1771,37 @@ async function mobUndoLabel(ctx) {
   try {
     const r = await api.post(`api/circuits/${cur.id}/label/undo`, {});
     mobApplyLabelResponse(ctx, cur, r);
+    await mobRefreshAfterLabel(ctx);
     M.saveStatus = {
       circuitId: cur.id, kind: r.sync === 'error' ? 'error' : r.sync,
       text: `Cofnięto etykietę: ${r.name}${r.area_name ? ` (${r.area_name})` : ''}.${r.sync === 'error' ? ' Synchronizacja z HA nie powiodła się.' : ''}`,
     };
   } catch (e) {
     M.saveStatus = { circuitId: cur.id, kind: 'error', text: `Nie udało się cofnąć etykiety: ${e.body || e.message} (może nie ma poprzedniej etykiety)` };
+  } finally { M.saving = false; ctx.render(); }
+}
+
+async function mobRetryAllLabels(ctx) {
+  if (M.saving) return;
+  const targets = mobUnsynced(ctx).map((x) => x.id);
+  if (!targets.length) return;
+  M.saving = true; ctx.render();
+  try {
+    for (const id of targets) {
+      try {
+        const r = await api.post(`api/circuits/${id}/label/retry`, {});
+        mobApplyLabelResponse(ctx, ctx.P().circuits.find((c) => c.id === id) || { id }, r);
+        await mobRefreshAfterLabel(ctx);
+      } catch { /* stays on the unsynced list; continue with the others */ }
+    }
+    const { cur } = mobResolveCurrent(ctx);
+    if (cur && targets.includes(cur.id)) {
+      const still = mobUnsynced(ctx).some((x) => x.id === cur.id);
+      M.saveStatus = {
+        circuitId: cur.id, kind: still ? 'error' : 'synced',
+        text: still ? 'Wciąż błąd synchronizacji z Home Assistant.' : 'Zsynchronizowano z Home Assistant.',
+      };
+    }
   } finally { M.saving = false; ctx.render(); }
 }
 
@@ -1794,6 +1873,28 @@ export function onMobileInput(ctx, el) {
     });
     const prev = document.getElementById('mob-dict-preview');
     if (prev) prev.textContent = mobDictPreview(M.dictationResult);
+    // Fill the room/name fields right away (still without saving), so a
+    // keyboard dictation needs no extra "Rozpoznaj tekst" tap. The draft is
+    // updated without a re-render to keep the dictation caret where it is.
+    if (cur) {
+      const res = M.dictationResult;
+      if (res.name) fields.name = res.name;
+      if (res.matchedRoom) {
+        if (res.roomId) { fields.roomId = res.roomId; fields.roomNew = ''; }
+        else { fields.roomId = '__new__'; fields.roomNew = res.roomName; }
+      }
+      const nameEl = document.getElementById('mob-name');
+      if (nameEl && res.name) nameEl.value = fields.name;
+      const areaEl = document.getElementById('mob-area');
+      if (areaEl && res.matchedRoom) areaEl.value = fields.roomId;
+      const newEl = document.getElementById('mob-area-new');
+      if (newEl && fields.roomId === '__new__') newEl.value = fields.roomNew;
+      // The new-room field is always in the DOM (hidden until needed), so a
+      // typed/dictated new room shows it right away — no re-render, and the
+      // caret stays in the dictation field.
+      const newWrap = document.getElementById('mob-area-new-wrap');
+      if (newWrap) newWrap.hidden = fields.roomId !== '__new__';
+    }
     return true;
   }
   const { cur } = mobResolveCurrent(ctx);
@@ -1810,8 +1911,10 @@ function mobOnChange(ctx, t) {
     M.ctrlId = v; M.currentId = null; M.excludeOutputs.clear(); M.excludePairs.clear(); M.pendingType = null;
     ctx.render(); return true;
   }
-  if (k === 'excl-out') { const n = Number(t.dataset.n); if (v) M.excludeOutputs.add(n); else M.excludeOutputs.delete(n); ctx.render(); return true; }
-  if (k === 'excl-pair') { const n = Number(t.dataset.n); if (v) M.excludePairs.add(n); else M.excludePairs.delete(n); ctx.render(); return true; }
+  // Checkboxes are "include" style: checked = exposed as a light. The
+  // exclude sets keep backend semantics (empty = expose everything).
+  if (k === 'incl-out') { const n = Number(t.dataset.n); if (v) M.excludeOutputs.delete(n); else M.excludeOutputs.add(n); ctx.render(); return true; }
+  if (k === 'incl-pair') { const n = Number(t.dataset.n); if (v) M.excludePairs.delete(n); else M.excludePairs.add(n); ctx.render(); return true; }
   if (k === 'skip-flash') { M.skipFlash = !!v; return true; }
   if (k === 'only-unassigned') { M.onlyUnassigned = !!v; M.currentId = null; ctx.render(); return true; }
   if (k === 'new-profile') { M.newProfile = v; return true; }
@@ -1870,8 +1973,13 @@ async function mobPrepare(ctx) {
   const ctrl0 = mobCtrl(ctx);
   if (!ctrl0) return ctx.toast('Wybierz albo dodaj sterownik'), true;
   const ctrlId = ctrl0.id;
+  // The confirmation must describe the files of the *proposed* project (with
+  // the initial firmware applied), not the pre-change one — otherwise it can
+  // claim "no changes" right before the controller file is rewritten.
+  const proposed = JSON.parse(JSON.stringify(ctx.P()));
+  applyInitialFirmware(proposed, ctrlId, { excludeOutputs: [...M.excludeOutputs], excludePairs: [...M.excludePairs] });
   let pl = [];
-  try { pl = server.on ? await plan(ctx) : []; } catch (e) { return ctx.toast(`Nie udało się porównać plików: ${e.body || e.message}`), true; }
+  try { pl = server.on ? await plan(ctx, proposed) : []; } catch (e) { return ctx.toast(`Nie udało się porównać plików: ${e.body || e.message}`), true; }
   const changed = pl.filter((f) => f.status !== 'same');
   const foreign = pl.filter((f) => f.foreign).map((f) => f.path);
   const preview = initialFirmwarePreview(ctx.P(), ctrlId, [...M.excludeOutputs], [...M.excludePairs]);
@@ -2396,6 +2504,7 @@ export function onClick(ctx, b) {
     }
     case 'mob-save': mobSaveLabel(ctx).catch((e) => ctx.toast(`Błąd zapisu etykiety: ${e.body || e.message}`)); return true;
     case 'mob-retry-label': mobRetryLabel(ctx).catch((e) => ctx.toast(`Błąd ponowienia: ${e.body || e.message}`)); return true;
+    case 'mob-retry-all': mobRetryAllLabels(ctx).catch((e) => ctx.toast(`Błąd ponowienia: ${e.body || e.message}`)); return true;
     case 'mob-undo-label': mobUndoLabel(ctx).catch((e) => ctx.toast(`Błąd cofania: ${e.body || e.message}`)); return true;
     case 'mob-prev': {
       const { list, idx } = mobResolveCurrent(ctx);
@@ -2403,8 +2512,9 @@ export function onClick(ctx, b) {
       return true;
     }
     case 'mob-next': {
-      const { list, idx } = mobResolveCurrent(ctx);
-      if (idx + 1 < list.length) mobGoTo(ctx, list[idx + 1].id).catch(() => {});
+      // At the last output there is no destination, but mobGoTo still
+      // switches off the light being left.
+      mobGoTo(ctx, null).catch(() => {});
       return true;
     }
     case 'mob-skip': mobGoTo(ctx, null, { skip: true }).catch(() => {}); return true;

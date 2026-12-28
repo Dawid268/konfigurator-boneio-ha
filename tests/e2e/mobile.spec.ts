@@ -40,6 +40,7 @@ function seedProject(extraCircuits: object[] = []) {
 }
 
 const UNASSIGNED_O03 = { id: 'r2_o03', ctrl: 'r2', type: 'light', out: 'out_03', name: 'Wyjście 03', area: '', labels: ['oświetlenie'], restore: 'ALWAYS_OFF', unassigned: true };
+const UNASSIGNED_O04 = { id: 'r2_o04', ctrl: 'r2', type: 'light', out: 'out_04', name: 'Wyjście 04', area: '', labels: ['oświetlenie'], restore: 'ALWAYS_OFF', unassigned: true };
 
 async function seed(page: Page, extraCircuits: object[] = []) {
   const r = await page.request.put(`${BASE_URL}/api/project`, { data: seedProject(extraCircuits) });
@@ -74,7 +75,17 @@ async function stubHa(page: Page, calls: TestCall[]) {
     try { calls.push({ url: route.request().url(), data: route.request().postDataJSON() }); } catch { calls.push({ url: route.request().url(), data: {} }); }
     await route.fulfill(json({ success: true, message: 'ok', entity_id: 'light.test' }));
   });
-  await page.route('**/api/plan', (route) => route.fulfill(json([])));
+  // Plan follows the project in the request: the prepare confirmation must be
+  // computed for the proposed project (with initial firmware), so a not-yet
+  // added output shows up as a changed file instead of "no changes".
+  await page.route('**/api/plan', async (route) => {
+    let hasNew = false;
+    try {
+      const body = route.request().postDataJSON();
+      hasNew = ((body?.project?.circuits || []) as Array<{ id?: string }>).some((c) => c.id === 'r2_o03');
+    } catch { /* keep empty */ }
+    await route.fulfill(json(hasNew ? [{ path: 'boneio-r2.yaml', status: 'change', foreign: false }] : []));
+  });
   await page.route('**/api/apply', (route) => route.fulfill(json({ written: [], backup: null })));
   await page.route('**/api/esphome/validate/**', (route) => route.fulfill(json({ job: 'mvalidate' })));
   await page.route('**/api/esphome/install/**', (route) => route.fulfill(json({ job: 'minstall' })));
@@ -112,13 +123,19 @@ test.describe('Mobilne rozpoznawanie świateł (390 px, atrapa HA)', () => {
     await openMobile(page);
     await page.screenshot({ path: shotPath('mob-01-przygotowanie.png'), fullPage: true });
 
-    // Exclude OUT 02 from the initial firmware preview.
-    await page.locator('[data-mob="excl-out"][data-n="2"]').check();
-    await expect(page.locator('[data-mob="excl-out"][data-n="2"]')).toBeChecked();
+    // Checked = exposed as a light: every free output starts checked;
+    // uncheck OUT 02 to exclude it from the initial firmware preview.
+    await expect(page.locator('[data-mob="incl-out"][data-n="2"]')).toBeChecked();
+    await expect(page.locator('[data-mob="incl-out"][data-n="3"]')).toBeChecked();
+    await page.locator('[data-mob="incl-out"][data-n="2"]').uncheck();
+    await expect(page.locator('[data-mob="incl-out"][data-n="2"]')).not.toBeChecked();
 
     await page.locator('[data-act="mob-prepare"]').click();
     await expect(page.locator('#dlg')).toBeVisible();
     await expect(page.locator('#dlg')).toContainText('Przygotować sterownik');
+    // Plan for the proposed project: boneio-r2.yaml will change once the
+    // initial firmware outputs are added — not "bez zmian".
+    await expect(page.locator('#dlg')).toContainText('boneio-r2.yaml');
     await page.locator('#dlg button[value="ok"]').click();
 
     // Session starts on the first unassigned output (OUT 03, OUT 02 excluded).
@@ -134,7 +151,8 @@ test.describe('Mobilne rozpoznawanie świateł (390 px, atrapa HA)', () => {
     await expect(page.locator('.mob-test')).toContainText('spójrz, które fizyczne światło świeci');
     expect(page.locator('#dlg')).not.toBeVisible();
     expect(calls.map((c) => `${c.data.circuit_id}:${c.data.action}`)).toContain('r2_o03:on');
-    await expect(page.locator('[data-mob-state="r2_o03"]')).toHaveText('włączone');
+    await expect(page.locator('.mob-switch')).toHaveAttribute('aria-checked', 'true');
+    await expect(page.locator('.mob-switch-label')).toHaveText('Wyłącz światło');
     await page.waitForTimeout(2300); // let the "Sterownik gotowy" toast fade
     await shotAt(page, 'mob-02-test-swiatla.png', '.mob-test');
 
@@ -156,6 +174,9 @@ test.describe('Mobilne rozpoznawanie świateł (390 px, atrapa HA)', () => {
     await page.locator('#mob-dictation').fill('salon światło główne');
     await expect(page.locator('#mob-dict-preview')).toContainText('Pokój: Salon');
     await expect(page.locator('#mob-dict-preview')).toContainText('Światło główne');
+    // Fields fill immediately from the dictated text — no "Rozpoznaj tekst" tap needed.
+    await expect(page.locator('#mob-name')).toHaveValue('Światło główne');
+    await expect(page.locator('#mob-area')).toHaveValue('salon');
     await page.locator('[data-act="mob-parse"]').click();
     await expect(page.locator('#mob-name')).toHaveValue('Światło główne');
     await expect(page.locator('#mob-area')).toHaveValue('salon');
@@ -216,10 +237,32 @@ test.describe('Mobilne rozpoznawanie świateł (390 px, atrapa HA)', () => {
     await page.locator('[data-act="mob-parse"]').click();
     await page.locator('[data-act="mob-save"]').click();
     await expect(page.locator('.mob-save-banner')).toContainText('ale synchronizacja z Home Assistant nie powiodła się', { timeout: 10000 });
+    await expect(page.locator('.mob-save-banner [data-act="mob-retry-label"]')).toBeVisible();
+    // The failed sync stays listed for the whole session, also after moving on.
+    await expect(page.locator('.mob-unsynced')).toContainText('Światło główne');
     await shotAt(page, 'mob-05-blad-synchronizacji.png', '.mob-save-banner');
+    await page.locator('.mob-nav [data-act="mob-next"]').click();
+    await expect(page.locator('.mob-run-head')).toContainText('OUT 06');
+    await expect(page.locator('.mob-unsynced')).toContainText('Światło główne');
+    await shotAt(page, 'mob-07-niezsynchronizowane.png', '.mob-unsynced');
 
-    await page.locator('[data-act="mob-retry-label"]').click();
-    await expect(page.locator('.mob-save-banner')).toContainText('Zsynchronizowano z Home Assistant', { timeout: 10000 });
+    // ...and on the summary screen, with retry-all. The summary must tell the
+    // truth: it cannot claim the labels are in Home Assistant while sync failed.
+    await page.locator('[data-act="mob-end"]').click();
+    await expect(page.locator('h1')).toContainText('Rozpoznawanie zakończone', { timeout: 10000 });
+    await expect(page.locator('.mob-unsynced')).toContainText('Światło główne');
+    await expect(page.locator('body')).toContainText('ale synchronizacja z Home Assistant nie powiodła się dla części z nich');
+    await expect(page.locator('body')).not.toContainText('Etykiety są zapisane w konfiguratorze i Home Assistant');
+    await page.locator('[data-act="mob-retry-all"]').click();
+    await expect(page.locator('.mob-unsynced')).toHaveCount(0, { timeout: 10000 });
+    await expect(page.locator('body')).toContainText('Etykiety są zapisane w konfiguratorze i Home Assistant');
+
+    await page.locator('[data-act="mob-again"]').click();
+    await page.locator('[data-act="mob-start-now"]').click();
+    await expect(page.locator('.mob-switch')).toBeVisible({ timeout: 10000 });
+    await page.locator('[data-act="mob-toggle-list"]').click();
+    await page.locator('[data-act="mob-goto"][data-c="r2_o03"]').click();
+    await expect(page.locator('.mob-run-head')).toContainText('OUT 03');
 
     await page.locator('[data-act="mob-undo-label"]').click();
     await expect(page.locator('.mob-save-banner')).toContainText('Cofnięto etykietę: Wyjście 03', { timeout: 10000 });
@@ -332,5 +375,106 @@ test.describe('Mobilne rozpoznawanie świateł (390 px, atrapa HA)', () => {
     expect(proj.circuits.find((c: { id: string }) => c.id === 'r2_o03').name).toBe('Światło z telefonu');
     await page.reload();
     await expect(page.locator('body')).toContainText('Światło z telefonu', { timeout: 10000 });
+  });
+
+  test('telefon scala zmianę laptopa po zapisie etykiety — obie zmiany zostają po zapisie projektu', async ({ page, browser }) => {
+    test.setTimeout(90000);
+    const calls: TestCall[] = [];
+    await seed(page, [UNASSIGNED_O03]);
+    await stubHa(page, calls);
+    await openMobile(page);
+    await page.locator('[data-act="mob-start-now"]').click();
+    await expect(page.locator('.mob-switch')).toBeVisible({ timeout: 10000 });
+    await expect(page.locator('.mob-run-head')).toContainText('OUT 03');
+
+    // Laptop meanwhile renames another circuit and saves the whole project.
+    const laptopCtx = await browser.newContext();
+    const laptop = await laptopCtx.newPage();
+    const laptopProj = await (await laptop.request.get(`${BASE_URL}/api/project`)).json();
+    laptopProj.circuits.find((c: { id: string }) => c.id === 'r2_o01').name = 'Sufit po obiedzie';
+    const put = await laptop.request.put(`${BASE_URL}/api/project`, { headers: { 'X-Konfigurator-Browser': '1' }, data: laptopProj });
+    expect(put.ok(), await put.text()).toBeTruthy();
+    await laptopCtx.close();
+
+    // Phone saves its label; the app must fetch + merge the server project
+    // instead of just adopting the new server version over stale local data.
+    await page.locator('#mob-name').fill('Światło z telefonu');
+    await page.locator('#mob-area').selectOption('salon');
+    await page.locator('[data-act="mob-save"]').click();
+    await expect(page.locator('.mob-save-banner')).toContainText('Zapisano w konfiguratorze', { timeout: 10000 });
+
+    // Phone saves the whole project (rename triggers the autosave).
+    await page.locator('#pname').fill('Dom mobilny v2');
+    await page.locator('#pname').press('Tab');
+    await expect.poll(async () => {
+      const p = await (await page.request.get(`${BASE_URL}/api/project`)).json();
+      return p.name;
+    }, { timeout: 15000 }).toBe('Dom mobilny v2');
+
+    const proj = await (await page.request.get(`${BASE_URL}/api/project`)).json();
+    expect(proj.circuits.find((c: { id: string }) => c.id === 'r2_o01').name).toBe('Sufit po obiedzie');
+    expect(proj.circuits.find((c: { id: string }) => c.id === 'r2_o03').name).toBe('Światło z telefonu');
+  });
+
+  test('nowy typowy pokój z klawiatury pokazuje pole nazwy od razu, bez utraty fokusu', async ({ page }) => {
+    test.setTimeout(60000);
+    const calls: TestCall[] = [];
+    await seed(page, [UNASSIGNED_O03]);
+    await stubHa(page, calls);
+    await openMobile(page);
+    await page.locator('[data-act="mob-start-now"]').click();
+    await expect(page.locator('.mob-switch')).toBeVisible({ timeout: 10000 });
+    await expect(page.locator('#mob-area-new')).toBeHidden();
+    // Łazienka is a typical room but not in this project: typing it switches
+    // the room select to __new__ and the name field must appear immediately,
+    // with the caret staying in the dictation field (no re-render).
+    await page.locator('#mob-dictation').fill('łazienka światło główne');
+    await expect(page.locator('#mob-area')).toHaveValue('__new__');
+    await expect(page.locator('#mob-area-new')).toBeVisible();
+    await expect(page.locator('#mob-area-new')).toHaveValue('Łazienka');
+    await expect(page.locator('#mob-name')).toHaveValue('Światło główne');
+    await expect(page.locator('#mob-dictation')).toBeFocused();
+    await expect(page.locator('#mob-dictation')).toHaveValue('łazienka światło główne');
+    await page.locator('#mob-area-new').fill('Łazienka górna');
+    await shotAt(page, 'mob-08-nowy-pokoj.png', '#mob-area-new');
+  });
+
+  test('filtr „Tylko nieprzypisane”: zostajesz na zapisanym obwodzie i wyłączasz światło przy przejściu dalej (też z ostatniego)', async ({ page }) => {
+    test.setTimeout(90000);
+    const calls: TestCall[] = [];
+    await seed(page, [UNASSIGNED_O03, UNASSIGNED_O04]);
+    await stubHa(page, calls);
+    await openMobile(page);
+    await page.locator('[data-act="mob-start-now"]').click();
+    await expect(page.locator('.mob-switch')).toBeVisible({ timeout: 10000 });
+    await expect(page.locator('.mob-run-head')).toContainText('OUT 03');
+    await page.locator('.mob-run-head').screenshot({ path: shotPath('mob-06-naglowek-390.png') });
+
+    await page.locator('[data-mob="only-unassigned"]').check();
+    await expect(page.locator('.mob-run-head')).toContainText('OUT 03');
+
+    await page.locator('.mob-switch').click();
+    await expect.poll(() => calls.some((c) => c.data.circuit_id === 'r2_o03' && c.data.action === 'on')).toBe(true);
+
+    await page.locator('#mob-name').fill('Światło po teście');
+    await page.locator('#mob-area').selectOption('salon');
+    await page.locator('[data-act="mob-save"]').click();
+    await expect(page.locator('.mob-save-banner')).toContainText('Zapisano w konfiguratorze', { timeout: 10000 });
+
+    // Labelled circuit leaves the filter, but we stay on it — light still on.
+    await expect(page.locator('.mob-run-head')).toContainText('OUT 03');
+    await expect(page.locator('.mob-switch')).toHaveAttribute('aria-checked', 'true');
+
+    // Moving on switches exactly that light off and lands on the next output.
+    await page.locator('.mob-nav [data-act="mob-next"]').click();
+    await expect(page.locator('.mob-run-head')).toContainText('OUT 04');
+    expect(calls.some((c) => c.data.circuit_id === 'r2_o03' && c.data.action === 'off')).toBe(true);
+
+    // From the last output, "next" still switches its light off.
+    await page.locator('.mob-switch').click();
+    await expect.poll(() => calls.some((c) => c.data.circuit_id === 'r2_o04' && c.data.action === 'on')).toBe(true);
+    await page.locator('.mob-nav [data-act="mob-next"]').click();
+    await expect.poll(() => calls.some((c) => c.data.circuit_id === 'r2_o04' && c.data.action === 'off')).toBe(true);
+    await expect(page.locator('.mob-run-head')).toContainText('OUT 04');
   });
 });

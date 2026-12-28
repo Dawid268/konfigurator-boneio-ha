@@ -524,10 +524,8 @@ input:focus,select:focus,textarea:focus{border-color:var(--focus)}
 .mob-switch{width:100%;min-height:106px;display:grid;place-items:center;gap:2px;padding:18px;border-radius:16px;border:2px solid var(--line);background:var(--panel);cursor:pointer;text-align:center}
 .mob-switch:hover{background:var(--panel2)}
 .mob-switch:disabled{opacity:.55;cursor:wait}
-.mob-switch .mob-switch-state{font:600 13px 'Barlow Semi Condensed',sans-serif;letter-spacing:.08em;color:var(--muted)}
 .mob-switch .mob-switch-label{font-size:26px;font-weight:700;line-height:1.15}
 .mob-switch.on{border-color:var(--light);background:color-mix(in srgb,var(--light) 20%,var(--panel))}
-.mob-switch.on .mob-switch-state{color:color-mix(in srgb,var(--light) 45%,var(--ink))}
 .mob-confirm{border:1px solid color-mix(in srgb,var(--warn) 55%,var(--line));background:color-mix(in srgb,var(--warn) 9%,var(--panel));border-radius:10px;padding:12px;margin-bottom:12px}
 .mob-last{margin:8px 0 0}
 .mob-card input,.mob-card select{min-height:44px}
@@ -550,12 +548,30 @@ input:focus,select:focus,textarea:focus{border-color:var(--focus)}
 .mob-step.st-err>span{color:color-mix(in srgb,var(--err) 80%,var(--ink));border-color:color-mix(in srgb,var(--err) 50%,var(--line))}
 .mob-step small{flex-basis:100%;color:var(--muted)}
 .mob-pair{border:1px solid var(--line);border-radius:10px;padding:10px 12px;margin-bottom:8px;background:var(--panel2)}
-.mob-pair-excl{font-weight:700}
+.mob-pair-head{font-weight:700}
+.mob-area-new[hidden]{display:none}
 .mob-out-grid{display:grid;gap:2px}
 .mob-newctrl summary,.mob-card details>summary{cursor:pointer;font-weight:600;min-height:36px;display:flex;align-items:center}
 .mob-done-line{font-size:17px}
+/* during recognition the app chrome recedes: only the walk-through matters */
+body.mob-active .tabs{display:none}
+body.mob-active .top .stats{display:none}
+.mob-unsynced{border:1px solid color-mix(in srgb,var(--err) 50%,var(--line));background:color-mix(in srgb,var(--err) 7%,var(--panel));border-radius:10px;padding:10px 12px;margin-bottom:12px;font-size:14.5px}
+.mob-unsynced ul{margin:6px 0 8px;padding-left:20px}
+.mob-unsynced li{margin-bottom:2px;overflow-wrap:anywhere}
+.mob-type-box{margin-top:12px}
+.mob-type-box>summary,.mob-howto>summary{cursor:pointer;font-weight:600;list-style:none;display:flex;align-items:center;gap:6px;min-height:36px}
+.mob-type-box>summary::before,.mob-howto>summary::before{content:"";width:7px;height:7px;border:solid currentColor;border-width:0 2px 2px 0;transform:rotate(-45deg);transition:transform .15s;margin:0 4px}
+.mob-type-box[open]>summary,.mob-howto[open]>summary{margin-bottom:8px}
+.mob-type-box[open]>summary::before,.mob-howto[open]>summary::before{transform:rotate(45deg)}
+.mob-howto>summary{font-size:17px}
+.mob-howto[open]>summary{margin-bottom:10px}
 @media(max-width:600px){
   .mob-switch{min-height:96px}
   .mob-switch .mob-switch-label{font-size:23px}
   .mob-card{padding:12px}
+  /* title and counter stack instead of competing for one narrow row */
+  .mob-run-head{flex-direction:column;align-items:flex-start;gap:2px}
+  .mob-run-head h1{font-size:24px}
+  body.mob-active .top{padding:6px 12px}
 }

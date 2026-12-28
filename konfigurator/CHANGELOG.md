@@ -1,6 +1,6 @@
 # Zmiany
 
-## Nieopublikowane
+## 0.3.0
 
 - Mobilne rozpoznawanie świateł: przycisk na Start i we Wdrożeniu prowadzi przez
   przygotowanie początkowego firmware (podgląd z wykluczaniem wyjść i par, jedno

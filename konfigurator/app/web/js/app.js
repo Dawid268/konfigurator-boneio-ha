@@ -85,7 +85,7 @@ function stripVersion(p) { const c = JSON.parse(JSON.stringify(p || {})); delete
 // Pull the current server project. Clean local state adopts it outright;
 // unsaved local edits are merged three-way (server labels win on conflicts).
 // Either way the pre-refresh state goes onto the undo stack. Returns success.
-async function refreshFromServer({ fromConflict = false } = {}) {
+async function refreshFromServer({ fromConflict = false, quiet = false } = {}) {
   if (!server.on) return false;
   let remote;
   try { remote = await api.get('api/project'); } catch { return false; }
@@ -112,7 +112,7 @@ async function refreshFromServer({ fromConflict = false } = {}) {
   normalise(); stats();
   if (ws) loadWorkspace();
   render();
-  toast(msg);
+  if (!quiet) toast(msg);
   if (fromConflict && stableStringify(stripVersion(P)) !== stableStringify(stripVersion(remote))) save();
   return true;
 }
@@ -174,7 +174,7 @@ function setProject(np) {
   if (ws) loadWorkspace();
 }
 const ctx = { P: () => P, h, mutate, render: () => render(), toast: (m) => toast(m), keyFor: (n) => keyFor(n), ask, setProject, view: () => ui.view, firstRun: () => firstRun,
-  refreshProject: () => refreshFromServer(),
+  refreshProject: (opts) => refreshFromServer(opts),
   noteServerVersion: (v) => { if (v != null) { knownVersion = v; if (P) P._version = v; } },
   setNotice: (html, view = 'sterowniki') => { ui.notice = html; ui.noticeView = view; } };
 function setMode(adv) {
@@ -244,6 +244,7 @@ function renderSteps() {
     + (next ? `<span class="step-next">Dalej: <a href="${next.href}">${h(next.name)}</a></span>` : '<span class="step-next">Wszystko gotowe.</span>');
 }
 function render() {
+  document.body.classList.toggle('mob-active', ui.view === 'rozpoznawanie');
   document.querySelectorAll('#tabs a').forEach((a) => {
     const inSub = !!a.closest('.nav-sub');
     const cur = inSub ? a.hash === `#${ui.view}` : a.hash === STEP_OF[ui.view];
