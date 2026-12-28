@@ -1,12 +1,14 @@
 """Mobile stage 1: circuit labels, HA label sync (fake HA), project versioning,
 session backups. The fake HA speaks the same WebSocket registry protocol as
-tests.test_server.FakeHA but also handles name_by_user device/entity updates
-and can be switched into a failing mode."""
+tests.test_server.FakeHA but also handles device name_by_user updates and
+entity "name"/area_id updates, and can be switched into a failing mode."""
 from __future__ import annotations
 
+import asyncio
 import json
 import sys
 from pathlib import Path
+from typing import Callable
 
 import pytest
 from aiohttp import web
@@ -35,9 +37,12 @@ class FakeLabelHA:
         ]
         self.entities: list[dict] = [
             {"entity_id": "light.wyjscie_01", "device_id": "dev1", "platform": "esphome",
-             "unique_id": "u1", "disabled_by": None, "name_by_user": "Wyjście 01"},
+             "unique_id": "u1", "disabled_by": None, "name": "Wyjście 01", "area_id": "garaz"},
         ]
         self.fail_updates = False
+        self.device_update_delay = 0.0
+        self.device_updates: list[str] = []
+        self.during_device_update: Callable[[], None] | None = None
 
     def app(self) -> web.Application:
         app = web.Application()
@@ -85,12 +90,21 @@ class FakeLabelHA:
                                         "error": {"message": "HA odrzuciło aktualizację (test)"}})
                     continue
                 if t == "config/device_registry/update":
+                    if self.during_device_update is not None:
+                        cb, self.during_device_update = self.during_device_update, None
+                        cb()
+                    if self.device_update_delay:
+                        await asyncio.sleep(self.device_update_delay)
                     res = next(d for d in self.devices if d["id"] == m["device_id"])
                     res.update({k: v for k, v in m.items() if k in ("area_id", "labels", "name_by_user")})
+                    if "name_by_user" in m:
+                        self.device_updates.append(m["name_by_user"])
                 else:
                     res = next(e for e in self.entities if e["entity_id"] == m["entity_id"])
-                    if "name_by_user" in m:
-                        res["name_by_user"] = m["name_by_user"]
+                    if "name" in m:
+                        res["name"] = m["name"]
+                    if "area_id" in m:
+                        res["area_id"] = m["area_id"]
             await ws.send_json({"id": m["id"], "type": "result", "success": True, "result": res})
         return ws
 
@@ -156,7 +170,8 @@ async def test_label_saves_locally_and_syncs_ha_with_new_room(aiohttp_server, ai
     assert {a["name"] for a in fake.areas} == {"Salon", "Kuchnia"}
     # Masking entity name follows; entity_id (automations) unchanged.
     assert fake.entities[0]["entity_id"] == "light.wyjscie_01"
-    assert fake.entities[0]["name_by_user"] == "Sufit"
+    assert fake.entities[0]["name"] == "Sufit"
+    assert fake.entities[0]["area_id"] is None  # own area cleared: inherits device room
 
     # Existing room by name: no duplicate area in project or HA.
     r = await c.post("/api/circuits/r1_o01/label", json={"name": "Kinkiety", "area": "Salon"})
@@ -165,7 +180,7 @@ async def test_label_saves_locally_and_syncs_ha_with_new_room(aiohttp_server, ai
     assert body["sync"] == "synced" and body["room_created"] is False
     assert [a["name"] for a in fake.areas].count("Salon") == 1
     assert dev["area_id"] == "salon" and dev["name_by_user"] == "Kinkiety"
-    assert fake.entities[0]["name_by_user"] == "Kinkiety"
+    assert fake.entities[0]["name"] == "Kinkiety"
 
 
 async def test_label_ha_failure_keeps_label_and_retry_succeeds(aiohttp_server, aiohttp_client, settings: Settings) -> None:
@@ -209,7 +224,7 @@ async def test_label_undo_restores_previous_and_resyncs_ha(aiohttp_server, aioht
     assert body["undone"] is True and body["name"] == "Sufit" and body["area"] == "salon"
     dev = fake.devices[1]
     assert dev["name_by_user"] == "Sufit" and dev["area_id"] == "salon"
-    assert fake.entities[0]["name_by_user"] == "Sufit"
+    assert fake.entities[0]["name"] == "Sufit"
 
     # Undo again redoes (prev tracks the toggle).
     r = await c.post("/api/circuits/r1_o01/label/undo", json={})
@@ -241,7 +256,7 @@ async def test_full_sync_pushes_pending_label_instead_of_old_ha_name(aiohttp_ser
     assert resp["mappings"][0]["label_synced"] is True
     dev = fake.devices[1]
     assert dev["name_by_user"] == "Nowy sufit"  # old HA name "Wyjście 01" not restored
-    assert fake.entities[0]["name_by_user"] == "Nowy sufit"
+    assert fake.entities[0]["name"] == "Nowy sufit"
     assert (await _circuit(c))["labelSync"]["status"] == "synced"  # persisted server-side
 
 
@@ -301,3 +316,137 @@ async def test_label_endpoint_validation(aiohttp_client, settings: Settings) -> 
     assert (await c.post("/api/circuits/r1_o01/label", json={"name": "X", "area_id": "brak"})).status == 400
     assert (await c.post("/api/circuits/r1_o01/label/retry", json={})).status == 200  # saved (no HA)
     assert (await c.post("/api/circuits/r1_o01/label/undo", json={})).status == 409  # no prev label
+
+
+async def test_entity_own_area_cleared_even_when_name_already_matches(aiohttp_server, aiohttp_client, settings: Settings) -> None:
+    fake = FakeLabelHA()
+    c = await _client(aiohttp_server, aiohttp_client, settings, fake)
+    assert (await c.put("/api/project", json=_project())).status == 200
+    fake.entities[0]["name"] = "Sufit"  # already the target name...
+    fake.entities[0]["area_id"] = "garaz"  # ...but its own area masks the device room
+    r = await c.post("/api/circuits/r1_o01/label", json={"name": "Sufit", "area": "Salon"})
+    assert r.status == 200, await r.text()
+    assert fake.entities[0]["name"] == "Sufit"
+    assert fake.entities[0]["area_id"] is None
+
+
+async def test_label_sync_preserves_change_saved_during_ha_sync(aiohttp_server, aiohttp_client, settings: Settings) -> None:
+    fake = FakeLabelHA()
+    c = await _client(aiohttp_server, aiohttp_client, settings, fake)
+    assert (await c.put("/api/project", json=_project())).status == 200
+    project_file = settings.data_dir / "projekt.json"
+
+    def concurrent_save() -> None:
+        # Another device saves the project while our HA sync is in flight.
+        data = json.loads(project_file.read_text(encoding="utf-8"))
+        data["name"] = "Dom zmieniony równolegle"
+        data["circuits"][0]["fuse"] = "F99"
+        data["_version"] += 1
+        project_file.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+
+    fake.during_device_update = concurrent_save
+    r = await c.post("/api/circuits/r1_o01/label", json={"name": "Sufit", "area": "Salon"})
+    assert r.status == 200, await r.text()
+    assert (await r.json())["sync"] == "synced"
+    project = await (await c.get("/api/project")).json()
+    assert project["name"] == "Dom zmieniony równolegle"  # not overwritten by the stale snapshot
+    circuit = await _circuit(c)
+    assert circuit["fuse"] == "F99" and circuit["name"] == "Sufit"
+    assert circuit["labelSync"]["status"] == "synced"  # sync outcome still persisted
+
+
+async def test_label_sync_does_not_overwrite_newer_label_saved_during_ha(aiohttp_server, aiohttp_client, settings: Settings) -> None:
+    fake = FakeLabelHA()
+    c = await _client(aiohttp_server, aiohttp_client, settings, fake)
+    assert (await c.put("/api/project", json=_project())).status == 200
+    project_file = settings.data_dir / "projekt.json"
+
+    def concurrent_label() -> None:
+        data = json.loads(project_file.read_text(encoding="utf-8"))
+        data["circuits"][0]["name"] = "Nowsza etykieta"
+        data["circuits"][0]["area"] = "salon"
+        data["_version"] += 1
+        project_file.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+
+    fake.during_device_update = concurrent_label
+    r = await c.post("/api/circuits/r1_o01/label", json={"name": "Sufit", "area": "Salon"})
+    assert r.status == 200, await r.text()
+    circuit = await _circuit(c)
+    assert circuit["name"] == "Nowsza etykieta"  # newer label kept
+    assert circuit["labelSync"]["status"] == "saved"  # stale sync outcome not applied
+
+
+async def test_concurrent_labels_same_circuit_are_serialized(aiohttp_server, aiohttp_client, settings: Settings) -> None:
+    fake = FakeLabelHA()
+    fake.device_update_delay = 0.3  # slow HA: without serialization the older sync would finish last
+    c = await _client(aiohttp_server, aiohttp_client, settings, fake)
+    assert (await c.put("/api/project", json=_project())).status == 200
+
+    async def post_label(name: str) -> dict:
+        r = await c.post("/api/circuits/r1_o01/label", json={"name": name, "area": "Salon"})
+        assert r.status == 200, await r.text()
+        return await r.json()
+
+    first = asyncio.create_task(post_label("Pierwsza"))
+    await asyncio.sleep(0.1)  # first label is inside its HA sync now
+    second = asyncio.create_task(post_label("Druga"))
+    await asyncio.gather(first, second)
+    assert fake.device_updates == ["Pierwsza", "Druga"]  # HA never regressed to the older label
+    dev = next(d for d in fake.devices if d["id"] == "dev1")
+    assert dev["name_by_user"] == "Druga"
+    circuit = await _circuit(c)
+    assert circuit["name"] == "Druga" and circuit["labelSync"]["status"] == "synced"
+
+
+async def test_label_undo_restores_unassigned(aiohttp_client, settings: Settings) -> None:
+    c = await aiohttp_client(create_app(settings))  # no HA: sync stays "saved"
+    assert (await c.put("/api/project", json=_project())).status == 200  # circuit starts unassigned
+    assert (await c.post("/api/circuits/r1_o01/label", json={"name": "Sufit", "area": "Salon"})).status == 200
+    circuit = await _circuit(c)
+    assert "unassigned" not in circuit and circuit["labelSync"]["prev"]["unassigned"] is True
+
+    r = await c.post("/api/circuits/r1_o01/label/undo", json={})
+    assert r.status == 200, await r.text()
+    body = await r.json()
+    assert body["name"] == "Wyjście 01" and body["unassigned"] is True
+    circuit = await _circuit(c)
+    assert circuit["name"] == "Wyjście 01" and circuit["area"] == "" and circuit["unassigned"] is True
+
+    r = await c.post("/api/circuits/r1_o01/label/undo", json={})  # redo: assigned again
+    assert (await r.json())["name"] == "Sufit"
+    circuit = await _circuit(c)
+    assert circuit["name"] == "Sufit" and "unassigned" not in circuit
+
+
+_BROWSER = {"X-Konfigurator-Browser": "1"}
+
+
+async def test_browser_put_without_version_conflicts_but_legacy_ok(aiohttp_client, settings: Settings) -> None:
+    c = await aiohttp_client(create_app(settings))
+    # First save (no server project yet) is allowed without a version.
+    r = await c.put("/api/project", json=_project(), headers=_BROWSER)
+    assert r.status == 200 and (await r.json())["version"] == 1
+
+    r = await c.post("/api/circuits/r1_o01/label", json={"name": "Sufit z telefonu", "area": "Salon"})
+    assert r.status == 200, await r.text()
+
+    # Browser-style save of a versionless (e.g. localStorage/new) project must
+    # not overwrite the phone label.
+    stale = _project()
+    stale["name"] = "Wersja bez _version"
+    r = await c.put("/api/project", json=stale, headers=_BROWSER)
+    assert r.status == 409, await r.text()
+    assert "project_conflict" in await r.text()
+    assert (await _circuit(c))["name"] == "Sufit z telefonu"
+
+    r = await c.put("/api/project", json={**stale, "_version": "1"}, headers=_BROWSER)
+    assert r.status == 409, await r.text()  # a non-integer version counts as missing
+
+    # Legacy API client (no browser header, no _version) keeps working.
+    r = await c.put("/api/project", json=stale)
+    assert r.status == 200, await r.text()
+
+    # Identical content needs no version even from the browser (nothing lost).
+    current = await (await c.get("/api/project")).json()
+    identical = {k: v for k, v in current.items() if k != "_version"}
+    assert (await c.put("/api/project", json=identical, headers=_BROWSER)).status == 200

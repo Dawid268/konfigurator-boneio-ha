@@ -416,16 +416,27 @@ def _input_watch_list(project: dict, devices: list[dict], entities: list[dict],
 async def _rename_entities_with_own_names(ws: Any, entities: list[dict], device_id: Any, name: str) -> list[str]:
     """Rename entities of one device that carry their own user name masking the device name.
 
-    Only the entity's name_by_user changes; entity_id (and thus automations)
-    stay untouched. Entities following the device name need no update.
-    Returns the entity_ids that were renamed.
+    The entity registry carries a user-set name in "name" (unlike devices,
+    which use name_by_user) and config/entity_registry/update accepts
+    "name" as well. An entity's own area_id masks the device's room, so it
+    is cleared (None) to let the entity inherit the device's area.
+    entity_id (and thus automations) stays untouched. Entities following
+    the device name and room need no update.
+    Returns the entity_ids that were updated.
     """
     renamed: list[str] = []
     for e in entities or []:
         if str(e.get("device_id")) != str(device_id) or e.get("disabled_by"):
             continue
-        if e.get("name_by_user") and e["name_by_user"] != name and e.get("entity_id"):
-            await ws.call("config/entity_registry/update", entity_id=e["entity_id"], name_by_user=name)
+        if not e.get("entity_id"):
+            continue
+        upd: dict[str, Any] = {}
+        if e.get("name") and e["name"] != name:
+            upd["name"] = name
+        if e.get("area_id"):
+            upd["area_id"] = None
+        if upd:
+            await ws.call("config/entity_registry/update", entity_id=e["entity_id"], **upd)
             renamed.append(str(e["entity_id"]))
     return renamed
 

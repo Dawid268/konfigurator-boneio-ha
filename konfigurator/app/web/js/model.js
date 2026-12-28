@@ -156,6 +156,44 @@ export function mergeProjectVersions(base, local, remote) {
   return { project: merged, tookLabels: [...new Set(tookLabels.filter(Boolean))], conflicts };
 }
 
+// Undo helper: overlay onto a restored snapshot the circuit labels that the
+// current project carries from the server (e.g. saved from a phone after the
+// snapshot was taken). A server-saved label carries a labelSync stamp that a
+// purely local rename leaves untouched, so a differing stamp identifies
+// those labels; undoing a local edit (same stamp in snapshot and current
+// project) is unaffected. Returns { project, preserved } with label names.
+export function preserveServerLabels(restored, current) {
+  const clone = (v) => (v === undefined ? undefined : JSON.parse(JSON.stringify(v)));
+  const eq = (a, b) => JSON.stringify(a ?? null) === JSON.stringify(b ?? null)
+    || (a === undefined && b === undefined);
+  const labelFields = ['name', 'area', 'labelSync', 'unassigned', 'ha_device_id'];
+  const project = clone(restored) || {};
+  const preserved = [];
+  const currentById = new Map((current?.circuits || []).filter((x) => x && x.id).map((x) => [x.id, x]));
+  for (const circ of project.circuits || []) {
+    const cur = currentById.get(circ.id);
+    if (!cur || !cur.labelSync || typeof cur.labelSync !== 'object') continue;
+    if (eq(cur.labelSync, circ.labelSync)) continue;
+    for (const f of labelFields) {
+      if (cur[f] === undefined) delete circ[f]; else circ[f] = clone(cur[f]);
+    }
+    preserved.push(cur.name || circ.name);
+    if (cur.area) {
+      const area = (current.areas || []).find((a) => a && a.id === cur.area);
+      if (area) {
+        project.areas ||= [];
+        const i = project.areas.findIndex((a) => a && a.id === area.id);
+        if (i >= 0) project.areas[i] = clone(area); else project.areas.push(clone(area));
+        if (area.floor && !(project.floors || []).some((f) => f && f.id === area.floor)) {
+          const fl = (current.floors || []).find((f) => f && f.id === area.floor);
+          if (fl) (project.floors ||= []).push(clone(fl));
+        }
+      }
+    }
+  }
+  return { project, preserved: [...new Set(preserved.filter(Boolean))] };
+}
+
 export const ROOM_PRESETS = {
   Parter: ['Hol', 'Salon', 'Kuchnia', 'Jadalnia', 'Gabinet', 'Łazienka', 'Pralnia', 'Garaż', 'Taras'],
   Piętro: ['Korytarz', 'Sypialnia', 'Pokój dziecka', 'Pokój gościnny', 'Łazienka', 'Garderoba'],

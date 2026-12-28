@@ -1,7 +1,7 @@
 // UI: cabinet view, circuit and button tables, rooms, block logic, export.
 import { PROFILES, profileOf, outputs, inputs, pairOf, pairMode, circuitById, ctrlById, areaById, circuitLabel, allRules, previewRule,
   genESPHome, genHAAutomations, genHAPlan, genSecrets, genWiring, validate, slug, TYPE, CLICK } from './gen.js';
-import { sampleProject, emptyProject, mergeProjectVersions } from './model.js';
+import { sampleProject, emptyProject, mergeProjectVersions, preserveServerLabels } from './model.js';
 import { defineBlocks, TOOLBOX, compileWorkspace, irToState, triggerText } from './blocks.js';
 import { server, detect, api } from './api.js';
 import * as W from './wdrozenie.js';
@@ -42,6 +42,7 @@ async function load() {
   normalise();
 }
 function normalise() {
+  if (!Number.isInteger(P._version)) P._version = knownVersion; // the browser always sends a version
   P.keys ||= {}; P.settings ||= emptyProject().settings; P.ruleIR ||= [];
   if (!P.workspace) P.workspace = irToState(P.ruleIR);
   if (!ctrlById(P, ui.ctrl)) ui.ctrl = P.controllers[0]?.id || null;
@@ -57,11 +58,15 @@ function save() {
 async function pushProject() {
   if (saveBusy) { saveQueued = true; return; }
   saveBusy = true;
+  // Remember the exact copy being sent: edits made while the request is in
+  // flight must not be mistaken for saved state (lastSynced) afterwards.
+  if (!Number.isInteger(P._version)) P._version = knownVersion;
+  const sent = JSON.parse(JSON.stringify(P));
   try {
-    const resp = await api.put('api/project', P);
+    const resp = await api.put('api/project', sent);
     conflictRetries = 0;
-    if (resp?.version != null) { P._version = resp.version; knownVersion = resp.version; }
-    lastSynced = JSON.parse(JSON.stringify(P));
+    if (resp?.version != null) { sent._version = resp.version; P._version = resp.version; knownVersion = resp.version; }
+    lastSynced = sent;
   } catch (e) {
     if (e.status === 409 && conflictRetries < 2) {
       conflictRetries++;
@@ -97,8 +102,8 @@ async function refreshFromServer({ fromConflict = false } = {}) {
     const m = mergeProjectVersions(lastSynced, P, remote);
     P = m.project;
     msg = m.tookLabels.length
-      ? `Serwer miał nowsze dane (np. etykiety z telefonu: ${m.tookLabels.join(', ')}). Połączono je z Twoimi zmianami — „Cofnij” przywróci stan sprzed połączenia`
-      : 'Serwer miał nowsze dane projektu. Połączono je z Twoimi zmianami — „Cofnij” przywróci stan sprzed połączenia';
+      ? `Serwer miał nowsze dane (np. etykiety z telefonu: ${m.tookLabels.join(', ')}). Połączono je z Twoimi zmianami — „Cofnij” zachowa etykiety zapisane na serwerze`
+      : 'Serwer miał nowsze dane projektu. Połączono je z Twoimi zmianami — „Cofnij” zachowa etykiety zapisane na serwerze';
     if (m.conflicts.length) msg += `. Uwaga: ${m.conflicts.join('; ')}`;
   }
   knownVersion = remoteVersion; P._version = remoteVersion;
@@ -124,10 +129,18 @@ function mutate(fn, { render: r = true } = {}) {
 }
 function undo() {
   if (!hist.length) return toast('Nie ma czego cofnąć');
-  P = JSON.parse(hist.pop());
+  const snapshot = JSON.parse(hist.pop());
+  // A snapshot taken before a label arrived from the server (e.g. from a
+  // phone) must not silently drop that label when it is restored on top of
+  // the current server version.
+  const { project, preserved } = preserveServerLabels(snapshot, P);
+  P = project;
   P._version = knownVersion; // undo is a new write on top of the current server version
   normalise(); save(); stats();
-  if (ws) loadWorkspace(); render(); toast('Cofnięto ostatnią zmianę');
+  if (ws) loadWorkspace(); render();
+  toast(preserved.length
+    ? `Cofnięto ostatnią zmianę; zachowano etykiety zapisane na serwerze: ${preserved.join(', ')}`
+    : 'Cofnięto ostatnią zmianę');
 }
 const keyFor = (node) => (P.keys[node] ||= btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(32)))));
 

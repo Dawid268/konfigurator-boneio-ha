@@ -2,7 +2,7 @@
 // Automatic-setup / import tests live in test-auto.mjs and run here too (CI runs this file).
 import './test-auto.mjs';
 import assert from 'node:assert/strict';
-import { sampleProject, buildFromWizard, emptyProject, mergeProjectVersions } from '../konfigurator/app/web/js/model.js';
+import { sampleProject, buildFromWizard, emptyProject, mergeProjectVersions, preserveServerLabels } from '../konfigurator/app/web/js/model.js';
 import { parseCircuitsCSV, profileFromDevice, genHASync, genESPHome, applyHASyncMappings, genFiles, secretsMap, validate, slug, applyInitialFirmware, pairOf, pairMode } from '../konfigurator/app/web/js/gen.js';
 import { generateAutoProposal } from '../konfigurator/app/web/js/auto.js';
 import { buildAiSelection, applyButtonTemplate, FIRST_ROOMS, applyFirstRoomChoice } from '../konfigurator/app/web/js/wdrozenie.js';
@@ -266,5 +266,28 @@ t('scalanie wersji projektu: etykieta z serwera wygrywa, niezapisane zmiany zost
   const m2 = mergeProjectVersions(base, local2, remote);
   assert.equal(m2.project.circuits[0].name, 'Etykieta z telefonu');
   assert.ok(m2.conflicts.length >= 1);
+});
+t('cofnanie zachowuje etykiety zapisane na serwerze, ale cofa lokalne zmiany', () => {
+  const snapshot = sampleProject();
+  snapshot.circuits[0].fuse = 'F99'; // lokalna zmiana sprzed migawki (do cofnięcia)
+  snapshot.areas = snapshot.areas.filter((a) => a.id !== 'nowy_pokoj');
+  const current = structuredClone(snapshot);
+  current.circuits[0].name = 'Etykieta z telefonu';
+  current.circuits[0].area = 'nowy_pokoj';
+  current.circuits[0].labelSync = { status: 'synced', at: 200, prev: { name: 'Sufit', area: 'hol' } };
+  current.areas.push({ id: 'nowy_pokoj', name: 'Nowy pokój', floor: 'parter' });
+  const kept = preserveServerLabels(snapshot, current);
+  assert.equal(kept.project.circuits[0].name, 'Etykieta z telefonu'); // etykieta z serwera zostaje
+  assert.equal(kept.project.circuits[0].area, 'nowy_pokoj');
+  assert.equal(kept.project.circuits[0].fuse, 'F99'); // migawka (stan sprzed połączenia) przywrócona
+  assert.ok(kept.project.areas.some((a) => a.id === 'nowy_pokoj')); // pokój etykiety też
+  assert.deepEqual(kept.preserved, ['Etykieta z telefonu']);
+  // Zwykłe cofnięcie lokalnej zmiany nazwy: ten sam labelSync, nic nie chronimy.
+  const localCurrent = structuredClone(current);
+  localCurrent.circuits[0].name = 'Moja lokalna nazwa';
+  const localSnapshot = structuredClone(current); // nazwa z telefonu, ten sam labelSync
+  const undone = preserveServerLabels(localSnapshot, localCurrent);
+  assert.equal(undone.project.circuits[0].name, 'Etykieta z telefonu');
+  assert.deepEqual(undone.preserved, []);
 });
 console.log(`${n} testów OK`);
