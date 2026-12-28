@@ -44,6 +44,18 @@ synchronizacją, która je zmienia lub usuwa, zapisywana jest ich kopia do przyw
 Twoich automatyzacji (bez prefiksu `ks_`) konfigurator nie rusza. Plików pisanych ręcznie
 dodatek nie nadpisze bez pytania, a przed nadpisaniem robi kopię.
 
+## Rozpoznawanie świateł telefonem
+
+Przycisk **„Rozpoznaj światła telefonem”** (Start i Wdrożenie) prowadzi przez przygotowanie i spacer po domu z telefonem:
+
+1. **Przygotowanie** — wybierasz sterownik z projektu, wykryty w Home Assistant albo nowy. Podgląd pokazuje początkowe firmware: wolne wyjścia jako światła „Wyjście NN”, z możliwością wykluczenia pojedynczych wyjść i całych par. Pary rolet oraz istniejące gniazda i rolety zostają bez zmian. Po jednym potwierdzeniu konfigurator robi kopię zapasową, zapisuje projekt i pliki, sprawdza ESPHome, wgrywa firmware i dodaje sterownik do HA. Możesz też pominąć wgrywanie, gdy firmware już jest na sterowniku. Postęp widać krok po kroku, błędy zatrzymują przygotowanie w tym miejscu.
+2. **Spacer** — wielki przełącznik włącza bieżące wyjście (bez kolejnych potwierdzeń; gniazda i rolety wymagają jednorazowego potwierdzenia). Patrzysz, które fizyczne światło świeci, i zapisujesz nazwę oraz pokój. Przy przejściu dalej poprzednie światło włączone w tym trybie gaśnie; świateł włączonych przed testem nie wyłączamy automatycznie. Szybkie klikanie jest szeregowane, a błąd wyłączenia pokazuje przycisk ponowienia. Bieżąca lista, filtr „tylko nieprzypisane”, pomijanie i cofanie ostatniej etykiety są zawsze pod ręką.
+3. **Zapis** — etykieta trafia natychmiast do konfiguratora i Home Assistant, bez wgrywania firmware. Zobaczysz: „zapisano i zsynchronizowano”, „zapisano w konfiguratorze” albo błąd synchronizacji z przyciskiem ponowienia. Pokój jest zapamiętywany między wyjściami.
+
+Dyktowanie po polsku (Web Speech API, `pl-PL`) rozpoznaje typowe pokoje i proste odmiany: „salon światło główne”, „w salonie sufit”, „w kuchni kinkiety”. Wynik zawsze trafia najpierw do edytowalnych pól — sam nie zapisuje. Rozpoznawanie mowy wymaga bezpiecznego kontekstu (HTTPS/localhost); telefon otwierający lokalne HTTP albo ramka ingress Home Assistant mogą zablokować mikrofon. Konfigurator pokazuje wtedy uczciwy komunikat, a pole tekstu działa dalej — dyktuj mikrofonem klawiatury telefonu i rozpoznaj tekst tym samym parserem. Dodatek nie otwiera przez to żadnego niezabezpieczonego portu.
+
+Rozpoznawanie przycisków ściennych pozostaje funkcją drugorzędną: *Wdrożenie → Test wejść/wyjść*.
+
 ## Testowanie wejść i wyjść oraz przegląd domu
 
 Przy sterowniku na karcie Wdrożenie przycisk **Test wejść/wyjść** otwiera panel testowy:

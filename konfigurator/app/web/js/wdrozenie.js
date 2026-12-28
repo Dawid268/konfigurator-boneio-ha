@@ -1,8 +1,9 @@
 // "Start" wizard (for non-technical users), "Wdrożenie" (one-click deploy through the add-on) and "Ustawienia".
-import { PROFILES, outputs, inputs, slug, genFiles, secretsMap, genHASync, applyHASyncMappings, genHAAutomations, profileFromDevice, parseCircuitsCSV, validate } from './gen.js';
+import { PROFILES, outputs, inputs, slug, genFiles, secretsMap, genHASync, applyHASyncMappings, genHAAutomations, profileFromDevice, parseCircuitsCSV, validate, applyInitialFirmware, profileOf, pairMode, pairOf } from './gen.js';
 import { buildFromWizard, ROOM_PRESETS, sampleProject } from './model.js';
 import { generateAutoProposal, parseEsphomeYaml, diffProjects, projectHash, applyRoomTemplate, applySuggestedRules } from './auto.js';
 import { server, api, follow } from './api.js';
+import { parseDictation, speechSupport, isFramed, createSerialQueue, sessionCircuits, initialFirmwarePreview, isUnassigned } from './mobile.js';
 
 export const REPO_URL = 'https://github.com/Dawid268/konfigurator-boneio-ha';
 const BONEIO = PROFILES.filter((p) => p.vendor === 'boneIO' || p.id.startsWith('boneio'));
@@ -715,8 +716,12 @@ export function vStart(ctx) {
     </div>` : existingHtml;
   const proposalHtml = renderProposalPreview(ctx);
 
+  const mobileCta = `<div class="card mob-cta"><h2 style="margin-top:0">Światła już podłączone?</h2>
+    <p class="hint" style="margin-top:0">Weź telefon, chodź po pokojach i nazwij każde światło po jednym dotknięciu. Sterownik dostanie początkowe firmware, a Ty tylko potwierdzasz, które światło świeci.</p>
+    <a class="btn primary big" href="#rozpoznawanie">Rozpoznaj światła telefonem</a></div>`;
   return `<h1>Start</h1>
   <p class="lede">Opisz dom, a przygotujemy propozycję obwodów i przycisków. Nic nie zapiszemy bez Twojej zgody.</p>
+  ${mobileCta}
   ${welcomeHtml}
   ${proposalHtml}
   <details class="card manual-box" id="manual-details" style="margin-bottom:24px"><summary>Konfiguracja ręczna <span class="meta">edytor domu, pokoi i sterowników</span></summary>
@@ -818,6 +823,9 @@ export function vDeploy(ctx) {
     <td>${!server.ha ? '<span class="meta">brak połączenia z HA</span>' : inHa ? '<span class="tag local">w HA</span>' : `<button class="btn small" data-act="d-add" data-n="${h(c.node)}"${dis}>Dodaj do HA</button>`}</td></tr>`; }).join('');
   const addErrHtml = D.addErrors.length ? `<div class="problems">${D.addErrors.map((e) => `<div class="problem" style="--c:var(--warn)">${h(e)}</div>`).join('')}</div>` : '';
   return `<h1>Wdrożenie</h1><p class="lede">Zapisz pliki, wgraj je na sterowniki i zsynchronizuj z Home Assistant — jednym przyciskiem lub osobno.</p>
+  <div class="card mob-cta"><h2 style="margin-top:0">Rozpoznaj światła telefonem</h2>
+    <p class="hint" style="margin-top:0">Na telefonie otwórz panel boneIO w Home Assistant. Sterownik dostanie początkowe firmware ze wszystkimi wolnymi wyjściami, a potem nazwiesz każde światło po jednym dotknięciu — bez kolejnych wgrywań.</p>
+    <a class="btn primary big" href="#rozpoznawanie">Rozpoznaj światła telefonem</a></div>
   ${errs.length ? `<div class="problems">${errs.map((x) => `<div class="problem" style="--c:var(--err)">${h(x.msg)}</div>`).join('')}</div>` : ''}
   <div class="row" style="margin:6px 0 18px"><button class="btn primary big" data-act="d-all"${dis || (errs.length ? ' disabled' : '')}>Zrób wszystko</button>
     ${busy ? `<span class="spin"></span><b>${h(busy)}</b><button class="btn small ghost" data-act="d-stop">Przerwij</button>` : ''}<span class="grow"></span>
@@ -1207,6 +1215,752 @@ async function doAll(ctx) {
   }
 }
 
+// ------------------------------------------------------ mobile recognition
+// Walk the house with a phone: initial firmware exposes free outputs as
+// lights, the big switch turns one on, the user names the room + light
+// (typed or dictated) and the label endpoint saves it without new firmware.
+const MOB_ROOM_KEY = 'konfigurator.mobile.room';
+const MOB_TYPES = { light: 'Światło', switch: 'Gniazdo', cover: 'Roleta' };
+const MOB_STATE_PL = { on: 'włączone', off: 'wyłączone', open: 'otwarte', closed: 'zamknięte', opening: 'otwiera się', closing: 'zamyka się', unavailable: 'niedostępne', unknown: 'nieznane' };
+const M = {
+  phase: 'prepare', ctrlId: '', excludeOutputs: new Set(), excludePairs: new Set(),
+  skipFlash: false, prepSteps: [], prepError: '', prepBusy: false,
+  newProfile: 'boneio-gen1-v07', newName: '', newNode: '',
+  currentId: null, onlyUnassigned: false, showList: false,
+  queue: createSerialQueue(), busyOp: '', toggleError: '', lastAction: '',
+  turnedOn: new Map(), preOn: new Set(), physOn: new Set(), userTurnedOff: new Set(),
+  pendingOff: [], states: {}, stateErr: '', snapshotDone: false, pollTimer: null,
+  confirmedTest: new Set(), armedConfirm: null, pendingType: null,
+  drafts: {}, dictation: '', dictationResult: null, recError: '', listening: false, recognition: null,
+  saveStatus: null, saving: false, skipped: new Set(),
+  roomId: '', roomName: '', roomLoaded: false, devicesFetched: false,
+};
+
+function mobDefaultCtrl(ctx) {
+  const p = ctx.P();
+  return p.controllers.find((c) => c.id === M.ctrlId) || p.controllers[0] || null;
+}
+function mobCtrl(ctx) { return mobDefaultCtrl(ctx); }
+function mobAreaName(ctx, id) { return ctx.P().areas.find((a) => a.id === id)?.name || ''; }
+function mobRememberedRoom(ctx) {
+  if (M.roomLoaded) return;
+  M.roomLoaded = true;
+  try {
+    const raw = JSON.parse(localStorage.getItem(MOB_ROOM_KEY) || 'null');
+    if (raw && (raw.id || raw.name)) { M.roomId = raw.id || ''; M.roomName = raw.name || ''; }
+  } catch { /* no storage */ }
+  if (M.roomId && !ctx.P().areas.some((a) => a.id === M.roomId)) M.roomId = '';
+  if (!M.roomId && M.roomName) M.roomId = ctx.P().areas.find((a) => a.name.toLowerCase() === M.roomName.toLowerCase())?.id || '';
+}
+function mobRememberRoom(ctx, areaId, areaName) {
+  M.roomId = areaId || ''; M.roomName = areaName || mobAreaName(ctx, areaId);
+  try { localStorage.setItem(MOB_ROOM_KEY, JSON.stringify({ id: M.roomId, name: M.roomName })); } catch { /* ignore */ }
+}
+function mobDraft(ctx, c) {
+  mobRememberedRoom(ctx);
+  if (!M.drafts[c.id]) {
+    const roomId = c.area && ctx.P().areas.some((a) => a.id === c.area) ? c.area
+      : (M.roomId && ctx.P().areas.some((a) => a.id === M.roomId) ? M.roomId : '');
+    M.drafts[c.id] = { name: isUnassigned(c) && /^(Wyjście|Obwód|Światło)/.test(c.name || '') ? '' : (c.name || ''), roomId, roomNew: '' };
+  }
+  return M.drafts[c.id];
+}
+function mobResolveCurrent(ctx) {
+  const ctrl = mobCtrl(ctx);
+  if (!ctrl) return { ctrl: null, list: [], cur: null, idx: -1 };
+  const list = sessionCircuits(ctx.P(), ctrl.id, { onlyUnassigned: M.onlyUnassigned });
+  const cur = list.find((c) => c.id === M.currentId) || list.find((c) => isUnassigned(c)) || list[0] || null;
+  if (cur) M.currentId = cur.id;
+  return { ctrl, list, cur, idx: cur ? list.indexOf(cur) : -1 };
+}
+function mobStateText(b) {
+  if (!b) return 'brak danych z HA';
+  if (!b.entity_id) return 'brak encji w HA';
+  if (!b.available || b.state === 'unavailable') return 'niedostępna';
+  return MOB_STATE_PL[b.state] || String(b.state ?? 'nieznane');
+}
+// Badge follows our own successful switch even before HA state catches up.
+function mobBadgeText(circuitId) {
+  if (M.physOn.has(circuitId)) return 'włączone';
+  return mobStateText(M.states[circuitId]);
+}
+function mobDictPreview(res) {
+  if (!res) return 'Powiedz albo wpisz nazwę, a pokój i nazwa pokażą się tutaj do poprawienia.';
+  return `Pokój: ${res.roomName || '—'} · Nazwa: ${res.name || '—'}`;
+}
+function mobDetectedDevices(ctx) {
+  const seen = new Set(); const out = [];
+  for (const d of [...(W.found || []), ...(D.haDevices || [])]) {
+    const key = d.entry_id || d.host || d.name;
+    if (!key || seen.has(key) || !profileFromDevice(d)?.profile) continue;
+    if (ctx.P().controllers.some((c) => c.haEntry && c.haEntry === d.entry_id)) continue;
+    seen.add(key); out.push(d);
+  }
+  return out;
+}
+function mobFetchDevices(ctx) {
+  if (M.devicesFetched || !server.on) return;
+  M.devicesFetched = true;
+  haDevices().then(() => { if (ctx.view?.() === 'rozpoznawanie') ctx.render(); }).catch(() => { /* optional */ });
+  discover(ctx).catch(() => { /* optional */ });
+}
+
+export function vMobile(ctx) {
+  const { h } = ctx;
+  if (!server.on) {
+    return `<h1>Rozpoznaj światła telefonem</h1>
+      <p class="lede">To działa w dodatku do Home Assistant, gdzie konfigurator może zapisywać pliki, wgrywać firmware i sterować wyjściami przez Home Assistant.</p>
+      <div class="card mob-card"><h2>Jak otworzyć na telefonie</h2>
+      <ol class="steps"><li>Telefon i laptop w tej samej sieci Wi-Fi.</li>
+      <li>W Home Assistant otwórz panel <b>boneIO</b> (Konfigurator boneIO) na pasku bocznym.</li>
+      <li>Tutaj na laptopie albo w zakładce <a href="#wdrozenie">Wdrożenie</a> kliknij „Rozpoznaj światła telefonem”.</li></ol>
+      <p class="hint">W samej przeglądarce (bez serwera) rozpoznawanie nie zadziała — projekt możesz przenieść plikiem z menu Projekt.</p></div>`;
+  }
+  mobFetchDevices(ctx);
+  if (M.phase === 'run') return mobRunHtml(ctx);
+  if (M.phase === 'done') return mobDoneHtml(ctx);
+  return mobPrepareHtml(ctx);
+}
+
+function mobPrepareHtml(ctx) {
+  const { h } = ctx; const p = ctx.P();
+  const ctrl = mobCtrl(ctx); if (ctrl) M.ctrlId = ctrl.id;
+  const errs = validate(p).filter((x) => x.level === 'error');
+  const detected = mobDetectedDevices(ctx);
+  const ctrlOpts = p.controllers.map((c) => `<option value="${h(c.id)}"${ctrl?.id === c.id ? ' selected' : ''}>${h(c.name)} (${h(c.node)})</option>`).join('');
+  const n = p.controllers.length + 1;
+  const preview = ctrl ? initialFirmwarePreview(p, ctrl.id, [...M.excludeOutputs], [...M.excludePairs]) : null;
+  const prof = ctrl ? profileOf(ctrl) : null;
+  const usedNums = new Set((preview?.existing || []).flatMap((c) => [c.out, c.out2].filter(Boolean).map((o) => Number(String(o).match(/\d+/)?.[0]))));
+  const freeOuts = ctrl ? outputs(ctrl).filter((o) => {
+    const num = Number(o.id.split('_')[1]);
+    return !usedNums.has(num) && !(prof.pairs && pairMode(ctrl, pairOf(o.id)) === 'cover');
+  }) : [];
+  let freeHtml = '<p class="hint">Wybierz sterownik powyżej, aby zobaczyć podgląd.</p>';
+  if (ctrl && freeOuts.length) {
+    if (prof.pairs) {
+      const pairs = [...new Set(freeOuts.map((o) => pairOf(o.id)))];
+      freeHtml = pairs.map((pair) => {
+        const outs = freeOuts.filter((o) => pairOf(o.id) === pair);
+        const excludedPair = M.excludePairs.has(pair);
+        return `<div class="mob-pair"><label class="check mob-pair-excl"><input type="checkbox" data-mob="excl-pair" data-n="${pair}"${excludedPair ? ' checked' : ''} aria-label="Wyklucz parę ${2 * pair - 1} i ${2 * pair}"> Wyklucz parę OUT ${String(2 * pair - 1).padStart(2, '0')}+${String(2 * pair).padStart(2, '0')}</label>
+          ${outs.map((o) => { const num = Number(o.id.split('_')[1]); return `<label class="check"><input type="checkbox" data-mob="excl-out" data-n="${num}"${M.excludeOutputs.has(num) || excludedPair ? ' checked' : ''}${excludedPair ? ' disabled' : ''}> ${h(o.label)} — nowe światło „Wyjście ${String(num).padStart(2, '0')}”</label>`; }).join('')}</div>`;
+      }).join('');
+    } else {
+      freeHtml = `<div class="mob-out-grid">${freeOuts.map((o) => { const num = Number(o.id.split('_')[1]); return `<label class="check"><input type="checkbox" data-mob="excl-out" data-n="${num}"${M.excludeOutputs.has(num) ? ' checked' : ''}> ${h(o.label)} — „Wyjście ${String(num).padStart(2, '0')}”</label>`; }).join('')}</div>`;
+    }
+  } else if (ctrl) {
+    freeHtml = '<p class="hint">Ten sterownik nie ma wolnych wyjść poza parami rolet — wszystkie są już w projekcie.</p>';
+  }
+  const existingHtml = preview?.existing.length
+    ? `<p class="hint" style="margin-top:10px">Już w projekcie (bez zmian): ${preview.existing.map((c) => `<span class="tag">${h(c.name)} · ${h(String(c.out).toUpperCase().replace('_', ' '))} · ${h(MOB_TYPES[c.type] || c.type)}</span>`).join(' ')}</p>`
+    : '';
+  const stepsHtml = M.prepSteps.length ? `<ol class="mob-steps">${M.prepSteps.map((s) => `<li class="mob-step st-${s.status}"><span>${s.status === 'ok' ? 'OK' : s.status === 'err' ? 'Błąd' : s.status === 'skip' ? 'Pominięto' : '…'}</span><b>${h(s.label)}</b>${s.detail ? `<small>${h(s.detail)}</small>` : ''}</li>`).join('')}</ol>` : '';
+  return `<h1>Rozpoznaj światła telefonem</h1>
+  <p class="lede">Chodzisz po domu z telefonem. Najpierw sterownik dostanie początkowe firmware udostępniające wolne wyjścia jako światła — potem po kolei je włączasz, patrzysz, które świeci, i nazywasz.</p>
+  ${errs.length ? `<div class="problems">${errs.map((x) => `<div class="problem" style="--c:var(--err)">${h(x.msg)}</div>`).join('')}</div>` : ''}
+  <div class="card mob-card">
+    <h2>Jak otworzyć tę stronę na telefonie</h2>
+    <ol class="steps"><li>Telefon w tej samej sieci Wi-Fi co laptop i Home Assistant.</li>
+    <li>W Home Assistant (na telefonie) otwórz panel <b>boneIO</b> na pasku bocznym.</li>
+    <li>Wybierz poniżej sterownik i dotknij wielkiego przycisku na dole.</li></ol>
+  </div>
+  <div class="card mob-card">
+    <h2>1. Sterownik</h2>
+    ${p.controllers.length ? `<label class="f"><span>Sterownik z projektu</span><select id="mob-ctrl" data-mob="ctrl" aria-label="Sterownik">${ctrlOpts}</select></label>` : '<p class="hint">Nie ma jeszcze sterowników w projekcie — dodaj wykryty albo nowy poniżej.</p>'}
+    ${detected.length ? `<p class="hint">Wykryte w Home Assistant:</p>${detected.map((d) => `<div class="wz-ctrl"><b>${h(d.name || d.title)}</b><span class="meta">${h(d.model || '?')} · ${h(d.host || '')}</span><button class="btn small" data-act="mob-use-device" data-e="${h(d.entry_id)}">Użyj</button></div>`).join('')}` : ''}
+    <details class="mob-newctrl"><summary>Dodaj nowy sterownik</summary>
+      <label class="f"><span>Model</span><select data-mob="new-profile" aria-label="Model nowego sterownika">${BONEIO.map((pr) => `<option value="${h(pr.id)}"${pr.id === (M.newProfile || 'boneio-gen1-v07') ? ' selected' : ''}>${h(pr.label)}</option>`).join('')}</select></label>
+      <div class="f2"><label class="f"><span>Nazwa</span><input type="text" placeholder="Rozdzielnica R${n}" value="${h(M.newName)}" data-mob="new-name" aria-label="Nazwa nowego sterownika"></label>
+      <label class="f"><span>Nazwa węzła</span><input type="text" placeholder="boneio-r${n}" value="${h(M.newNode)}" data-mob="new-node" aria-label="Nazwa węzła nowego sterownika"></label></div>
+      <button class="btn small" data-act="mob-add-ctrl">Dodaj sterownik do projektu</button>
+    </details>
+  </div>
+  <div class="card mob-card">
+    <h2>2. Podgląd początkowego firmware</h2>
+    <p class="hint">Wolne wyjścia pojawią się w Home Assistant jako światła „Wyjście NN”. Odznacz te, których nie chcesz wystawiać (np. przeznaczone na gniazda). Pary rolet i istniejące gniazda/rolety zostają bez zmian; gniazda i rolety przetestujesz tylko po osobnym potwierdzeniu.</p>
+    ${freeHtml}
+    ${preview?.coverPairs.length ? `<p class="hint">Pary rolet bez zmian: ${preview.coverPairs.map((pair) => `OUT ${String(2 * pair - 1).padStart(2, '0')}+${String(2 * pair).padStart(2, '0')}`).join(', ')}.</p>` : ''}
+    ${existingHtml}
+    <p class="hint">Przyciski ścienne rozpoznasz później — to funkcja drugorzędna: <a href="#wdrozenie">Wdrożenie → Test wejść/wyjść</a>.</p>
+    <label class="check"><input type="checkbox" data-mob="skip-flash"${M.skipFlash ? ' checked' : ''}> Pomiń wgrywanie — firmware z tymi wyjściami już jest na sterowniku</label>
+    <div class="row wrap" style="margin-top:10px">
+      <button class="btn primary big" data-act="mob-prepare"${ctrl && !errs.length && !M.prepBusy ? '' : ' disabled'}>${M.prepBusy ? 'Przygotowuję…' : 'Przygotuj sterownik i rozpocznij'}</button>
+      <button class="btn big" data-act="mob-start-now"${ctrl && !M.prepBusy ? '' : ' disabled'}>Firmware już jest — rozpocznij test</button>
+    </div>
+    <p class="hint">Przygotowanie zrobi po jednym potwierdzeniu: kopię zapasową projektu, zapis projektu i plików, sprawdzenie ESPHome, wgranie firmware oraz dodanie sterownika do Home Assistant. ${server.ha ? '' : 'Home Assistant jest teraz niedostępny — kroki HA zostaną pominięte.'} ${server.esphome ? '' : 'Brak ESPHome w dodatku — firmware wgraj ręcznie w ESPHome Device Builder.'}</p>
+    ${M.prepError ? `<div class="problem mob-error" style="--c:var(--err)" role="alert">${h(M.prepError)}</div>` : ''}
+    ${stepsHtml}
+    ${(M.prepSteps.length || D.log.length) ? `<pre class="code log" id="joblog">${h(D.log.join('\n') || 'Tu pojawią się komunikaty.')}</pre>` : ''}
+  </div>`;
+}
+
+function mobRunHtml(ctx) {
+  const { h } = ctx;
+  const { ctrl, list, cur, idx } = mobResolveCurrent(ctx);
+  if (!ctrl || !cur) {
+    return `<h1>Rozpoznawanie świateł</h1><div class="card mob-card"><h2>Brak wyjść do rozpoznania</h2>
+      <p class="hint">Ten sterownik nie ma obwodów${M.onlyUnassigned ? ' nieprzypisanych' : ''} w projekcie. Przygotuj początkowe firmware albo wyłącz filtr.</p>
+      <div class="row wrap"><button class="btn primary" data-act="mob-again">Wróć do przygotowania</button>
+      <label class="check"><input type="checkbox" data-mob="only-unassigned"${M.onlyUnassigned ? ' checked' : ''}> Tylko nieprzypisane</label></div></div>`;
+  }
+  const support = speechSupport(typeof window !== 'undefined' ? window : {}, typeof document !== 'undefined' ? document : {});
+  const draft = mobDraft(ctx, cur);
+  const isOn = M.physOn.has(cur.id);
+  const typeName = MOB_TYPES[cur.type] || cur.type;
+  const verbOn = cur.type === 'cover' ? 'Otwórz roletę' : cur.type === 'switch' ? 'Włącz gniazdo' : 'Włącz światło';
+  const verbOff = cur.type === 'cover' ? 'Zamknij roletę' : cur.type === 'switch' ? 'Wyłącz gniazdo' : 'Wyłącz światło';
+  const pendingType = M.pendingType && M.pendingType !== cur.type ? M.pendingType : null;
+  const pct = list.length ? Math.round(((idx + 1) / list.length) * 100) : 0;
+  const areaOpts = `<option value="">— wybierz pokój —</option>`
+    + ctx.P().floors.map((f) => { const as = ctx.P().areas.filter((a) => a.floor === f.id); return as.length ? `<optgroup label="${h(f.name)}">${as.map((a) => `<option value="${h(a.id)}"${draft.roomId === a.id ? ' selected' : ''}>${h(a.name)}</option>`).join('')}</optgroup>` : ''; }).join('')
+    + `<option value="__new__"${draft.roomId === '__new__' ? ' selected' : ''}>＋ Nowy pokój…</option>`;
+  const ss = M.saveStatus && M.saveStatus.circuitId === cur.id ? M.saveStatus : null;
+  const saveBanner = ss ? `<div class="mob-save-banner st-${ss.kind}" role="status"><span>${h(ss.text)}</span>
+    ${ss.kind === 'error' ? `<button class="btn small" data-act="mob-retry-label">Ponów synchronizację</button>` : ''}
+    ${ss.kind === 'synced' || ss.kind === 'saved' ? `<button class="btn small primary" data-act="mob-next">Dalej${idx + 1 < list.length ? ` — ${h(String(list[idx + 1].out).toUpperCase().replace('_', ' '))}` : ''}</button>` : ''}</div>` : '';
+  const undoBtn = cur.labelSync?.prev ? `<button class="btn" data-act="mob-undo-label" ${M.saving ? 'disabled' : ''}>Cofnij ostatnią etykietę</button>` : '';
+  const confirmHtml = M.armedConfirm === cur.id && !M.confirmedTest.has(cur.id)
+    ? `<div class="mob-confirm" role="alert"><b>To nie jest światło (${h(typeName)}).</b> Aktywacja zmieni stan podłączonego urządzenia.
+      <div class="row wrap" style="margin-top:8px"><button class="btn primary" data-act="mob-confirm-test">Potwierdzam test</button><button class="btn ghost" data-act="mob-cancel-confirm">Anuluj</button></div></div>` : '';
+  const pendingOffHtml = M.pendingOff.length ? `<div class="problem mob-error" style="--c:var(--err)" role="alert">
+    Nie udało się wyłączyć: ${M.pendingOff.map((x) => h(x.name)).join(', ')}.
+    ${M.pendingOff.map((x) => `<button class="btn small" data-act="mob-retry-off" data-c="${h(x.id)}">Ponów wyłączenie ${h(x.name)}</button>`).join(' ')}</div>` : '';
+  const listHtml = M.showList ? `<ul class="mob-list">${sessionCircuits(ctx.P(), ctrl.id).map((c) => {
+    const st = isUnassigned(c) ? 'nieprzypisane' : 'przypisane';
+    return `<li><button class="mob-list-item${c.id === cur.id ? ' cur' : ''}" data-act="mob-goto" data-c="${h(c.id)}" aria-current="${c.id === cur.id ? 'true' : 'false'}">
+      <b>${h(String(c.out).toUpperCase().replace('_', ' '))}</b><span>${h(isUnassigned(c) ? 'Nieprzypisane' : c.name)}</span>
+      <small>${h(mobAreaName(ctx, c.area) || 'bez pokoju')} · ${h(MOB_TYPES[c.type] || c.type)} · ${st}</small></button></li>`;
+  }).join('')}</ul>` : '';
+  const framedNote = isFramed(typeof window !== 'undefined' ? window : {})
+    ? `<p class="hint">Jesteś w ramce Home Assistant — mikrofon może być zablokowany. <a href="${h(typeof location !== 'undefined' ? location.href : '')}" target="_blank" rel="noopener">Otwórz tę stronę poza ramką</a> (może nie zadziałać w każdej konfiguracji).</p>` : '';
+  return `<div class="mob-run">
+  <div class="mob-run-head">
+    <div><h1 style="margin:0">Rozpoznawanie świateł</h1><p class="hint" style="margin:2px 0 0">${h(ctrl.name)} · ${h(String(cur.out).toUpperCase().replace('_', ' '))} · ${h(typeName)}</p></div>
+    <span class="mob-progress-label">Wyjście ${idx + 1} z ${list.length}</span>
+  </div>
+  <div class="mob-progress" role="progressbar" aria-valuemin="0" aria-valuemax="${list.length}" aria-valuenow="${idx + 1}" aria-label="Postęp rozpoznawania"><span style="width:${pct}%"></span></div>
+  ${M.stateErr ? `<div class="problem" style="--c:var(--warn)" role="status">Brak świeżego stanu z Home Assistant: ${h(M.stateErr)}</div>` : ''}
+  ${pendingOffHtml}
+  ${M.toggleError ? `<div class="problem mob-error" style="--c:var(--err)" role="alert">${h(M.toggleError)}</div>` : ''}
+  <div class="card mob-card mob-test">
+    <p class="hint" style="margin-top:0">Włącz wyjście i spójrz, które fizyczne światło się zaświeciło. Bez kolejnych potwierdzeń. Świateł włączonych przed testem nie wyłączamy automatycznie.</p>
+    <p class="mob-cur-name"><b>${h(cur.name)}</b> <span class="tag">${h(typeName)}</span> <span class="ov-state" data-mob-state="${h(cur.id)}" role="status">${h(mobBadgeText(cur.id))}</span></p>
+    ${confirmHtml}
+    <button class="mob-switch${isOn ? ' on' : ''}" data-act="mob-toggle" role="switch" aria-checked="${isOn}" ${M.busyOp ? 'disabled' : ''} aria-label="${h(isOn ? verbOff : verbOn)}: ${h(cur.name)}">
+      <span class="mob-switch-state">${isOn ? 'WŁĄCZONE' : 'WYŁĄCZONE'}</span>
+      <span class="mob-switch-label">${M.busyOp ? h(M.busyOp) : (isOn ? verbOff : verbOn)}</span>
+    </button>
+    ${M.lastAction ? `<p class="hint mob-last" role="status">${h(M.lastAction)}</p>` : ''}
+    <div class="f"><span>Rodzaj wyjścia</span><div class="seg" role="group" aria-label="Rodzaj wyjścia">
+      ${Object.keys(MOB_TYPES).map((t) => `<button data-act="mob-type" data-t="${t}" aria-pressed="${(pendingType || cur.type) === t}">${MOB_TYPES[t]}</button>`).join('')}</div></div>
+    ${pendingType ? `<div class="problem" style="--c:var(--warn)" role="status">Zmiana typu na „${h(MOB_TYPES[pendingType])}” może wymagać nowego firmware i ponownego wgrania. Etykieta zapisze nazwę i pokój teraz; typ światła zmienimy w projekcie — wgraj firmware, zanim przetestujesz nowy typ.${pendingType === 'cover' ? ' Roleta używa pary wyjść — ustaw ją na Rozdzielnicy.' : ''}</div>` : ''}
+  </div>
+  <div class="card mob-card">
+    <h2>Nazwa i pokój</h2>
+    <label class="f"><span>Dyktowanie (mikrofon albo klawiatura)</span>
+      <textarea id="mob-dictation" data-mob="dictation" rows="2" placeholder="np. salon światło główne" aria-label="Tekst dyktowania">${h(M.dictation)}</textarea></label>
+    <div class="row wrap">
+      <button class="btn big" data-act="mob-mic"${support.ok && !M.listening ? '' : ' disabled'}>${M.listening ? 'Słucham…' : 'Dyktuj'}</button>
+      ${M.listening ? `<button class="btn big danger" data-act="mob-mic-stop">Zatrzymaj</button>` : ''}
+      <button class="btn" data-act="mob-parse">Rozpoznaj tekst</button>
+    </div>
+    ${support.ok ? '' : `<p class="hint warn" role="status">${h(support.message)}</p>`}
+    ${M.recError ? `<div class="problem" style="--c:var(--warn)" role="alert">${h(M.recError)}</div>` : ''}
+    <p class="mob-dict-preview" id="mob-dict-preview" role="status">${h(mobDictPreview(M.dictationResult))}</p>
+    ${framedNote}
+    <p class="hint">Rozpoznany tekst nigdy nie zapisuje się sam — popraw pokój i nazwę, potem zapisz.</p>
+    <label class="f"><span>Pokój${M.roomName ? ` (zapamiętany: ${h(M.roomName)})` : ''}</span>
+      <select id="mob-area" data-mob="area" aria-label="Pokój">${areaOpts}</select></label>
+    ${draft.roomId === '__new__' ? `<label class="f"><span>Nazwa nowego pokoju</span><input type="text" id="mob-area-new" data-mob="area-new" value="${h(draft.roomNew)}" placeholder="np. Warsztat" aria-label="Nazwa nowego pokoju"></label>` : ''}
+    <label class="f"><span>Nazwa światła</span><input type="text" id="mob-name" data-mob="name" value="${h(draft.name)}" placeholder="np. Światło główne" aria-label="Nazwa światła"></label>
+    ${saveBanner}
+    <div class="row wrap">
+      <button class="btn primary big" data-act="mob-save" ${M.saving ? 'disabled' : ''}>${M.saving ? 'Zapisuję…' : 'Zapisz etykietę'}</button>
+      ${undoBtn}
+    </div>
+    <p class="hint">Zapis trafia od razu do konfiguratora i Home Assistant — bez wgrywania firmware.</p>
+  </div>
+  <div class="card mob-card">
+    <div class="row wrap mob-nav">
+      <button class="btn big" data-act="mob-prev"${idx > 0 && !M.busyOp ? '' : ' disabled'}>Poprzednie</button>
+      <button class="btn big" data-act="mob-skip"${!M.busyOp ? '' : ' disabled'}>Pomiń</button>
+      <button class="btn big" data-act="mob-next"${idx + 1 < list.length && !M.busyOp ? '' : ' disabled'}>Następne</button>
+      <button class="btn" data-act="mob-toggle-list" aria-expanded="${M.showList}">Lista wyjść</button>
+    </div>
+    <label class="check"><input type="checkbox" data-mob="only-unassigned"${M.onlyUnassigned ? ' checked' : ''}> Tylko nieprzypisane</label>
+    ${listHtml}
+    <div class="row wrap" style="margin-top:10px"><button class="btn danger" data-act="mob-end"${M.busyOp ? ' disabled' : ''}>Zakończ rozpoznawanie</button>
+    <span class="hint" style="margin:0">Przyciski ścienne: <a href="#wdrozenie">Wdrożenie → Test wejść/wyjść</a> (drugorzędnie).</span></div>
+  </div>
+  </div>`;
+}
+
+function mobDoneHtml(ctx) {
+  const { h } = ctx; const { ctrl, list } = mobResolveCurrent(ctx);
+  const all = ctrl ? sessionCircuits(ctx.P(), ctrl.id) : [];
+  const labelled = all.filter((c) => !isUnassigned(c)).length;
+  return `<h1>Rozpoznawanie zakończone</h1>
+  <div class="card mob-card"><p class="mob-done-line"><b>${h(ctrl?.name || '')}</b>: przypisanych ${labelled} z ${all.length} wyjść${M.skipped.size ? `, pominiętych w tej sesji: ${M.skipped.size}` : ''}.</p>
+  <p class="hint">Światła włączone w tym trybie zostały wyłączone. Etykiety są zapisane w konfiguratorze${server.ha ? ' i Home Assistant' : ''}.</p>
+  <div class="row wrap"><button class="btn primary big" data-act="mob-again">Jeszcze raz od początku</button><a class="btn big" href="#wdrozenie">Wdrożenie</a><a class="btn" href="#przeglad">Mój dom</a></div></div>`;
+}
+
+function mobStopRecognition() {
+  if (M.listening) { try { M.recognition?.stop?.(); } catch { /* already stopped */ } }
+  M.listening = false; M.recognition = null;
+}
+function mobStopPoll() { if (M.pollTimer) { clearInterval(M.pollTimer); M.pollTimer = null; } }
+
+export function leaveMobile(ctx) {
+  mobStopRecognition(); mobStopPoll();
+  if (M.phase !== 'run') return;
+  const ids = [...M.turnedOn.keys()];
+  M.phase = 'done';
+  if (ids.length) M.queue(async () => { for (const id of ids) await mobOffOne(ctx, id); });
+}
+
+async function mobFetchBindings(ctx, { snapshot = false } = {}) {
+  if (!server.on || !server.ha) { M.stateErr = server.on ? 'brak połączenia z Home Assistant' : ''; return false; }
+  try {
+    const bindings = await api.get('api/ha/bindings');
+    M.states = {};
+    for (const entry of bindings.controllers || []) for (const b of entry.circuits || []) if (b.circuit_id) M.states[b.circuit_id] = b;
+    M.stateErr = '';
+    if (snapshot && !M.snapshotDone) {
+      M.snapshotDone = true;
+      for (const [id, b] of Object.entries(M.states)) {
+        if (b.state === 'on' || b.state === 'open') { M.preOn.add(id); M.physOn.add(id); }
+      }
+    }
+    return true;
+  } catch (e) {
+    M.stateErr = e.body || e.message || 'nie udało się pobrać stanu';
+    return false;
+  }
+}
+function mobPollTick(ctx) {
+  if (M.phase !== 'run') return;
+  mobFetchBindings(ctx).then(() => {
+    for (const el of document.querySelectorAll('[data-mob-state]')) {
+      el.textContent = mobBadgeText(el.dataset.mobState);
+    }
+  }).catch(() => { /* next tick retries */ });
+}
+async function mobStartSession(ctx) {
+  const ctrl = mobCtrl(ctx);
+  M.phase = 'run'; M.ctrlId = ctrl?.id || '';
+  M.turnedOn.clear(); M.preOn.clear(); M.physOn.clear(); M.userTurnedOff.clear();
+  M.pendingOff = []; M.confirmedTest.clear(); M.armedConfirm = null; M.pendingType = null;
+  M.skipped.clear(); M.saveStatus = null; M.toggleError = ''; M.lastAction = '';
+  M.dictation = ''; M.dictationResult = null; M.recError = '';
+  M.currentId = null; M.snapshotDone = false;
+  const { cur } = mobResolveCurrent(ctx);
+  if (cur) M.currentId = cur.id;
+  await mobFetchBindings(ctx, { snapshot: true });
+  mobStopPoll();
+  if (server.ha) M.pollTimer = setInterval(() => mobPollTick(ctx), 7000);
+  ctx.render();
+}
+
+async function mobOffOne(ctx, circuitId) {
+  const c = ctx.P().circuits.find((x) => x.id === circuitId);
+  if (!c || !M.turnedOn.has(circuitId)) return true;
+  const ctrl = ctx.P().controllers.find((x) => x.id === c.ctrl);
+  if (!ctrl) return false;
+  try {
+    await api.post(`api/esphome/test/${ctrl.node}/output/${c.out}`, { circuit_id: c.id, action: 'off', project: ctx.P() });
+    M.turnedOn.delete(circuitId); M.physOn.delete(circuitId);
+    M.pendingOff = M.pendingOff.filter((x) => x.id !== circuitId);
+    return true;
+  } catch (e) {
+    if (!M.pendingOff.some((x) => x.id === circuitId)) M.pendingOff.push({ id: circuitId, name: c.name, msg: e.body || e.message || 'błąd wyłączania' });
+    return false;
+  }
+}
+
+async function mobToggleInner(ctx) {
+  const { cur } = mobResolveCurrent(ctx);
+  if (!cur) return;
+  const ctrl = mobCtrl(ctx);
+  if (cur.type !== 'light' && !M.confirmedTest.has(cur.id)) {
+    M.armedConfirm = cur.id; ctx.render(); return;
+  }
+  const action = M.physOn.has(cur.id) ? 'off' : 'on';
+  const verb = { on: cur.type === 'cover' ? 'Otwieram roletę' : 'Włączam', off: cur.type === 'cover' ? 'Zamykam roletę' : 'Wyłączam' }[action];
+  M.busyOp = `${verb}…`; M.toggleError = ''; ctx.render();
+  try {
+    await api.post(`api/esphome/test/${ctrl.node}/output/${cur.out}`, { circuit_id: cur.id, action, project: ctx.P() });
+    if (action === 'on') {
+      M.physOn.add(cur.id);
+      if (!M.preOn.has(cur.id) || M.userTurnedOff.has(cur.id)) M.turnedOn.set(cur.id, cur.name);
+      M.lastAction = `Włączono: ${cur.name} (${String(cur.out).toUpperCase().replace('_', ' ')}) — spójrz, które fizyczne światło świeci.`;
+    } else {
+      M.physOn.delete(cur.id); M.userTurnedOff.add(cur.id); M.turnedOn.delete(cur.id);
+      M.pendingOff = M.pendingOff.filter((x) => x.id !== cur.id);
+      M.lastAction = `Wyłączono: ${cur.name}.`;
+    }
+    await mobFetchBindings(ctx);
+  } catch (e) {
+    M.toggleError = `Nie udało się ${action === 'on' ? 'włączyć' : 'wyłączyć'} ${cur.name}: ${e.body || e.message || 'błąd Home Assistant'}`;
+  } finally {
+    M.busyOp = ''; ctx.render();
+  }
+}
+
+async function mobGoTo(ctx, targetId, { skip = false } = {}) {
+  await M.queue(async () => {
+    const { list, cur, idx } = mobResolveCurrent(ctx);
+    if (!cur || !list.length) return;
+    if (skip) M.skipped.add(cur.id);
+    const target = targetId ? list.find((c) => c.id === targetId) : null;
+    const dest = target || list[idx + (skip ? 1 : 1)];
+    if (!dest || dest.id === cur.id) { ctx.render(); return; }
+    mobStopRecognition();
+    await mobOffOne(ctx, cur.id);
+    M.currentId = dest.id; M.armedConfirm = null; M.pendingType = null; M.toggleError = '';
+    if (M.saveStatus && M.saveStatus.circuitId !== dest.id) M.saveStatus = null;
+    ctx.render();
+  });
+}
+
+async function mobEndSession(ctx) {
+  await M.queue(async () => {
+    mobStopRecognition(); mobStopPoll();
+    for (const id of [...M.turnedOn.keys()]) await mobOffOne(ctx, id);
+    M.phase = 'done'; M.armedConfirm = null; M.pendingType = null;
+    ctx.render();
+  });
+}
+
+function mobApplyLabelResponse(ctx, c, r) {
+  const fresh = ctx.P().circuits.find((x) => x.id === c.id) || c;
+  fresh.name = r.name ?? fresh.name;
+  fresh.area = r.area ?? fresh.area;
+  if (r.labelSync) fresh.labelSync = r.labelSync;
+  if (r.unassigned) fresh.unassigned = true; else delete fresh.unassigned;
+  if (r.ha_device_id) fresh.ha_device_id = r.ha_device_id;
+  if (r.version != null) ctx.noteServerVersion?.(r.version);
+  const d = M.drafts[fresh.id];
+  if (d) { d.name = fresh.name; d.roomId = fresh.area || ''; d.roomNew = ''; }
+  if (fresh.area) mobRememberRoom(ctx, fresh.area, r.area_name || mobAreaName(ctx, fresh.area));
+}
+
+async function mobMergeServerAreas(ctx, r) {
+  if (!r.room_created || !server.on) return;
+  try {
+    const remote = await api.get('api/project');
+    const missing = (remote?.areas || []).filter((a) => a?.id && !ctx.P().areas.some((x) => x.id === a.id));
+    if (missing.length) ctx.mutate(() => { ctx.P().areas.push(...missing.map((a) => ({ ...a }))); }, { render: false });
+    if (remote?._version != null) ctx.noteServerVersion?.(remote._version);
+  } catch { /* label itself is saved; areas refresh on next project load */ }
+}
+
+async function mobSaveLabel(ctx) {
+  const { cur } = mobResolveCurrent(ctx);
+  if (!cur || M.saving) return;
+  const name = (document.getElementById('mob-name')?.value ?? mobDraft(ctx, cur).name ?? '').trim();
+  const areaSel = document.getElementById('mob-area')?.value ?? mobDraft(ctx, cur).roomId ?? '';
+  const areaNew = (document.getElementById('mob-area-new')?.value ?? mobDraft(ctx, cur).roomNew ?? '').trim();
+  const fail = (text) => { M.saveStatus = { circuitId: cur.id, kind: 'error', text }; ctx.render(); };
+  if (!name) return fail('Podaj nazwę światła, zanim zapiszesz etykietę.');
+  if (areaSel === '__new__' && !areaNew) return fail('Podaj nazwę nowego pokoju albo wybierz istniejący.');
+  if (M.pendingType && M.pendingType !== cur.type && M.pendingType === 'cover') {
+    return fail('Roleta używa pary wyjść — ustaw ją na Rozdzielnicy, a tu zapisz nazwę i pokój.');
+  }
+  M.saving = true; ctx.render();
+  try {
+    if (M.pendingType && M.pendingType !== cur.type) {
+      ctx.mutate(() => { cur.type = M.pendingType; }, { render: false });
+    }
+    const payload = areaSel === '__new__' ? { name, area: areaNew } : (areaSel ? { name, area_id: areaSel } : { name, area: '' });
+    const r = await api.post(`api/circuits/${cur.id}/label`, payload);
+    mobApplyLabelResponse(ctx, cur, r);
+    await mobMergeServerAreas(ctx, r);
+    M.pendingType = null;
+    const room = r.area_name || (areaSel === '__new__' ? areaNew : (areaSel ? mobAreaName(ctx, areaSel) : ''));
+    M.saveStatus = {
+      circuitId: cur.id, kind: r.sync === 'error' ? 'error' : r.sync,
+      text: r.sync === 'synced' ? `Zapisano i zsynchronizowano z Home Assistant: ${r.name}${room ? ` (${room})` : ''}.`
+        : r.sync === 'error' ? `Zapisano w konfiguratorze, ale synchronizacja z Home Assistant nie powiodła się: ${r.error || 'błąd HA'}.`
+        : `Zapisano w konfiguratorze: ${r.name}${room ? ` (${room})` : ''}.${r.error ? ` ${r.error}` : ''}`,
+    };
+  } catch (e) {
+    M.saveStatus = { circuitId: cur.id, kind: 'error', text: `Nie udało się zapisać etykiety: ${e.body || e.message || 'błąd serwera'}` };
+  } finally {
+    M.saving = false; ctx.render();
+  }
+}
+
+async function mobRetryLabel(ctx) {
+  const { cur } = mobResolveCurrent(ctx);
+  if (!cur || M.saving) return;
+  M.saving = true; ctx.render();
+  try {
+    const r = await api.post(`api/circuits/${cur.id}/label/retry`, {});
+    mobApplyLabelResponse(ctx, cur, r);
+    M.saveStatus = {
+      circuitId: cur.id, kind: r.sync === 'error' ? 'error' : r.sync,
+      text: r.sync === 'synced' ? 'Zsynchronizowano z Home Assistant.'
+        : r.sync === 'error' ? `Wciąż błąd synchronizacji: ${r.error || 'HA odrzuciło aktualizację'}.`
+        : `Zapisano w konfiguratorze.${r.error ? ` ${r.error}` : ''}`,
+    };
+  } catch (e) {
+    M.saveStatus = { circuitId: cur.id, kind: 'error', text: `Ponowienie nie powiodło się: ${e.body || e.message}` };
+  } finally { M.saving = false; ctx.render(); }
+}
+
+async function mobUndoLabel(ctx) {
+  const { cur } = mobResolveCurrent(ctx);
+  if (!cur || M.saving) return;
+  M.saving = true; ctx.render();
+  try {
+    const r = await api.post(`api/circuits/${cur.id}/label/undo`, {});
+    mobApplyLabelResponse(ctx, cur, r);
+    M.saveStatus = {
+      circuitId: cur.id, kind: r.sync === 'error' ? 'error' : r.sync,
+      text: `Cofnięto etykietę: ${r.name}${r.area_name ? ` (${r.area_name})` : ''}.${r.sync === 'error' ? ' Synchronizacja z HA nie powiodła się.' : ''}`,
+    };
+  } catch (e) {
+    M.saveStatus = { circuitId: cur.id, kind: 'error', text: `Nie udało się cofnąć etykiety: ${e.body || e.message} (może nie ma poprzedniej etykiety)` };
+  } finally { M.saving = false; ctx.render(); }
+}
+
+function mobApplyDictation(ctx, text) {
+  const { cur } = mobResolveCurrent(ctx);
+  M.dictation = text;
+  const fields = cur ? mobDraft(ctx, cur) : { roomId: '', roomNew: '' };
+  const currentRoomId = fields.roomId && fields.roomId !== '__new__' ? fields.roomId : M.roomId;
+  const res = parseDictation(text, ctx.P().areas, {
+    currentRoomName: fields.roomId === '__new__' ? fields.roomNew : (mobAreaName(ctx, currentRoomId) || M.roomName),
+    currentRoomId: currentRoomId || null,
+  });
+  M.dictationResult = res;
+  if (cur) {
+    if (res.name) fields.name = res.name;
+    if (res.matchedRoom) {
+      if (res.roomId) { fields.roomId = res.roomId; fields.roomNew = ''; }
+      else { fields.roomId = '__new__'; fields.roomNew = res.roomName; }
+    }
+  }
+  ctx.render();
+  document.getElementById('mob-name')?.focus();
+}
+
+const MOB_REC_ERRORS = {
+  'not-allowed': 'Mikrofon zablokowany — zezwól na dostęp do mikrofonu dla tej strony albo wpisz tekst ręcznie.',
+  'service-not-allowed': 'Mikrofon zablokowany — zezwól na dostęp do mikrofonu dla tej strony albo wpisz tekst ręcznie.',
+  'network': 'Rozpoznawanie mowy wymaga połączenia z siecią — spróbuj ponownie albo wpisz tekst ręcznie.',
+  'no-speech': 'Nie usłyszano mowy — mów tuż po kliknięciu „Dyktuj” i spróbuj ponownie.',
+  'audio-capture': 'Nie znaleziono mikrofonu — wpisz tekst ręcznie (klawiatura telefonu ma własny mikrofon).',
+};
+function mobMicStart(ctx) {
+  const support = speechSupport(window, document);
+  if (!support.ok) { M.recError = support.message; ctx.render(); return; }
+  const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+  mobStopRecognition();
+  const rec = new SR();
+  rec.lang = 'pl-PL'; rec.interimResults = false; rec.continuous = false;
+  rec.onresult = (ev) => {
+    let txt = '';
+    for (const r of ev.results || []) txt += r?.[0]?.transcript || '';
+    M.listening = false; M.recognition = null; M.recError = '';
+    mobApplyDictation(ctx, txt.trim());
+  };
+  rec.onerror = (ev) => {
+    M.listening = false; M.recognition = null;
+    M.recError = MOB_REC_ERRORS[ev?.error] || `Rozpoznawanie mowy nie powiodło się (${ev?.error || 'błąd'}). Wpisz tekst ręcznie.`;
+    if (ctx.view?.() === 'rozpoznawanie') ctx.render();
+  };
+  rec.onend = () => { M.listening = false; if (M.recognition === rec) M.recognition = null; };
+  M.recognition = rec; M.recError = ''; M.listening = true;
+  ctx.render();
+  try { rec.start(); } catch (e) {
+    M.listening = false; M.recognition = null;
+    M.recError = `Nie udało się uruchomić mikrofonu (${e.message || 'błąd'}). Wpisz tekst ręcznie.`;
+    ctx.render();
+  }
+}
+
+export function onMobileInput(ctx, el) {
+  if (el.id === 'mob-dictation') {
+    M.dictation = el.value;
+    const { cur } = mobResolveCurrent(ctx);
+    const fields = cur ? mobDraft(ctx, cur) : { roomId: '', roomNew: '' };
+    const currentRoomId = fields.roomId && fields.roomId !== '__new__' ? fields.roomId : M.roomId;
+    M.dictationResult = parseDictation(el.value, ctx.P().areas, {
+      currentRoomName: fields.roomId === '__new__' ? fields.roomNew : (mobAreaName(ctx, currentRoomId) || M.roomName),
+      currentRoomId: currentRoomId || null,
+    });
+    const prev = document.getElementById('mob-dict-preview');
+    if (prev) prev.textContent = mobDictPreview(M.dictationResult);
+    return true;
+  }
+  const { cur } = mobResolveCurrent(ctx);
+  if (!cur) return false;
+  const d = mobDraft(ctx, cur);
+  if (el.id === 'mob-name') { d.name = el.value; return true; }
+  if (el.id === 'mob-area-new') { d.roomNew = el.value; return true; }
+  return false;
+}
+
+function mobOnChange(ctx, t) {
+  const k = t.dataset.mob; const v = t.type === 'checkbox' ? t.checked : t.value;
+  if (k === 'ctrl') {
+    M.ctrlId = v; M.currentId = null; M.excludeOutputs.clear(); M.excludePairs.clear(); M.pendingType = null;
+    ctx.render(); return true;
+  }
+  if (k === 'excl-out') { const n = Number(t.dataset.n); if (v) M.excludeOutputs.add(n); else M.excludeOutputs.delete(n); ctx.render(); return true; }
+  if (k === 'excl-pair') { const n = Number(t.dataset.n); if (v) M.excludePairs.add(n); else M.excludePairs.delete(n); ctx.render(); return true; }
+  if (k === 'skip-flash') { M.skipFlash = !!v; return true; }
+  if (k === 'only-unassigned') { M.onlyUnassigned = !!v; M.currentId = null; ctx.render(); return true; }
+  if (k === 'new-profile') { M.newProfile = v; return true; }
+  if (k === 'new-name') { M.newName = v; return true; }
+  if (k === 'new-node') { M.newNode = v; return true; }
+  if (k === 'area' || k === 'name' || k === 'area-new' || k === 'dictation') {
+    const { cur } = mobResolveCurrent(ctx);
+    if (cur) {
+      const d = mobDraft(ctx, cur);
+      if (k === 'area') d.roomId = v;
+      if (k === 'name') d.name = v;
+      if (k === 'area-new') d.roomNew = v;
+    }
+    if (k === 'area') ctx.render();
+    return true;
+  }
+  return false;
+}
+
+function mobAddController(ctx) {
+  const p = ctx.P();
+  const prof = M.newProfile || 'boneio-gen1-v07';
+  const name = (M.newName || '').trim() || `Rozdzielnica R${p.controllers.length + 1}`;
+  const node = slug((M.newNode || '').trim() || name).replace(/_/g, '-').slice(0, 31);
+  if (!node || p.controllers.some((c) => c.node === node)) { M.prepError = 'Taka nazwa węzła już jest w projekcie.'; ctx.render(); return; }
+  let id = `r${p.controllers.length + 1}`; while (p.controllers.some((c) => c.id === id)) id += 'x';
+  M.prepError = '';
+  ctx.mutate(() => {
+    p.controllers.push({ id, node, name, profile: prof, area: '', web: true, address: '', pairs: {}, ...(prof === 'generic-esp32' ? { gpioOut: ['GPIO16', 'GPIO17', 'GPIO18', 'GPIO19'], gpioIn: ['GPIO25', 'GPIO26', 'GPIO27', 'GPIO32'] } : {}) });
+  });
+  M.ctrlId = id; M.currentId = null; M.excludeOutputs.clear(); M.excludePairs.clear();
+  ctx.toast(`Dodano sterownik ${name}`);
+  ctx.render();
+}
+
+function mobUseDevice(ctx, entryId) {
+  const d = mobDetectedDevices(ctx).find((x) => x.entry_id === entryId) || (W.found || []).find((x) => x.entry_id === entryId) || (D.haDevices || []).find((x) => x.entry_id === entryId);
+  const g = d && profileFromDevice(d);
+  if (!d || !g?.profile) return ctx.toast('Nie udało się dodać wykrytego sterownika'), true;
+  const p = ctx.P();
+  const node = /\.local$/.test(d.host || '') ? d.host.replace(/\.local$/, '') : slug(d.title || d.name || 'boneio').replace(/_/g, '-');
+  let finalNode = node.slice(0, 31); let k = 2;
+  while (p.controllers.some((c) => c.node === finalNode)) finalNode = `${node.slice(0, 28)}-${k++}`;
+  let id = `r${p.controllers.length + 1}`; while (p.controllers.some((c) => c.id === id)) id += 'x';
+  const ctrl = { id, node: finalNode, name: d.name || d.title, profile: g.profile, pairs: g.pairs || {}, area: '', web: true, address: d.host || '', haEntry: d.entry_id };
+  ctx.mutate(() => { p.controllers.push(ctrl); });
+  M.ctrlId = id; M.currentId = null;
+  if (d.entry_id) api.get(`api/ha/key/${d.entry_id}`).then((r) => {
+    if (r?.key && atob(r.key).length === 32) ctx.mutate(() => { ctx.P().keys[ctrl.node] = r.key; }, { render: false });
+  }).catch(() => { /* key generated later during deploy */ });
+  ctx.toast(`Dodano sterownik ${ctrl.name}`);
+  return true;
+}
+
+async function mobPrepare(ctx) {
+  const ctrl0 = mobCtrl(ctx);
+  if (!ctrl0) return ctx.toast('Wybierz albo dodaj sterownik'), true;
+  const ctrlId = ctrl0.id;
+  let pl = [];
+  try { pl = server.on ? await plan(ctx) : []; } catch (e) { return ctx.toast(`Nie udało się porównać plików: ${e.body || e.message}`), true; }
+  const changed = pl.filter((f) => f.status !== 'same');
+  const foreign = pl.filter((f) => f.foreign).map((f) => f.path);
+  const preview = initialFirmwarePreview(ctx.P(), ctrlId, [...M.excludeOutputs], [...M.excludePairs]);
+  const skip = M.skipFlash;
+  const ok = await ctx.ask(`<h2>Przygotować sterownik ${ctx.h(ctrl0.name)}?</h2>
+    <p>Początkowe firmware wystawi ${preview.added.length} wolnych wyjść jako światła „Wyjście NN” (istniejące obwody bez zmian).</p>
+    <ul>
+      <li>kopia zapasowa projektu,</li>
+      <li>zapis projektu i plików ESPHome${changed.length ? `: ${changed.map((f) => ctx.h(f.path)).join(', ')}` : ' (bez zmian)'}${foreign.length ? ` — pliki pisane ręcznie ${foreign.map(ctx.h).join(', ')} zostaną nadpisane z kopią` : ''},</li>
+      ${skip ? '<li><b>wgrywanie pominięte</b> — firmware już jest na sterowniku,</li>' : '<li>sprawdzenie ESPHome i wgranie firmware (sterownik się zrestartuje),</li>'}
+      <li>dodanie sterownika do Home Assistant i synchronizacja.</li>
+    </ul>
+    <p class="hint">Nic nie zostanie zapisane ani wgrane, dopóki nie potwierdzisz.</p>`);
+  if (!ok) return true;
+  M.prepBusy = true; M.prepError = ''; M.prepSteps = []; D.log = []; D.addErrors = [];
+  const setStep = async (label, statusFn, detailFn) => {
+    const st = { label, status: 'run', detail: '' };
+    M.prepSteps.push(st); ctx.render();
+    try {
+      const r = await statusFn();
+      st.status = detailFn === 'skip' ? 'skip' : 'ok';
+      st.detail = typeof detailFn === 'function' ? detailFn(r) : (detailFn || '');
+      ctx.render(); return r;
+    } catch (e) {
+      st.status = 'err'; st.detail = e.body || e.message || 'błąd';
+      ctx.render(); throw e;
+    }
+  };
+  const freshCtrl = () => ctx.P().controllers.find((c) => c.id === ctrlId);
+  try {
+    await setStep('Kopia zapasowa projektu', async () => { if (server.on) await api.post('api/backups/projects/mobile-session', {}); });
+    await setStep('Zapis projektu z początkowym firmware', async () => {
+      let added = [];
+      ctx.mutate(() => { added = applyInitialFirmware(ctx.P(), ctrlId, { excludeOutputs: [...M.excludeOutputs], excludePairs: [...M.excludePairs] }); }, { render: false });
+      if (server.on) {
+        try {
+          const resp = await api.put('api/project', ctx.P());
+          if (resp?.version != null) ctx.noteServerVersion?.(resp.version);
+        } catch (e) {
+          if (!(await refreshAfterConflict(ctx, e))) throw e;
+          ctx.mutate(() => { added = applyInitialFirmware(ctx.P(), ctrlId, { excludeOutputs: [...M.excludeOutputs], excludePairs: [...M.excludePairs] }); }, { render: false });
+          const resp = await api.put('api/project', ctx.P());
+          if (resp?.version != null) ctx.noteServerVersion?.(resp.version);
+        }
+      }
+      const errsNow = validate(ctx.P()).filter((x) => x.level === 'error');
+      if (errsNow.length) throw new Error(`Projekt ma błędy: ${errsNow.map((x) => x.msg).join('; ')}`);
+      return added;
+    }, (added) => `${added.length} nowych świateł w projekcie`);
+    await setStep('Zapisanie plików ESPHome', async () => { await ensureFilesWritten(ctx, foreign); });
+    if (skip) {
+      M.prepSteps.push({ label: 'Wgranie firmware', status: 'skip', detail: 'firmware już jest na sterowniku' }); ctx.render();
+    } else if (server.esphome) {
+      await setStep('Sprawdzenie ESPHome', async () => {
+        const okV = await job(ctx, 'validate', freshCtrl().node);
+        if (!okV) throw new Error('ESPHome odrzuciło pliki — zobacz komunikaty powyżej i popraw projekt');
+        return okV;
+      });
+      await setStep('Wgranie firmware na sterownik', async () => {
+        const okI = await job(ctx, 'install', freshCtrl().node);
+        if (!okI) throw new Error('Nie udało się wgrać firmware — sprawdź adres sterownika w jego ustawieniach');
+        return okI;
+      });
+    } else {
+      M.prepSteps.push({ label: 'Wgranie firmware', status: 'skip', detail: 'brak ESPHome — wgraj ręcznie w ESPHome Device Builder' }); ctx.render();
+    }
+    if (server.ha) {
+      await setStep('Dodanie sterownika do Home Assistant', async () => {
+        const devs = await haDevices();
+        if (!findHa(devs || [], freshCtrl())) {
+          const okAdd = await addToHa(ctx, freshCtrl());
+          if (!okAdd) throw new Error(D.addErrors[D.addErrors.length - 1] || 'nie udało się dodać do HA');
+        }
+      });
+      await setStep('Synchronizacja z Home Assistant', async () => { await sync(ctx); });
+    } else {
+      M.prepSteps.push({ label: 'Home Assistant', status: 'skip', detail: 'brak połączenia — etykiety zapiszą się lokalnie' }); ctx.render();
+    }
+    M.prepBusy = false;
+    await mobStartSession(ctx);
+    ctx.toast('Sterownik gotowy — włącz pierwsze wyjście');
+  } catch (e) {
+    M.prepBusy = false;
+    M.prepError = `Przygotowanie zatrzymane: ${e.body || e.message || 'nieznany błąd'}. Nic więcej nie wykonano — popraw błąd i spróbuj ponownie.`;
+    ctx.render();
+  }
+  return true;
+}
+
 // ---------------------------------------------------------------- settings (advanced)
 export function vSettings(ctx) {
   const { h, P } = ctx; const p = P(); const t = p.settings.timing || { click: 0.4, gap: 0.3, hold: 0.7 };
@@ -1314,6 +2068,7 @@ export function onChange(ctx, t) {
     ctx.toast(t.checked ? 'Wolne wejścia będą udostępnione w HA — wgraj firmware, aby zaczęły działać' : 'Wolne wejścia wrócą do encji wyłączonych');
     return true;
   }
+  if (t.dataset.mob) return mobOnChange(ctx, t);
   if (t.id === 'ai-prompt') { D.aiPrompt = v; return true; }
   if (t.dataset.aiItem !== undefined) {
     D.aiSelected ||= new Set();
@@ -1612,6 +2367,56 @@ export function onClick(ctx, b) {
     case 'd-io-listen-start': ioListenStart(ctx).catch((e) => ctx.toast(`Błąd: ${e.body || e.message}`)); return true;
     case 'd-io-listen-stop': stopIoListen(); if (D.io) D.io.msg = 'Zatrzymano nasłuch.'; ctx.render(); return true;
     case 'd-io-assign': ioAssignFound(ctx); return true;
+    // Mobile recognition actions
+    case 'mob-add-ctrl': mobAddController(ctx); return true;
+    case 'mob-use-device': return mobUseDevice(ctx, b.dataset.e);
+    case 'mob-prepare': mobPrepare(ctx).catch((e) => ctx.toast(`Błąd przygotowania: ${e.body || e.message}`)); return true;
+    case 'mob-start-now': {
+      if (!mobCtrl(ctx)) return ctx.toast('Wybierz albo dodaj sterownik'), true;
+      (async () => {
+        if (server.on) { try { await api.post('api/backups/projects/mobile-session', {}); } catch { /* backup before session is best-effort here */ } }
+        await mobStartSession(ctx);
+      })().catch((e) => ctx.toast(`Nie udało się rozpocząć: ${e.body || e.message}`));
+      return true;
+    }
+    case 'mob-toggle': M.queue(() => mobToggleInner(ctx)).catch((e) => ctx.toast(`Błąd przełączania: ${e.body || e.message}`)); return true;
+    case 'mob-confirm-test': {
+      const { cur } = mobResolveCurrent(ctx);
+      if (cur) { M.confirmedTest.add(cur.id); M.armedConfirm = null; M.queue(() => mobToggleInner(ctx)).catch(() => {}); }
+      return true;
+    }
+    case 'mob-cancel-confirm': M.armedConfirm = null; ctx.render(); return true;
+    case 'mob-type': M.pendingType = b.dataset.t; ctx.render(); return true;
+    case 'mob-mic': mobMicStart(ctx); return true;
+    case 'mob-mic-stop': mobStopRecognition(); ctx.render(); return true;
+    case 'mob-parse': {
+      const text = document.getElementById('mob-dictation')?.value ?? M.dictation;
+      mobApplyDictation(ctx, text);
+      return true;
+    }
+    case 'mob-save': mobSaveLabel(ctx).catch((e) => ctx.toast(`Błąd zapisu etykiety: ${e.body || e.message}`)); return true;
+    case 'mob-retry-label': mobRetryLabel(ctx).catch((e) => ctx.toast(`Błąd ponowienia: ${e.body || e.message}`)); return true;
+    case 'mob-undo-label': mobUndoLabel(ctx).catch((e) => ctx.toast(`Błąd cofania: ${e.body || e.message}`)); return true;
+    case 'mob-prev': {
+      const { list, idx } = mobResolveCurrent(ctx);
+      if (idx > 0) mobGoTo(ctx, list[idx - 1].id).catch(() => {});
+      return true;
+    }
+    case 'mob-next': {
+      const { list, idx } = mobResolveCurrent(ctx);
+      if (idx + 1 < list.length) mobGoTo(ctx, list[idx + 1].id).catch(() => {});
+      return true;
+    }
+    case 'mob-skip': mobGoTo(ctx, null, { skip: true }).catch(() => {}); return true;
+    case 'mob-goto': mobGoTo(ctx, b.dataset.c).catch(() => {}); return true;
+    case 'mob-toggle-list': M.showList = !M.showList; ctx.render(); return true;
+    case 'mob-retry-off': {
+      const id = b.dataset.c;
+      M.queue(() => mobOffOne(ctx, id)).then(() => ctx.render()).catch(() => ctx.render());
+      return true;
+    }
+    case 'mob-end': mobEndSession(ctx).catch(() => {}); return true;
+    case 'mob-again': mobStopRecognition(); mobStopPoll(); M.phase = 'prepare'; M.saveStatus = null; ctx.render(); return true;
     case 's-csv': {
       const p = ctx.P(); const { circuits, errors } = parseCircuitsCSV(p, document.getElementById('csv').value);
       if (circuits.length) ctx.mutate(() => { const keys = new Set(circuits.flatMap((c) => [`${c.ctrl}:${c.out}`, c.out2 && `${c.ctrl}:${c.out2}`])); p.circuits = p.circuits.filter((c) => !keys.has(`${c.ctrl}:${c.out}`) && !keys.has(`${c.ctrl}:${c.out2}`)).concat(circuits); });

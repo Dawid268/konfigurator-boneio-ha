@@ -34,6 +34,10 @@ Przyciski działają lokalnie na sterowniku, także gdy HA nie działa.
 
 ![Rozdzielnica](docs/rozdzielnica.png)
 
+### Rozpoznawanie świateł telefonem
+
+Gdy światła są już podłączone do wyjść, nie musisz ich opisywać przy biurku. Na ekranie **Start** i w **Wdrożeniu** jest przycisk **„Rozpoznaj światła telefonem”**: sterownik dostaje początkowe firmware udostępniające wolne wyjścia jako światła, a potem chodzisz po domu z telefonem — wielkim przełącznikiem włączasz po kolei każde wyjście, patrzysz, które światło świeci, i nadajesz mu nazwę oraz pokój (ręcznie albo dyktując po polsku, np. „salon światło główne”). Etykiety zapisują się od razu w konfiguratorze i Home Assistant, bez ponownego wgrywania firmware. Na telefonie otwórz konfigurator przez panel **boneIO** w Home Assistant (telefon w tej samej sieci Wi-Fi co laptop). Rozpoznawanie przycisków ściennych zostaje jako funkcja drugorzędna w *Wdrożenie → Test wejść/wyjść*.
+
 ## Dla kogo
 
 | Jeśli… | Zacznij od |

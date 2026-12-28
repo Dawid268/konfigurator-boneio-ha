@@ -1,5 +1,17 @@
 # Zmiany
 
+## Nieopublikowane
+
+- Mobilne rozpoznawanie świateł: przycisk na Start i we Wdrożeniu prowadzi przez
+  przygotowanie początkowego firmware (podgląd z wykluczaniem wyjść i par, jedno
+  potwierdzenie: kopia, zapis, sprawdzenie ESPHome, wgranie, dodanie do HA; wgranie
+  można pominąć) oraz spacer po domu z telefonem — wielki przełącznik po kolei dla
+  każdego wyjścia, bieżący pokój zapamiętywany, etykiety zapisywane od razu bez
+  ponownego wgrywania firmware, poprzednie światło gaśnie przy przejściu dalej.
+  Dyktowanie po polsku z korektą przed zapisem; gdy mikrofon jest niedostępny
+  (brak bezpiecznego kontekstu / blokada ramki ingress), ten sam parser działa
+  z tekstem wpisanym z klawiatury telefonu.
+
 ## 0.2.0
 
 - Pierwszy start prowadzony krok po kroku: gotowe pokoje do zaznaczenia jednym

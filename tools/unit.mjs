@@ -7,6 +7,7 @@ import { parseCircuitsCSV, profileFromDevice, genHASync, genESPHome, applyHASync
 import { generateAutoProposal } from '../konfigurator/app/web/js/auto.js';
 import { buildAiSelection, applyButtonTemplate, FIRST_ROOMS, applyFirstRoomChoice } from '../konfigurator/app/web/js/wdrozenie.js';
 import { describeInputState } from '../konfigurator/app/web/js/io.js';
+import { parseDictation, speechSupport, createSerialQueue, sessionCircuits, initialFirmwarePreview, isUnassigned } from '../konfigurator/app/web/js/mobile.js';
 
 let n = 0; const t = (name, fn) => { fn(); n++; console.log(`ok  ${name}`); };
 t('przykładowy projekt bez błędów', () => assert.deepEqual(validate(sampleProject()).filter((x) => x.level === 'error'), []));
@@ -290,4 +291,88 @@ t('cofnanie zachowuje etykiety zapisane na serwerze, ale cofa lokalne zmiany', (
   assert.equal(undone.project.circuits[0].name, 'Etykieta z telefonu');
   assert.deepEqual(undone.preserved, []);
 });
+// ---- mobile recognition (stage 2): dictation parsing, speech support, queue ----
+t('dyktowanie: „salon światło główne” -> Salon + Światło główne', () => {
+  const areas = [{ id: 'salon', name: 'Salon' }, { id: 'kuchnia', name: 'Kuchnia' }];
+  const r = parseDictation('salon światło główne', areas);
+  assert.equal(r.roomName, 'Salon'); assert.equal(r.roomId, 'salon'); assert.equal(r.name, 'Światło główne');
+});
+t('dyktowanie: odmiany „w salonie”, „w kuchni”, „kuchnia”', () => {
+  const areas = [{ id: 'salon', name: 'Salon' }, { id: 'kuchnia', name: 'Kuchnia' }];
+  assert.deepEqual(
+    (() => { const r = parseDictation('w salonie lampa nad stołem', areas); return [r.roomName, r.name]; })(),
+    ['Salon', 'Lampa nad stołem']);
+  assert.deepEqual(
+    (() => { const r = parseDictation('W KUCHNI kinkiety', areas); return [r.roomName, r.name]; })(),
+    ['Kuchnia', 'Kinkiety']);
+  assert.deepEqual(
+    (() => { const r = parseDictation('kuchnia sufit', areas); return [r.roomName, r.name]; })(),
+    ['Kuchnia', 'Sufit']);
+  assert.deepEqual(
+    (() => { const r = parseDictation('w łazience lustro', areas); return [r.roomName, r.name]; })(),
+    ['Łazienka', 'Lustro']);
+});
+t('dyktowanie: wielowyrazowe pokoje i nowe typowe pokoje', () => {
+  const areas = [{ id: 'pd', name: 'Pokój dziecka' }];
+  const a = parseDictation('pokój dziecka lampka nocna', areas);
+  assert.equal(a.roomName, 'Pokój dziecka'); assert.equal(a.roomId, 'pd'); assert.equal(a.name, 'Lampka nocna');
+  const b = parseDictation('w pokoju dziecka sufit', areas);
+  assert.equal(b.roomName, 'Pokój dziecka'); assert.equal(b.name, 'Sufit');
+  const c = parseDictation('garderoba światło', []);
+  assert.equal(c.roomName, 'Garderoba'); assert.equal(c.roomId, null); assert.equal(c.matchedRoom, true);
+});
+t('dyktowanie bez pokoju: pamięta bieżący pokój i nie zgaduje', () => {
+  const areas = [{ id: 'salon', name: 'Salon' }];
+  const r = parseDictation('oświetlenie wzdłuż schodów', areas, { currentRoomName: 'Salon', currentRoomId: 'salon' });
+  assert.equal(r.matchedRoom, false); assert.equal(r.roomName, 'Salon'); assert.equal(r.name, 'Oświetlenie wzdłuż schodów');
+  const empty = parseDictation('', areas, { currentRoomName: 'Salon', currentRoomId: 'salon' });
+  assert.equal(empty.name, ''); assert.equal(empty.roomName, 'Salon');
+  const unknown = parseDictation('warsztat światło', areas);
+  assert.equal(unknown.matchedRoom, false); assert.equal(unknown.roomName, '');
+});
+t('wsparcie mowy: kontekst, API i polityka mikrofonu', () => {
+  const SR = function () {};
+  assert.equal(speechSupport({ isSecureContext: false, SpeechRecognition: SR }, {}).code, 'no-secure-context');
+  assert.equal(speechSupport({ isSecureContext: true }, {}).code, 'no-api');
+  assert.equal(speechSupport({ isSecureContext: true, SpeechRecognition: SR }, { featurePolicy: { features: () => ['camera'] } }).code, 'policy-blocked');
+  assert.equal(speechSupport({ isSecureContext: true, SpeechRecognition: SR }, { featurePolicy: { allowsFeature: () => false } }).code, 'policy-blocked');
+  assert.equal(speechSupport({ isSecureContext: true, webkitSpeechRecognition: SR }, { featurePolicy: { features: () => ['microphone'] } }).ok, true);
+});
+t('kolejka szeregująca: drugie zadanie czeka na pierwsze', () => {
+  const order = [];
+  let release;
+  const gate = new Promise((r) => { release = r; });
+  const q = createSerialQueue();
+  q(async () => { await gate; order.push(1); });
+  q(async () => { order.push(2); });
+  assert.deepEqual(order, []); // nothing ran ahead of the blocked first job
+  release();
+});
+t('podgląd firmware: wykluczenia wyjść i par, pary rolet bez świateł', () => {
+  const P = sampleProject();
+  const before = JSON.stringify(P);
+  const pv = initialFirmwarePreview(P, 'r1', [2], [1]);
+  assert.equal(JSON.stringify(P), before); // preview does not mutate the project
+  const addedNums = pv.added.map((c) => Number(c.out.split('_')[1]));
+  assert.ok(!addedNums.includes(2)); // excluded output
+  assert.ok(!addedNums.includes(1)); // excluded pair 1+2
+  assert.ok(!addedNums.includes(25) && !addedNums.includes(26)); // cover pairs (13+) skipped
+  assert.ok(pv.coverPairs.includes(13));
+  assert.ok(pv.existing.length > 0);
+  const un = sessionCircuits(P, 'r1', { onlyUnassigned: true });
+  assert.ok(un.every((c) => isUnassigned(c)));
+});
+{
+  // Async queue completion (top-level await; the t() helper above is sync).
+  const order = [];
+  const q = createSerialQueue();
+  const p1 = q(async () => { await new Promise((r) => setTimeout(r, 20)); order.push(1); });
+  const p2 = q(async () => { order.push(2); throw new Error('boom'); });
+  const p3 = q(async () => { order.push(3); });
+  await p1;
+  await assert.rejects(p2);
+  await p3;
+  assert.deepEqual(order, [1, 2, 3]);
+  n++; console.log('ok  kolejka szeregująca: kolejność mimo błędów (async)');
+}
 console.log(`${n} testów OK`);

@@ -8,7 +8,7 @@ import * as W from './wdrozenie.js';
 import { icon, describe, linkMap, GESTURES, GESTURE_SHORT, openPicker, closePicker, pickerOpen, describeInputState } from './io.js';
 
 const KEY = 'konfigurator.project.v1';
-const VIEWS = ['start', 'asystent', 'przeglad', 'sterowniki', 'obwody', 'przyciski', 'logika', 'pokoje', 'wdrozenie', 'eksport', 'ustawienia'];
+const VIEWS = ['start', 'asystent', 'przeglad', 'sterowniki', 'obwody', 'przyciski', 'logika', 'pokoje', 'wdrozenie', 'eksport', 'ustawienia', 'rozpoznawanie'];
 const MODE_KEY = 'konfigurator.mode';
 const ui = { pick: null, focus: null, view: 'sterowniki', ctrl: null, sel: null, file: null, fCtrl: '', fArea: '', q: '', unused: false, rule: null, haStatus: null, ovQ: '', ovErr: '', ovByCircuit: {}, ovByInput: {}, ovBusy: {}, notice: null, noticeView: null };
 let ovTimer = null; let ovInFlight = false; let ovGen = 0; let ovPrevInputStates = {}; const ovLastPresses = [];
@@ -224,7 +224,7 @@ function stats() {
 
 // ---------- views ----------
 const STEP_OF = { start: '#start', sterowniki: '#sterowniki', obwody: '#sterowniki', przyciski: '#sterowniki',
-  pokoje: '#sterowniki', logika: '#logika', wdrozenie: '#wdrozenie', eksport: '#wdrozenie', przeglad: '#przeglad' };
+  pokoje: '#sterowniki', logika: '#logika', wdrozenie: '#wdrozenie', eksport: '#wdrozenie', przeglad: '#przeglad', rozpoznawanie: '#wdrozenie' };
 function renderSteps() {
   const el = $('#stepbar'); if (!el) return;
   const errors = validate(P).filter((x) => x.level === 'error').length;
@@ -255,7 +255,7 @@ function render() {
   $('#logic').hidden = !logic;
   const m = $('#main'); m.classList.toggle('tight', logic);
   const viewHtml = { start: () => W.vStart(ctx), asystent: () => W.vAi(ctx), przeglad: vOverview, sterowniki: vCabinet, obwody: vCircuits, przyciski: vInputs, logika: vLogicHead, pokoje: vRooms,
-    wdrozenie: () => W.vDeploy(ctx), eksport: vExport, ustawienia: () => W.vSettings(ctx) }[ui.view]();
+    wdrozenie: () => W.vDeploy(ctx), eksport: vExport, ustawienia: () => W.vSettings(ctx), rozpoznawanie: () => W.vMobile(ctx) }[ui.view]();
   m.innerHTML = (ui.notice ? `<div class="card applied-notice" role="status"><span>${ui.notice}</span><button class="btn small ghost" data-act="notice-close">Zamknij</button></div>` : '') + viewHtml;
   if (logic) showLogic();
   if (ui.view === 'start') W.discover(ctx);
@@ -863,7 +863,9 @@ function newCircuit(ctrl, outId, type = 'light') {
 
 // ---------- events ----------
 function route() {
-  const v = location.hash.slice(1); ui.view = VIEWS.includes(v) ? v : (firstRun ? 'start' : 'sterowniki');
+  const v = VIEWS.includes(location.hash.slice(1)) ? location.hash.slice(1) : (firstRun ? 'start' : 'sterowniki');
+  if (ui.view === 'rozpoznawanie' && v !== 'rozpoznawanie') W.leaveMobile?.(ctx);
+  ui.view = v;
   render();
 }
 function setCircuit(c, k, v) {
@@ -1085,6 +1087,7 @@ function onSubmit(e) {
   document.addEventListener('click', onClick);
   document.addEventListener('change', onChange);
   document.addEventListener('input', (e) => {
+    if (e.target.id?.startsWith('mob-') && W.onMobileInput?.(ctx, e.target)) return;
     if (e.target.id !== 'ov-q') return;
     ui.ovQ = e.target.value;
     const list = document.getElementById('ov-list');
