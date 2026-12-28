@@ -77,6 +77,123 @@ export function sampleProject() {
   };
 }
 
+// Three-way merge of a browser project with the newer server project (e.g.
+// labels saved from a phone while the laptop edited). `base` is the last
+// version both sides shared. Local unsaved changes win generally, but fields
+// that carry a saved label (circuit name/room/labelSync) take the server
+// value on a double change — a stale laptop autosave must never overwrite a
+// label already saved on the server. Returns { project, tookLabels, conflicts }.
+export function mergeProjectVersions(base, local, remote) {
+  const B = base || {}; const R = remote || {};
+  const clone = (v) => (v === undefined ? undefined : JSON.parse(JSON.stringify(v)));
+  const eq = (a, b) => JSON.stringify(a ?? null) === JSON.stringify(b ?? null)
+    || (a === undefined && b === undefined);
+  const conflicts = []; const tookLabels = [];
+  const labelFields = ['name', 'area', 'labelSync', 'unassigned', 'ha_device_id'];
+
+  function mergeRecord(b, l, r, fields, isLabelRecord, labelOf) {
+    const m = { ...clone(l) };
+    for (const f of new Set([...Object.keys(b || {}), ...Object.keys(l), ...Object.keys(r || {})])) {
+      if (!r || eq(r[f], b?.[f])) continue; // server did not change it
+      if (eq(l[f], b?.[f])) { // only the server changed it
+        if (r[f] === undefined) delete m[f]; else m[f] = clone(r[f]);
+        if (isLabelRecord && fields.includes(f)) tookLabels.push(labelOf(r));
+        continue;
+      }
+      if (eq(l[f], r[f])) continue; // both made the same change
+      if (fields.includes(f)) { // both changed a label-carrying field: server wins
+        if (r[f] === undefined) delete m[f]; else m[f] = clone(r[f]);
+        conflicts.push(`„${labelOf(l) || l.id || '?'}”: zmieniono ${f} i tu, i na serwerze — zachowano wartość z serwera`);
+        if (isLabelRecord) tookLabels.push(labelOf(r));
+      }
+      // otherwise keep the local unsaved change
+    }
+    return m;
+  }
+
+  const merged = clone(local) || {};
+  const byId = (arr) => new Map((arr || []).filter((x) => x && x.id).map((x) => [x.id, x]));
+
+  // Circuits: label fields merge field-wise; remote additions are taken.
+  const bCirc = byId(B.circuits); const rCirc = byId(R.circuits);
+  const circuits = [];
+  for (const lc of local?.circuits || []) {
+    const rc = rCirc.get(lc.id); const bc = bCirc.get(lc.id);
+    if (!rc) {
+      if (!bc || !eq(lc, bc)) circuits.push(clone(lc)); // locally added, or changed where server deleted
+      continue; // unchanged locally and deleted on server -> drop
+    }
+    circuits.push(mergeRecord(bc, lc, rc, labelFields, true, (c) => c.name));
+  }
+  for (const rc of R.circuits || []) {
+    if (!(local?.circuits || []).some((c) => c.id === rc.id) && !bCirc.has(rc.id)) {
+      circuits.push(clone(rc));
+      tookLabels.push(rc.name);
+    }
+  }
+  merged.circuits = circuits;
+
+  // Floors/areas: same record merge (name/floor/ha_id follow the server on conflict).
+  for (const key of ['floors', 'areas']) {
+    const bMap = byId(B[key]); const rMap = byId(R[key]);
+    const rows = [];
+    for (const l of local?.[key] || []) {
+      const r = rMap.get(l.id); const b = bMap.get(l.id);
+      if (!r) { if (!b || !eq(l, b)) rows.push(clone(l)); continue; }
+      rows.push(mergeRecord(b, l, r, ['name', 'floor', 'ha_id'], false, () => l.name));
+    }
+    for (const r of R[key] || []) if (!bMap.has(r.id) && !(local?.[key] || []).some((x) => x.id === r.id)) rows.push(clone(r));
+    merged[key] = rows;
+  }
+
+  // Everything else: take the server value only when untouched locally.
+  for (const key of ['name', 'settings', 'controllers', 'inputs', 'ruleIR', 'keys', 'workspace']) {
+    if (eq(R[key], B[key]) || eq(R[key], local?.[key])) continue;
+    if (eq(local?.[key], B[key])) merged[key] = clone(R[key]);
+    else conflicts.push(`Sekcja „${key}” zmieniła się i tu, i na serwerze — zachowano niezapisane zmiany`);
+  }
+  merged._version = R._version ?? local?._version ?? 0;
+  return { project: merged, tookLabels: [...new Set(tookLabels.filter(Boolean))], conflicts };
+}
+
+// Undo helper: overlay onto a restored snapshot the circuit labels that the
+// current project carries from the server (e.g. saved from a phone after the
+// snapshot was taken). A server-saved label carries a labelSync stamp that a
+// purely local rename leaves untouched, so a differing stamp identifies
+// those labels; undoing a local edit (same stamp in snapshot and current
+// project) is unaffected. Returns { project, preserved } with label names.
+export function preserveServerLabels(restored, current) {
+  const clone = (v) => (v === undefined ? undefined : JSON.parse(JSON.stringify(v)));
+  const eq = (a, b) => JSON.stringify(a ?? null) === JSON.stringify(b ?? null)
+    || (a === undefined && b === undefined);
+  const labelFields = ['name', 'area', 'labelSync', 'unassigned', 'ha_device_id'];
+  const project = clone(restored) || {};
+  const preserved = [];
+  const currentById = new Map((current?.circuits || []).filter((x) => x && x.id).map((x) => [x.id, x]));
+  for (const circ of project.circuits || []) {
+    const cur = currentById.get(circ.id);
+    if (!cur || !cur.labelSync || typeof cur.labelSync !== 'object') continue;
+    if (eq(cur.labelSync, circ.labelSync)) continue;
+    for (const f of labelFields) {
+      if (cur[f] === undefined) delete circ[f]; else circ[f] = clone(cur[f]);
+    }
+    preserved.push(cur.name || circ.name);
+    if (cur.area) {
+      const area = (current.areas || []).find((a) => a && a.id === cur.area);
+      if (area) {
+        project.areas ||= [];
+        const i = project.areas.findIndex((a) => a && a.id === area.id);
+        if (i >= 0) project.areas[i] = clone(area); else project.areas.push(clone(area));
+        if (area.floor && !(project.floors || []).some((f) => f && f.id === area.floor)) {
+          const fl = (current.floors || []).find((f) => f && f.id === area.floor);
+          if (fl) (project.floors ||= []).push(clone(fl));
+        }
+      }
+    }
+  }
+  return { project, preserved: [...new Set(preserved.filter(Boolean))] };
+}
+
 export const ROOM_PRESETS = {
   Parter: ['Hol', 'Salon', 'Kuchnia', 'Jadalnia', 'Gabinet', 'Łazienka', 'Pralnia', 'Garaż', 'Taras'],
   Piętro: ['Korytarz', 'Sypialnia', 'Pokój dziecka', 'Pokój gościnny', 'Łazienka', 'Garderoba'],

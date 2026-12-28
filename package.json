@@ -1,1 +1,1 @@
-{ "name": "konfigurator-instalacji", "private": true, "type": "module" }
+{"name":"konfigurator-instalacji","private":true,"type":"module","devDependencies":{"@playwright/test":"^1.66.1","playwright":"^1.66.1"}}

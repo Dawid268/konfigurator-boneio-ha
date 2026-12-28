@@ -18,6 +18,7 @@
   <div class="menu">
     <details class="pmenu"><summary class="btn ghost">Projekt</summary>
       <div class="pm-list" role="menu">
+        <button role="menuitem" data-act="mode" class="pm-mode">Tryb prosty — przełącz na zaawansowany</button>
         <button role="menuitem" data-act="dlg-new">Nowy projekt…</button>
         <button role="menuitem" data-act="dlg-import">Wczytaj z pliku lub tekstu…</button>
         <button role="menuitem" data-act="s-download">Pobierz plik projektu</button>
@@ -25,9 +26,10 @@
       </div></details>
   </div>
 </header>
-<nav class="tabs scroll" id="tabs">
-  <a href="#start">Start</a><a href="#sterowniki">Rozdzielnica</a><a href="#obwody" class="adv">Obwody</a><a href="#przyciski">Przyciski</a>
-  <a href="#logika" class="adv">Logika</a><a href="#pokoje">Pokoje</a><a href="#wdrozenie">Wdrożenie</a><a href="#eksport" class="adv">Eksport</a><a href="#ustawienia" class="adv">Ustawienia</a>
+<nav class="tabs scroll" id="tabs" aria-label="Nawigacja">
+  <span class="nav-main"><a href="#start">Start</a><a href="#sterowniki">Pokoje i urządzenia</a><a href="#logika">Automatyzacje</a><a href="#wdrozenie">Wdrożenie</a><a href="#przeglad">Mój dom</a></span>
+  <span class="nav-sub" id="subtabs"><a href="#sterowniki">Rozdzielnica</a><a href="#pokoje">Pokoje</a><a href="#przyciski">Przyciski</a><a href="#obwody" class="adv">Obwody</a><a href="#eksport" class="adv">Eksport</a><a href="#ustawienia" aria-label="Kopie zapasowe i ustawienia">Kopie</a><a href="#asystent">Asystent AI</a></span>
+  <span id="stepbar" class="stepbar" aria-live="polite"></span>
 </nav>
 <main id="main"><p class="loading">Ładowanie konfiguratora…</p></main>
 <section id="logic" class="view-logic" hidden>
